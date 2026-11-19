@@ -29,11 +29,10 @@ void Border(HDC dc, const RECT& rect, COLORREF color) noexcept {
 
 bool SamePoint(POINT a, POINT b) noexcept { return a.x == b.x && a.y == b.y; }
 
-// arm 和 halfWidth 分别是白线沿轴和垂直于轴的半径，outline 是四周黑边的厚度，均以物理像素计。
+// radius 是点击热点到十字外端的距离，以物理像素计。白线与黑边各宽一像素，交点与热点重合。
 // 掩码每行按 16 位对齐，从高位开始写入。底图在未写入处透出，位图中心是实际点击热点。
 // 返回的新光标由调用方负责销毁；位图分配或光标创建失败时返回空句柄。
-HCURSOR CreateCaptureCursor(int arm, int halfWidth, int outline) noexcept {
-    const int radius = arm + outline;
+HCURSOR CreateCaptureCursor(int radius) noexcept {
     const int span = 2 * radius + 1;
     const int size = std::max(32, ((span + 15) / 16) * 16);
     const int center = size / 2;
@@ -50,11 +49,13 @@ HCURSOR CreateCaptureCursor(int arm, int halfWidth, int outline) noexcept {
         for (int x = center - radius; x <= center + radius; ++x) {
             const int dx = std::abs(x - center);
             const int dy = std::abs(y - center);
-            if (dx > halfWidth + outline && dy > halfWidth + outline) continue;
+            const int along = std::max(dx, dy);
+            const int across = std::min(dx, dy);
+            if (across > 1) continue;
             const auto index = static_cast<std::size_t>(y) * stride + x / 8;
             const auto bit = static_cast<BYTE>(0x80 >> (x % 8));
             andMask[index] &= static_cast<BYTE>(~bit);
-            if ((dx <= halfWidth && dy <= arm) || (dy <= halfWidth && dx <= arm)) xorMask[index] |= bit;
+            if (across == 0 && along < radius) xorMask[index] |= bit;
         }
     }
     return CreateCursor(nullptr, center, center, size, size, andMask.data(), xorMask.data());
@@ -99,7 +100,7 @@ HRESULT SelectionOverlay::Open(HINSTANCE instance, HWND owner, const DesktopFram
     drag_ = Drag::None;
     status_ = nullptr;
     activated_ = invalidated_ = pending_ = busy_ = closing_ = composingText_ = paletteOpen_ = false;
-    if (!crosshair_) crosshair_.reset(CreateCaptureCursor(8, 0, 1));
+    if (!crosshair_) crosshair_.reset(CreateCaptureCursor(9));
 
     const auto& bounds = frame.bounds;
     const HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kOverlayClass, L"Picolet 截图",
@@ -583,8 +584,8 @@ void SelectionOverlay::SetSelectionCursor(POINT point) noexcept {
         if (dpi != selectionCursorDpi_) {
             // 保持旧句柄存活，等 SetCursor 切换到新尺寸或备用光标后再释放。
             previous.reset(selectionCursor_.release());
-            // 100% 缩放时，白线宽 3 像素，两侧各有 2 像素黑边，十字可见跨度为 49 像素。
-            selectionCursor_.reset(CreateCaptureCursor(Dip(22, dpi), Dip(1, dpi), std::max(1, Dip(2, dpi))));
+            // 缩放两个外端之间的距离，保留单像素线宽；100% 缩放下可见跨度为 21 像素。
+            selectionCursor_.reset(CreateCaptureCursor(Dip(20, dpi) / 2));
             selectionCursorDpi_ = dpi;
         }
     }
