@@ -5,9 +5,9 @@
 #include <windowsx.h>
 
 #include <algorithm>
-#include <array>
-#include <cstdlib>
 #include <cmath>
+#include <cstdlib>
+#include <vector>
 
 namespace picolet {
 namespace {
@@ -29,27 +29,35 @@ void Border(HDC dc, const RECT& rect, COLORREF color) noexcept {
 
 bool SamePoint(POINT a, POINT b) noexcept { return a.x == b.x && a.y == b.y; }
 
-// 生成 32×32 原生光标，中心为点击热点。掩码从每行的高位开始，留空处显示底图，
-// 十字中心线显示白色，外扩一像素显示黑色。返回句柄由遮罩对象持有并在进程退出时释放。
-HCURSOR CreateCaptureCursor(HINSTANCE instance) noexcept {
-    constexpr int size = 32;
-    constexpr int center = size / 2;
-    constexpr int arm = 8;
-    std::array<BYTE, size * size / 8> andMask{};
-    std::array<BYTE, size * size / 8> xorMask{};
-    andMask.fill(0xff);
-    for (int y = center - arm - 1; y <= center + arm + 1; ++y) {
-        for (int x = center - arm - 1; x <= center + arm + 1; ++x) {
+// arm 和 halfWidth 分别是白线沿轴和垂直于轴的半径，outline 是四周黑边的厚度，均以物理像素计。
+// 掩码每行按 16 位对齐，从高位开始写入。底图在未写入处透出，位图中心是实际点击热点。
+// 返回的新光标由调用方负责销毁；位图分配或光标创建失败时返回空句柄。
+HCURSOR CreateCaptureCursor(int arm, int halfWidth, int outline) noexcept {
+    const int radius = arm + outline;
+    const int span = 2 * radius + 1;
+    const int size = std::max(32, ((span + 15) / 16) * 16);
+    const int center = size / 2;
+    const int stride = size / 8;
+    const auto bytes = static_cast<std::size_t>(size) * stride;
+    std::vector<BYTE> andMask, xorMask;
+    try {
+        andMask.assign(bytes, 0xff);
+        xorMask.resize(bytes);
+    } catch (...) {
+        return nullptr;
+    }
+    for (int y = center - radius; y <= center + radius; ++y) {
+        for (int x = center - radius; x <= center + radius; ++x) {
             const int dx = std::abs(x - center);
             const int dy = std::abs(y - center);
-            if (dx > 1 && dy > 1) continue;
-            const auto index = static_cast<std::size_t>(y * (size / 8) + x / 8);
+            if (dx > halfWidth + outline && dy > halfWidth + outline) continue;
+            const auto index = static_cast<std::size_t>(y) * stride + x / 8;
             const auto bit = static_cast<BYTE>(0x80 >> (x % 8));
             andMask[index] &= static_cast<BYTE>(~bit);
-            if ((dx == 0 && dy <= arm) || (dy == 0 && dx <= arm)) xorMask[index] |= bit;
+            if ((dx <= halfWidth && dy <= arm) || (dy <= halfWidth && dx <= arm)) xorMask[index] |= bit;
         }
     }
-    return CreateCursor(instance, center, center, size, size, andMask.data(), xorMask.data());
+    return CreateCursor(nullptr, center, center, size, size, andMask.data(), xorMask.data());
 }
 
 // 读取指定显示器的界面 DPI。遮罩跨屏时，窗口 DPI 只用作查询失败的回退值。
@@ -91,7 +99,7 @@ HRESULT SelectionOverlay::Open(HINSTANCE instance, HWND owner, const DesktopFram
     drag_ = Drag::None;
     status_ = nullptr;
     activated_ = invalidated_ = pending_ = busy_ = closing_ = composingText_ = paletteOpen_ = false;
-    if (!crosshair_) crosshair_.reset(CreateCaptureCursor(instance));
+    if (!crosshair_) crosshair_.reset(CreateCaptureCursor(8, 0, 1));
 
     const auto& bounds = frame.bounds;
     const HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kOverlayClass, L"Picolet 截图",
@@ -128,6 +136,11 @@ void SelectionOverlay::Close() noexcept {
         if (GetCapture() == window_) ReleaseCapture();
         DestroyWindow(window_);
     }
+    // 在鼠标仍停在原处时，先撤下可能还在显示的框选光标，再销毁它的句柄。
+    if (selectionCursor_ && GetCursor() == selectionCursor_.get()) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    selectionCursor_.reset();
+    selectionCursorMonitor_ = nullptr;
+    selectionCursorDpi_ = 0;
     textEdit_ = nullptr;
     textFont_.reset();
     frame_ = nullptr;
@@ -496,6 +509,7 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
     }
     LayoutPanel();
     RepaintSelection(selection_, false);
+    if (button == Button::Reselect) RefreshCursor();
 }
 
 void SelectionOverlay::AdjustSize() noexcept {
@@ -536,6 +550,7 @@ void SelectionOverlay::SelectFullscreen() noexcept {
     status_ = nullptr;
     RepaintSelection(previous);
     LayoutPanel();
+    RefreshCursor();
 }
 
 POINT SelectionOverlay::MessagePoint() const noexcept {
@@ -550,7 +565,26 @@ POINT SelectionOverlay::MessagePoint() const noexcept {
     return point;
 }
 
-void SelectionOverlay::SetCanvasCursor(POINT point) const noexcept {
+void SelectionOverlay::SetSelectionCursor(POINT point) noexcept {
+    const HMONITOR monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+    UniqueHandle<HCURSOR, DestroyCursor> previous;
+    if (monitor != selectionCursorMonitor_ || !selectionCursorDpi_) {
+        selectionCursorMonitor_ = monitor;
+        const UINT dpi = ScreenDpi(monitor, window_);
+        if (dpi != selectionCursorDpi_) {
+            // 保持旧句柄存活，等 SetCursor 切换到新尺寸或备用光标后再释放。
+            previous.reset(selectionCursor_.release());
+            // 100% 缩放时，白线宽 3 像素，两侧各有 2 像素黑边，十字可见跨度为 49 像素。
+            selectionCursor_.reset(CreateCaptureCursor(Dip(22, dpi), Dip(1, dpi), std::max(1, Dip(2, dpi))));
+            selectionCursorDpi_ = dpi;
+        }
+    }
+    const HCURSOR cursor = selectionCursor_ ? selectionCursor_.get() :
+        crosshair_ ? crosshair_.get() : LoadCursorW(nullptr, IDC_CROSS);
+    SetCursor(cursor);
+}
+
+void SelectionOverlay::SetCanvasCursor(POINT point) noexcept {
     if (editorMode_) {
         const auto client = ClientCursor();
         LPCWSTR cursor = !PtInRect(&viewport_.canvas, client) || busy_ ? IDC_ARROW :
@@ -558,11 +592,17 @@ void SelectionOverlay::SetCanvasCursor(POINT point) const noexcept {
         SetCursor(cursor == IDC_CROSS && crosshair_ ? crosshair_.get() : LoadCursorW(nullptr, cursor));
         return;
     }
-    LPCWSTR shape = IDC_CROSS;
     const POINT client{point.x - frame_->bounds.left, point.y - frame_->bounds.top};
     if (drag_ == Drag::None && (busy_ || toolbar_.Contains(client))) {
-        shape = IDC_ARROW;
-    } else if (drag_ == Drag::Move) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return;
+    }
+    if (drag_ == Drag::Create || (drag_ == Drag::None && IsRectEmpty(&selection_))) {
+        SetSelectionCursor(point);
+        return;
+    }
+    LPCWSTR shape = IDC_CROSS;
+    if (drag_ == Drag::Move) {
         shape = IDC_SIZEALL;
     } else if (drag_ == Drag::Resize || (drag_ == Drag::None && tool_ == EditTool::Select)) {
         const unsigned edges = drag_ == Drag::Resize ? edges_ : HitEdges(point);
@@ -577,9 +617,14 @@ void SelectionOverlay::SetCanvasCursor(POINT point) const noexcept {
     SetCursor(shape == IDC_CROSS && crosshair_ ? crosshair_.get() : LoadCursorW(nullptr, shape));
 }
 
-void SelectionOverlay::RefreshCursor() const noexcept {
+void SelectionOverlay::RefreshCursor() noexcept {
     POINT point{};
-    if (!window_ || !GetCursorPos(&point) || WindowFromPoint(point) != window_) return;
+    if (!window_ || !GetCursorPos(&point)) return;
+    const HWND target = WindowFromPoint(point);
+    if (target != window_) {
+        if (toolbar_.IsButton(target) || toolbar_.IsSlider(target)) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return;
+    }
     POINT client = point;
     RECT bounds{};
     // WindowFromPoint 也可能命中本窗口的非客户区；主动同步时同样须保留系统边框光标。
@@ -669,7 +714,11 @@ void SelectionOverlay::UpdateDrag(POINT point) noexcept {
         RefreshEditorView(before);
         return;
     }
-    case Drag::Create: selection_ = SelectionRect(start_, point, frame_->bounds); break;
+    case Drag::Create:
+        // 捕获鼠标期间没有 WM_SETCURSOR，用拖动位置同步跨屏后的光标尺寸。
+        SetSelectionCursor(point);
+        selection_ = SelectionRect(start_, point, frame_->bounds);
+        break;
     case Drag::Move: selection_ = MoveSelection(original_, delta, frame_->bounds); break;
     case Drag::Resize: selection_ = ResizeSelection(original_, edges_, delta, frame_->bounds); break;
     case Drag::Mark:

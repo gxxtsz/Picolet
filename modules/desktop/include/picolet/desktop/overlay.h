@@ -79,10 +79,14 @@ private:
     bool FinishText(bool commit) noexcept;
     void UpdateTextStyle() noexcept;
 
+    // 等待框选或拖动创建选区时，用桌面物理坐标 point 查找鼠标所在显示器。
+    // 按该屏幕的 DPI 创建并缓存大号十字，切换光标后释放旧句柄，失败时使用常规十字。
+    void SetSelectionCursor(POINT point) noexcept;
     // 根据画布命中位置或已捕获的拖动操作设置光标。point 使用桌面物理坐标。
-    void SetCanvasCursor(POINT point) const noexcept;
-    // 窗口显示或拖动结束时同步光标，仅在鼠标命中本窗口客户区时生效；保留系统边框光标。
-    void RefreshCursor() const noexcept;
+    void SetCanvasCursor(POINT point) noexcept;
+    // 窗口显示或选区状态变化后，按当前鼠标位置同步画布和工具栏光标。
+    // 仅在命中遮罩客户区或工具栏控件时生效，非客户区的光标由系统处理。
+    void RefreshCursor() noexcept;
 
     RECT ToClient(RECT rect) const noexcept;
     POINT MessagePoint() const noexcept;
@@ -130,6 +134,9 @@ private:
     Annotation draft_;
     FontHandle textFont_;
     UniqueHandle<HCURSOR, DestroyCursor> crosshair_;
+    UniqueHandle<HCURSOR, DestroyCursor> selectionCursor_;
+    HMONITOR selectionCursorMonitor_ = nullptr;
+    UINT selectionCursorDpi_ = 0;
     UINT dpi_ = USER_DEFAULT_SCREEN_DPI;
     RECT selection_{};
     RECT original_{};
