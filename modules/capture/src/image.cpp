@@ -114,13 +114,18 @@ HRESULT CropImage(const DesktopFrame& frame, const RECT& screenRect, Image& resu
 }
 
 RECT FitImage(const Image& image, const RECT& canvas) noexcept {
-    if (image.empty() || IsRectEmpty(&canvas)) {
+    if (image.empty()) return {};
+    return FitImage(SIZE{image.width(), image.height()}, canvas);
+}
+
+RECT FitImage(SIZE size, const RECT& canvas) noexcept {
+    if (size.cx <= 0 || size.cy <= 0 || IsRectEmpty(&canvas)) {
         return {};
     }
     const auto maxWidth = canvas.right - canvas.left;
     const auto maxHeight = canvas.bottom - canvas.top;
-    const auto width = static_cast<LONG>(image.width());
-    const auto height = static_cast<LONG>(image.height());
+    const auto width = size.cx;
+    const auto height = size.cy;
     LONG fittedWidth = std::min(width, maxWidth);
     LONG fittedHeight = std::min(height, maxHeight);
     if (static_cast<std::int64_t>(fittedWidth) * height <= static_cast<std::int64_t>(fittedHeight) * width) {

@@ -204,9 +204,8 @@ struct PaintTestAccess {
             WS_POPUP | WS_CLIPCHILDREN | WS_HSCROLL | WS_VSCROLL, -20000, -20000, 1200, 850, nullptr, nullptr, instance, &editor);
         Check(window && editor.toolbar_.Create(window, instance, DefaultShortcuts()), "创建隐藏编辑会话失败");
         if (document) {
-            editor.fitButton_ = CreateWindowExW(0, L"BUTTON", L"适应宽度", WS_CHILD, 0, 0, 1, 1, window, nullptr, instance, nullptr);
-            editor.actualButton_ = CreateWindowExW(0, L"BUTTON", L"100%", WS_CHILD, 0, 0, 1, 1, window, nullptr, instance, nullptr);
-            editor.viewport_.image = {frame.image.width(), frame.image.height()};
+            Check(editor.CreateEditorControls(instance), "创建长图测试控件失败");
+            editor.viewport_.SetSourceBounds(frame.bounds);
             editor.LayoutEditor(); editor.viewport_.FitWidth(); editor.UpdateScrollbars();
         } else {
             Check(SUCCEEDED(editor.dark_.Resize(frame.image.width(), frame.image.height())), "创建暗色底图失败");
@@ -281,6 +280,138 @@ struct PaintTestAccess {
         editor.dpi_ = 144; editor.LayoutEditor();
         PaintDirty(editor.window_, screen, editor.paintBuffer_, [&](HDC dc) { editor.PaintEditor(dc); });
         editor.PaintEditor(reference.dc()); screen.Equals(reference, "DPI 布局变化后的缓冲画面错误");
+        editor.Close();
+    }
+
+    static void TestEditorCrop(HINSTANCE instance) {
+        constexpr LONG width = 192, height = 42500, top = 34000, bottom = 34300;
+        const RECT range{0, top, width, bottom};
+        DesktopFrame frame;
+        frame.bounds = {0, 0, width, height};
+        Check(SUCCEEDED(frame.image.Resize(width, height)), "创建裁剪测试长图失败");
+        for (LONG y = 0; y < height; ++y)
+            std::fill_n(frame.image.pixels().data() + static_cast<std::size_t>(y) * width, width,
+                        0xff000040u | (static_cast<std::uint32_t>(y) << 8));
+        SelectionOverlay editor;
+        Prepare(editor, frame, instance, true);
+        Annotation mark;
+        mark.tool = EditTool::Rectangle; mark.filled = true; mark.color = RGB(240, 240, 240);
+        mark.first = {15, top - 12}; mark.last = {65, top + 20}; mark.clip = frame.bounds;
+        Check(editor.history_.Commit(frame, std::move(mark)) == S_OK, "创建跨裁剪线的标注失败");
+        Image full;
+        Check(editor.Render(full) == S_OK, "渲染完整长图失败");
+
+        const auto press = [&](HWND button) {
+            SendMessageW(editor.window_, WM_COMMAND, MAKEWPARAM(0, BN_CLICKED), reinterpret_cast<LPARAM>(button));
+        };
+        const auto checkRender = [&](const RECT& bounds) {
+            Image output;
+            Check(editor.Render(output) == S_OK && output.width() == width && output.height() == bounds.bottom - bounds.top,
+                  "裁后输出尺寸错误");
+            const auto* first = full.pixels().data() + static_cast<std::size_t>(bounds.top) * width;
+            Check(std::equal(output.pixels().begin(), output.pixels().end(), first), "输出首末行或标注偏移错误");
+        };
+        const auto grab = [&](bool overview, bool upper) {
+            const auto guides = editor.CropGeometry(overview);
+            const auto grip = upper ? guides.topGrip : guides.bottomGrip;
+            const POINT center{(grip.left + grip.right) / 2, (grip.top + grip.bottom) / 2};
+            const auto hit = editor.HitCropGrip(center);
+            Check(hit.edge == (upper ? SelectionOverlay::Drag::CropTop : SelectionOverlay::Drag::CropBottom) &&
+                  hit.overview == overview, "裁剪拖柄无法独立命中");
+            editor.BeginCropDrag(hit, center.y);
+            Check(editor.IsCropDrag() && GetCapture() == editor.window_, "裁剪拖柄没有取得鼠标捕获");
+            return center.y;
+        };
+
+        press(editor.cropButton_);
+        Check(editor.cropping_ && EqualRect(&editor.cropPreview_, &frame.bounds), "裁剪预览没有从完整长图开始");
+        editor.Command(Shortcut::Undo);
+        editor.Command(Shortcut::Copy);
+        Check(!editor.history_.empty() && !editor.pending_, "裁剪预览接受了标注或输出操作");
+        const LONG startY = grab(true, true);
+        editor.UpdateCropDrag(startY + MulDiv(top, editor.overview_.bottom - editor.overview_.top, height));
+        editor.FinishCropDrag(true);
+        const auto visible = editor.viewport_.Visible();
+        Check(editor.cropPreview_.top > 32767 && visible.top < editor.cropPreview_.top &&
+              visible.bottom > editor.cropPreview_.top, "超高长图的缩略图拖动或定位错误");
+        Check(EqualRect(&editor.selection_, &frame.bounds), "在拖动预览时改写了已应用范围");
+
+        editor.SetCropPreview(range);
+        editor.CenterDocumentRow(top + 150);
+        const LONG lowerY = grab(false, false);
+        editor.UpdateCropDrag(lowerY - 4);
+        Check(editor.cropPreview_.bottom == bottom - 4, "100% 缩放下的像素级裁剪错误");
+        ReleaseCapture();
+        Check(!editor.IsCropDrag() && EqualRect(&editor.cropPreview_, &range), "失去鼠标捕获时未恢复拖动前的范围");
+
+        RECT client{};
+        GetClientRect(editor.window_, &client);
+        Surface screen(client.right, client.bottom), reference(client.right, client.bottom);
+        editor.PaintEditor(screen.dc());
+        const auto* cached = editor.overviewImage_.pixels().data();
+        ValidateRect(editor.window_, nullptr);
+        const RECT adjusted{0, top + 1, width, bottom};
+        editor.SetCropPreview(adjusted);
+        PaintDirty(editor.window_, screen, editor.paintBuffer_, [&](HDC dc) { editor.PaintEditor(dc); });
+        editor.PaintEditor(reference.dc());
+        screen.Equals(reference, "裁剪预览局部重绘时出现残影");
+        Check(editor.overviewImage_.pixels().data() == cached, "拖动预览清空了缩略图缓存");
+        editor.SetCropPreview(range);
+        press(editor.applyCropButton_);
+        Check(!editor.cropping_ && EqualRect(&editor.selection_, &range), "应用裁剪后选区错误");
+        checkRender(range);
+        editor.PaintEditor(screen.dc());
+        const auto display = editor.viewport_.ToClient(range);
+        Check(screen.Pixel(display.left + 30, display.top + 5) == 0xf0f0f0u &&
+              screen.Pixel(display.left + width - 1, display.bottom - 1) ==
+                (full.pixels()[static_cast<std::size_t>(bottom) * width - 1] & 0xffffffu),
+              "裁后画布的标注或末行偏移错误");
+        Check(editor.overviewImage_.pixels().front() == frame.image.pixels()[static_cast<std::size_t>(top) * width],
+              "裁后缩略图没有从保留区首行采样");
+        editor.Command(Shortcut::Undo);
+        Image undone;
+        Check(editor.Render(undone) == S_OK && undone.height() == bottom - top &&
+              undone.pixels()[30] == frame.image.pixels()[static_cast<std::size_t>(top) * width + 30],
+              "撤销标注时改写了裁剪范围或未恢复原像素");
+        editor.Command(Shortcut::Redo);
+        checkRender(range);
+
+        editor.viewport_.ZoomAt(1.25, {display.left, display.top});
+        editor.tool_ = EditTool::Rectangle;
+        editor.draft_ = editor.MakeMark({100, top + 60});
+        editor.draft_.last = {140, top + 80}; editor.draft_.filled = true; editor.draft_.color = RGB(235, 235, 235);
+        editor.drag_ = SelectionOverlay::Drag::Mark;
+        editor.PaintEditor(screen.dc());
+        const auto ink = editor.viewport_.ToClient({120, top + 70, 121, top + 71});
+        Check(screen.Pixel(ink.left, ink.top) == 0xebebebu, "裁后缩放视图中的标注草稿偏移错误");
+        editor.drag_ = SelectionOverlay::Drag::None; editor.draft_ = {};
+
+        editor.BeginOutput();
+        checkRender(range);
+        editor.Retry(L"测试输出失败");
+        press(editor.cropButton_);
+        Check(EqualRect(&editor.cropPreview_, &range) && editor.viewport_.image.cy == height, "重新裁剪时没有恢复原图或上次边界");
+        editor.SetCropPreview(adjusted);
+        editor.Command(Shortcut::Cancel);
+        checkRender(range);
+
+        press(editor.cropButton_);
+        const LONG overviewLowerY = grab(true, false);
+        editor.UpdateCropDrag(overviewLowerY - height);
+        Check(editor.cropPreview_.bottom == top + 1, "裁剪范围允许空图");
+        editor.FinishCropDrag(true);
+        press(editor.applyCropButton_);
+        checkRender({0, top, width, top + 1});
+        press(editor.cropButton_);
+        const LONG resizeY = grab(true, true);
+        editor.UpdateCropDrag(resizeY - 5);
+        editor.dpi_ = 144;
+        SetWindowPos(editor.window_, nullptr, 0, 0, 1100, 780, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        Check(!editor.IsCropDrag() && editor.cropPreview_.top == top && editor.cropPreview_.bottom == top + 1,
+              "调整窗口尺寸时没有恢复拖动前的范围");
+        press(editor.resetCropButton_);
+        press(editor.applyCropButton_);
+        checkRender(frame.bounds);
         editor.Close();
     }
 
@@ -446,6 +577,7 @@ int main() {
         const auto instance = GetModuleHandleW(nullptr);
         Check(SelectionOverlay::Register(instance, nullptr) && LongCaptureSession::Register(instance, nullptr), "注册绘制测试窗口失败");
         TestBuffer(); PaintTestAccess::TestToolbar(instance); PaintTestAccess::TestEditor(instance);
+        PaintTestAccess::TestEditorCrop(instance);
         PaintTestAccess::TestSelection(instance); PaintTestAccess::TestPanel(instance);
         PaintTestAccess::TestAutomaticDirection(); PaintTestAccess::TestCaptureInputProtection(instance);
         std::cout << "缓冲、裁剪、局部重绘和缩略图缓存测试通过。\n";

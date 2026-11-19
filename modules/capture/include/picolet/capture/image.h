@@ -109,6 +109,9 @@ HRESULT CropImage(const DesktopFrame& frame, const RECT& screenRect, Image& resu
 
 // 在指定矩形中等比居中摆放图片，最多按原始尺寸显示。用于贴图初始摆放，不修改原图。
 RECT FitImage(const Image& image, const RECT& canvas) noexcept;
+// 使用像素尺寸计算相同的等比居中矩形，供直接显示局部范围的视图使用。
+// 空尺寸或空画布返回空矩形，其余结果限制在 canvas 内，并且不超过原尺寸。
+RECT FitImage(SIZE size, const RECT& canvas) noexcept;
 
 // 把完整的自顶向下位图缩放到 destination。调用方可通过设备上下文的裁剪区限制绘制范围。
 // 成功传输像素时返回 true，图像或目标为空、GDI 传输失败时返回 false。

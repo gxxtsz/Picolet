@@ -148,6 +148,9 @@ void SelectionOverlay::Close() noexcept {
     history_.Clear();
     draft_ = {};
     fitButton_ = actualButton_ = nullptr;
+    cropButton_ = applyCropButton_ = cancelCropButton_ = resetCropButton_ = cropSizeLabel_ = nullptr;
+    cropping_ = false;
+    cropPreview_ = cropDragStart_ = {};
     overviewImage_ = {};
     editorFont_.reset();
     editorFontDpi_ = 0;
@@ -229,8 +232,7 @@ bool SelectionOverlay::HandleKey(const MSG& message) noexcept {
         if (const HWND next = GetNextDlgTabItem(window_, current, (mods & MOD_SHIFT) != 0)) SetFocus(next);
         return true;
     }
-    if (down && message.wParam == VK_RETURN && !mods && (toolbar_.IsButton(message.hwnd) ||
-        (editorMode_ && (message.hwnd == fitButton_ || message.hwnd == actualButton_)))) {
+    if (down && message.wParam == VK_RETURN && !mods && (toolbar_.IsButton(message.hwnd) || IsEditorButton(message.hwnd))) {
         if (!repeat) SendMessageW(message.hwnd, BM_CLICK, 0, 0);
         return true;
     }
@@ -276,7 +278,7 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         break;
     case WM_HSCROLL:
         if (toolbar_.IsSlider(reinterpret_cast<HWND>(lparam))) {
-            if (!busy_ && !pending_) AdjustSize();
+            if (!busy_ && !pending_ && !cropping_) AdjustSize();
             return 0;
         }
         if (editorMode_ && !lparam) { ScrollEditor(SB_HORZ, LOWORD(wparam)); return 0; }
@@ -334,7 +336,8 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         // 只接管客户区的画布及工具栏光标。边框、标题栏和滚动条交给系统，
         // 避免长图编辑窗口的原生缩放光标被画布光标覆盖。
         if (LOWORD(lparam) != HTCLIENT) break;
-        if (toolbar_.IsButton(reinterpret_cast<HWND>(wparam)) || toolbar_.IsSlider(reinterpret_cast<HWND>(wparam))) {
+        if (toolbar_.IsButton(reinterpret_cast<HWND>(wparam)) || toolbar_.IsSlider(reinterpret_cast<HWND>(wparam)) ||
+            IsEditorButton(reinterpret_cast<HWND>(wparam))) {
             SetCursor(LoadCursorW(nullptr, IDC_ARROW));
             return TRUE;
         }
@@ -347,17 +350,12 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         }
         break;
     case WM_COMMAND:
-        if (editorMode_ && (reinterpret_cast<HWND>(lparam) == fitButton_ || reinterpret_cast<HWND>(lparam) == actualButton_)) {
-            if (!busy_ && !pending_ && ChangeView()) {
-                const auto before = viewport_;
-                if (reinterpret_cast<HWND>(lparam) == fitButton_) viewport_.FitWidth();
-                else viewport_.ZoomAt(1.0, {viewport_.canvas.left, viewport_.canvas.top});
-                RefreshEditorView(before);
-            }
+        if (HIWORD(wparam) == BN_CLICKED && IsEditorButton(reinterpret_cast<HWND>(lparam))) {
+            PressEditorButton(reinterpret_cast<HWND>(lparam));
             return 0;
         }
         if (const auto button = toolbar_.Clicked(wparam, lparam)) {
-            if (!pending_ && !busy_) PressButton(*button);
+            if (!pending_ && !busy_ && !cropping_) PressButton(*button);
             return 0;
         }
         break;
@@ -365,13 +363,18 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         if (!busy_ && !pending_ && drag_ == Drag::None) {
             const auto point = MessagePoint();
             const POINT client = editorMode_ ? ClientCursor() : POINT{point.x - frame_->bounds.left, point.y - frame_->bounds.top};
+            if (cropping_) {
+                const auto hit = HitCropGrip(client);
+                if (hit.edge != Drag::None) {
+                    BeginCropDrag(hit, client.y);
+                    return 0;
+                }
+            }
             if (editorMode_ && PtInRect(&overview_, client)) {
                 if (ChangeView()) {
-                    const auto before = viewport_;
-                    viewport_.scrollY = double(client.y - overview_.top) / std::max(1L, overview_.bottom - overview_.top) *
-                        frame_->image.height() * viewport_.zoom - (viewport_.canvas.bottom - viewport_.canvas.top) / 2;
-                    viewport_.Clamp();
-                    RefreshEditorView(before);
+                    const double row = viewport_.sourceOrigin.y + double(client.y - overview_.top) *
+                        viewport_.image.cy / (overview_.bottom - overview_.top);
+                    CenterDocumentRow(row);
                 }
                 return 0;
             }
@@ -394,7 +397,8 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         if (drag_ != Drag::None) AbortDrag();
         return 0;
     case WM_RBUTTONUP:
-        if (!busy_) Cancel();
+        if (cropping_) EndCrop(false);
+        else if (!busy_) Cancel();
         return 0;
     case WM_DISPLAYCHANGE:
         if (suspended_) return 0;
@@ -421,6 +425,10 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
 }
 
 void SelectionOverlay::Command(Shortcut shortcut) noexcept {
+    if (cropping_ && shortcut != Shortcut::Fullscreen) {
+        if (shortcut == Shortcut::Cancel) EndCrop(false);
+        return;
+    }
     switch (shortcut) {
     case Shortcut::Fullscreen:
         if (editorMode_) {
@@ -525,7 +533,8 @@ void SelectionOverlay::AdjustSize() noexcept {
 }
 
 void SelectionOverlay::PostAction(OverlayAction action) noexcept {
-    if (pending_ || busy_ || closing_ || (action != OverlayAction::Cancel && IsRectEmpty(&selection_))) return;
+    if (pending_ || busy_ || closing_ ||
+        (action != OverlayAction::Cancel && (cropping_ || IsRectEmpty(&selection_)))) return;
     pending_ = true;
     // 让按钮和窗口过程先返回，再由控制窗口销毁遮罩或打开系统对话框。
     if (!PostMessageW(owner_, kOverlayAction, static_cast<WPARAM>(action), reinterpret_cast<LPARAM>(window_))) {
@@ -587,6 +596,11 @@ void SelectionOverlay::SetSelectionCursor(POINT point) noexcept {
 void SelectionOverlay::SetCanvasCursor(POINT point) noexcept {
     if (editorMode_) {
         const auto client = ClientCursor();
+        if (cropping_ && !busy_) {
+            const bool resize = IsCropDrag() || HitCropGrip(client).edge != Drag::None;
+            SetCursor(LoadCursorW(nullptr, resize ? IDC_SIZENS : PtInRect(&viewport_.canvas, client) ? IDC_HAND : IDC_ARROW));
+            return;
+        }
         LPCWSTR cursor = !PtInRect(&viewport_.canvas, client) || busy_ ? IDC_ARROW :
             tool_ == EditTool::Select ? IDC_HAND : tool_ == EditTool::Text ? IDC_IBEAM : IDC_CROSS;
         SetCursor(cursor == IDC_CROSS && crosshair_ ? crosshair_.get() : LoadCursorW(nullptr, cursor));
@@ -622,7 +636,8 @@ void SelectionOverlay::RefreshCursor() noexcept {
     if (!window_ || !GetCursorPos(&point)) return;
     const HWND target = WindowFromPoint(point);
     if (target != window_) {
-        if (toolbar_.IsButton(target) || toolbar_.IsSlider(target)) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        if (toolbar_.IsButton(target) || toolbar_.IsSlider(target) || IsEditorButton(target))
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         return;
     }
     POINT client = point;
@@ -663,7 +678,7 @@ Annotation SelectionOverlay::MakeMark(POINT point) const noexcept {
 void SelectionOverlay::BeginDrag(POINT point) noexcept {
     start_ = point;
     original_ = selection_;
-    if (editorMode_ && tool_ == EditTool::Select) {
+    if (editorMode_ && (cropping_ || tool_ == EditTool::Select)) {
         drag_ = Drag::Pan;
         panStart_ = ClientCursor();
         panX_ = viewport_.scrollX;
@@ -705,6 +720,10 @@ void SelectionOverlay::UpdateDrag(POINT point) noexcept {
     const RECT previous = selection_;
     const POINT delta{point.x - start_.x, point.y - start_.y};
     switch (drag_) {
+    case Drag::CropTop:
+    case Drag::CropBottom:
+        UpdateCropDrag(ClientCursor().y);
+        return;
     case Drag::Pan: {
         const auto before = viewport_;
         const auto cursor = ClientCursor();
@@ -754,6 +773,7 @@ void SelectionOverlay::UpdateDrag(POINT point) noexcept {
 
 void SelectionOverlay::EndDrag(POINT point) noexcept {
     UpdateDrag(point);
+    if (IsCropDrag()) { FinishCropDrag(true); return; }
     const auto finished = std::exchange(drag_, Drag::None);
     if (GetCapture() == window_) ReleaseCapture();
     if (finished == Drag::Pan) { RefreshCursor(); return; }
@@ -770,6 +790,7 @@ void SelectionOverlay::EndDrag(POINT point) noexcept {
 }
 
 void SelectionOverlay::AbortDrag() noexcept {
+    if (IsCropDrag()) { FinishCropDrag(false); return; }
     const RECT previous = selection_;
     const auto aborted = std::exchange(drag_, Drag::None);
     selection_ = original_;
@@ -958,8 +979,10 @@ void SelectionOverlay::PaintDraft(HDC dc) const noexcept {
         const int saved = SaveDC(dc);
         const auto origin = viewport_.Origin();
         SetGraphicsMode(dc, GM_ADVANCED);
+        // 草稿以原图像素绘制。先在世界变换中减去缩放后的保留区起点，再平移到画布。
         const XFORM transform{static_cast<FLOAT>(viewport_.zoom), 0, 0, static_cast<FLOAT>(viewport_.zoom),
-                              static_cast<FLOAT>(origin.x), static_cast<FLOAT>(origin.y)};
+                              static_cast<FLOAT>(origin.x - viewport_.sourceOrigin.x * viewport_.zoom),
+                              static_cast<FLOAT>(origin.y - viewport_.sourceOrigin.y * viewport_.zoom)};
         SetWorldTransform(dc, &transform);
         DrawAnnotationDraft(dc, draft_, {0, 0});
         if (saved) RestoreDC(dc, saved);

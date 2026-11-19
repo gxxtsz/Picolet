@@ -1,5 +1,7 @@
 #include <picolet/desktop/overlay.h>
 
+#include <objidl.h>
+#include <gdiplus.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -7,6 +9,9 @@
 
 namespace picolet {
 namespace {
+constexpr COLORREF kEditorAccent = RGB(0, 139, 110);
+constexpr int kOverviewGripWidth = 20;
+
 void FillEditor(HDC dc, const RECT& rect, COLORREF color) noexcept {
     SetDCBrushColor(dc, color);
     FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
@@ -26,7 +31,8 @@ void PlaceEditorControl(HWND control, RECT bounds) noexcept {
 
 HRESULT SelectionOverlay::OpenEditor(HINSTANCE instance, HWND owner, const DesktopFrame& frame, RECT anchor,
     const ShortcutBindings& shortcuts, AnnotationHistory&& history) noexcept {
-    if (frame.image.empty() || frame.bounds.left || frame.bounds.top) return E_INVALIDARG;
+    if (frame.image.empty() || frame.bounds.left || frame.bounds.top ||
+        frame.bounds.right != frame.image.width() || frame.bounds.bottom != frame.image.height()) return E_INVALIDARG;
     editorMode_ = true;
     suspended_ = false;
     owner_ = owner;
@@ -37,6 +43,8 @@ HRESULT SelectionOverlay::OpenEditor(HINSTANCE instance, HWND owner, const Deskt
     drag_ = Drag::None;
     activated_ = invalidated_ = pending_ = busy_ = closing_ = composingText_ = paletteOpen_ = false;
     status_ = nullptr;
+    cropping_ = false;
+    cropPreview_ = {};
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
     if (!GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &monitor)) return E_FAIL;
@@ -48,16 +56,14 @@ HRESULT SelectionOverlay::OpenEditor(HINSTANCE instance, HWND owner, const Deskt
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_HSCROLL | WS_VSCROLL,
         work.left + (work.right - work.left - width) / 2, work.top + (work.bottom - work.top - height) / 2,
         width, height, owner, nullptr, instance, this);
-    if (!window || !toolbar_.Create(window, instance, shortcuts)) { Close(); return E_FAIL; }
+    if (!window || !toolbar_.Create(window, instance, shortcuts) || !CreateEditorControls(instance)) {
+        Close();
+        return E_FAIL;
+    }
     dpi_ = GetDpiForWindow(window);
-    fitButton_ = CreateWindowExW(0, L"BUTTON", L"适应宽度", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-        0, 0, 1, 1, window, nullptr, instance, nullptr);
-    actualButton_ = CreateWindowExW(0, L"BUTTON", L"100%", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-        0, 0, 1, 1, window, nullptr, instance, nullptr);
-    if (!fitButton_ || !actualButton_) { Close(); return E_FAIL; }
     history_ = std::move(history);
     viewport_ = {};
-    viewport_.image = {frame.image.width(), frame.image.height()};
+    viewport_.SetSourceBounds(selection_);
     LayoutEditor();
     viewport_.FitWidth();
     UpdateScrollbars();
@@ -65,6 +71,44 @@ HRESULT SelectionOverlay::OpenEditor(HINSTANCE instance, HWND owner, const Deskt
     SetForegroundWindow(window);
     SetFocus(window);
     return S_OK;
+}
+
+bool SelectionOverlay::CreateEditorControls(HINSTANCE instance) noexcept {
+    const auto button = [&](const wchar_t* label, bool visible) {
+        return CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_TABSTOP | (visible ? WS_VISIBLE : 0),
+                              0, 0, 1, 1, window_, nullptr, instance, nullptr);
+    };
+    fitButton_ = button(L"适应宽度", true);
+    actualButton_ = button(L"100%", true);
+    cropButton_ = button(L"裁剪长度", true);
+    applyCropButton_ = button(L"应用裁剪", false);
+    cancelCropButton_ = button(L"取消裁剪", false);
+    resetCropButton_ = button(L"恢复整图", false);
+    cropSizeLabel_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_CENTER | SS_CENTERIMAGE,
+                                    0, 0, 1, 1, window_, nullptr, instance, nullptr);
+    return fitButton_ && actualButton_ && cropButton_ && applyCropButton_ && cancelCropButton_ &&
+           resetCropButton_ && cropSizeLabel_;
+}
+
+bool SelectionOverlay::IsEditorButton(HWND button) const noexcept {
+    return editorMode_ && button && (button == fitButton_ || button == actualButton_ || button == cropButton_ ||
+           button == applyCropButton_ || button == cancelCropButton_ || button == resetCropButton_);
+}
+
+void SelectionOverlay::PressEditorButton(HWND button) noexcept {
+    if (busy_ || pending_ || drag_ != Drag::None) return;
+    if (button == fitButton_ || button == actualButton_) {
+        if (!ChangeView()) return;
+        const auto before = viewport_;
+        if (button == fitButton_) viewport_.FitWidth();
+        else viewport_.ZoomAt(1.0, {viewport_.canvas.left, viewport_.canvas.top});
+        RefreshEditorView(before);
+    } else if (button == cropButton_) {
+        BeginCrop();
+    } else if (cropping_) {
+        if (button == resetCropButton_) SetCropPreview(frame_->bounds);
+        else EndCrop(button == applyCropButton_);
+    }
 }
 
 POINT SelectionOverlay::ClientCursor() const noexcept {
@@ -81,30 +125,51 @@ bool SelectionOverlay::ChangeView() noexcept {
 
 void SelectionOverlay::LayoutEditor() noexcept {
     if (!window_ || !frame_ || !fitButton_ || closing_ || busy_) return;
+    if (IsCropDrag()) FinishCropDrag(false);
     const auto oldCanvas = viewport_.canvas;
     const auto oldOverview = overview_;
     RECT client{};
     GetClientRect(window_, &client);
+    if (IsRectEmpty(&client)) return;
     const int sidebar = Dip(164, dpi_), gap = Dip(10, dpi_);
     if (!editorFont_ || editorFontDpi_ != dpi_) {
         editorFont_.reset(CreateUiFont(dpi_));
         editorFontDpi_ = dpi_;
-        for (const auto control : {fitButton_, actualButton_})
+        for (const auto control : {fitButton_, actualButton_, cropButton_, applyCropButton_,
+                                   cancelCropButton_, resetCropButton_, cropSizeLabel_})
             if (editorFont_) SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(editorFont_.get()), TRUE);
     }
     const ToolbarArea area{{gap, 0, std::max<LONG>(gap + 1, client.right - sidebar), client.bottom}, dpi_};
-    const ToolbarView view{tool_, style_, !history_.empty(), history_.can_redo() && !textEdit_, paletteOpen_, true,
-                           {frame_->image.width(), frame_->image.height()}};
-    toolbar_.Layout(area, area, {0, 0, 1, 1}, view, status_);
-    viewport_.canvas = {gap, std::min<LONG>(client.bottom - 1, toolbar_.Bottom() + gap),
-                        std::max<LONG>(gap + 1, client.right - sidebar), std::max<LONG>(gap + 1, client.bottom - gap)};
+    const int buttonHeight = Dip(28, dpi_);
+    LONG headerBottom = gap + buttonHeight;
+    if (cropping_) {
+        const LONG width = std::max(1L, std::min<LONG>(Dip(100, dpi_), (area.bounds.right - 3 * gap) / 3));
+        LONG left = gap;
+        for (const auto control : {applyCropButton_, cancelCropButton_, resetCropButton_}) {
+            PlaceEditorControl(control, {left, gap, left + width, headerBottom});
+            left += width + gap;
+        }
+    } else {
+        const ToolbarView view{tool_, style_, !history_.empty(), history_.can_redo() && !textEdit_, paletteOpen_, true,
+                               viewport_.image};
+        toolbar_.Layout(area, area, {0, 0, 1, 1}, view, status_);
+        headerBottom = toolbar_.Bottom();
+    }
+    viewport_.canvas = {gap, std::min<LONG>(client.bottom - 1, headerBottom + gap),
+                        area.bounds.right, std::max<LONG>(gap + 1, client.bottom - gap)};
     if (viewport_.canvas.bottom <= viewport_.canvas.top) viewport_.canvas.bottom = viewport_.canvas.top + 1;
     viewport_.Clamp();
     const int sideX = client.right - sidebar + gap;
-    PlaceEditorControl(fitButton_, {sideX, gap, client.right - gap, gap + Dip(28, dpi_)});
-    PlaceEditorControl(actualButton_, {sideX, gap + Dip(36, dpi_), client.right - gap, gap + Dip(64, dpi_)});
-    const RECT space{sideX, gap + Dip(100, dpi_), client.right - gap, client.bottom - gap};
-    overview_ = FitImage(frame_->image, space);
+    PlaceEditorControl(fitButton_, {sideX, gap, client.right - gap, gap + buttonHeight});
+    const LONG actualY = gap + Dip(36, dpi_);
+    PlaceEditorControl(actualButton_, {sideX, actualY, client.right - gap, actualY + buttonHeight});
+    const LONG cropY = gap + Dip(72, dpi_);
+    const RECT cropControl{sideX, cropY, client.right - gap, cropY + buttonHeight};
+    PlaceEditorControl(cropButton_, cropControl);
+    PlaceEditorControl(cropSizeLabel_, cropControl);
+    const int grip = cropping_ ? Dip(kOverviewGripWidth, dpi_) : 0;
+    const RECT space{sideX + grip, Dip(146, dpi_), client.right - gap - grip, client.bottom - gap};
+    overview_ = FitImage(viewport_.image, space);
     if (overview_.right - overview_.left != oldOverview.right - oldOverview.left ||
         overview_.bottom - overview_.top != oldOverview.bottom - oldOverview.top) overviewImage_ = {};
     if (textEdit_) {
@@ -117,6 +182,150 @@ void SelectionOverlay::LayoutEditor() noexcept {
     UpdateScrollbars();
     if (!EqualRect(&oldCanvas, &viewport_.canvas) || !EqualRect(&oldOverview, &overview_))
         InvalidateRect(window_, nullptr, FALSE);
+}
+
+void SelectionOverlay::BeginCrop() noexcept {
+    if (cropping_ || !ChangeView()) return;
+    cropping_ = true;
+    paletteOpen_ = false;
+    status_ = nullptr;
+    SetCropPreview(selection_);
+    RefreshCropMode();
+}
+
+void SelectionOverlay::EndCrop(bool apply) noexcept {
+    if (!cropping_) return;
+    if (drag_ != Drag::None) AbortDrag();
+    if (apply) selection_ = cropPreview_;
+    cropping_ = false;
+    cropPreview_ = {};
+    RefreshCropMode();
+}
+
+void SelectionOverlay::RefreshCropMode() noexcept {
+    viewport_.SetSourceBounds(cropping_ ? frame_->bounds : selection_);
+    overviewImage_ = {};
+    if (cropping_) toolbar_.Hide();
+    LayoutEditor();
+    ShowWindow(cropButton_, cropping_ ? SW_HIDE : SW_SHOWNA);
+    for (const auto control : {applyCropButton_, cancelCropButton_, resetCropButton_, cropSizeLabel_})
+        ShowWindow(control, cropping_ ? SW_SHOWNA : SW_HIDE);
+    InvalidateRect(window_, nullptr, FALSE);
+    if (IsWindowVisible(window_)) SetFocus(window_);
+    RefreshCursor();
+}
+
+void SelectionOverlay::SetCropPreview(const RECT& bounds) noexcept {
+    if (EqualRect(&cropPreview_, &bounds)) return;
+    cropPreview_ = bounds;
+    wchar_t size[48]{};
+    std::swprintf(size, std::size(size), L"保留 %ld × %ld 像素", bounds.right - bounds.left, bounds.bottom - bounds.top);
+    SetWindowTextW(cropSizeLabel_, size);
+    InvalidateRect(window_, &viewport_.canvas, FALSE);
+    if (!IsRectEmpty(&overview_)) {
+        auto preview = overview_;
+        InflateRect(&preview, Dip(kOverviewGripWidth, dpi_), Dip(6, dpi_) + 1);
+        InvalidateRect(window_, &preview, FALSE);
+    }
+}
+
+SelectionOverlay::CropGuides SelectionOverlay::CropGeometry(bool overview) const noexcept {
+    CropGuides guides;
+    if (!cropping_) return guides;
+    if (overview) {
+        if (IsRectEmpty(&overview_)) return guides;
+        guides.image = overview_;
+        const LONG height = overview_.bottom - overview_.top;
+        guides.top = overview_.top + MulDiv(cropPreview_.top - viewport_.sourceOrigin.y, height, viewport_.image.cy);
+        guides.bottom = overview_.top + MulDiv(cropPreview_.bottom - viewport_.sourceOrigin.y, height, viewport_.image.cy);
+    } else {
+        const auto image = viewport_.ToClient(viewport_.SourceBounds());
+        if (!IntersectRect(&guides.image, &image, &viewport_.canvas)) return guides;
+        const auto crop = viewport_.ToClient(cropPreview_);
+        guides.top = crop.top;
+        guides.bottom = crop.bottom;
+    }
+
+    const LONG gripHalf = Dip(6, dpi_);
+    const auto grip = [&](LONG y, LONG x, LONG width) {
+        if (y < guides.image.top || y > guides.image.bottom) return RECT{};
+        RECT area{x, y - gripHalf, x + width, y + gripHalf + 1};
+        if (!overview) IntersectRect(&area, &area, &viewport_.canvas);
+        return area;
+    };
+    if (overview) {
+        // 超长图的两个边界可能显示在同一像素行，两侧的拖柄仍各自可用。
+        const LONG width = Dip(kOverviewGripWidth, dpi_);
+        guides.topGrip = grip(guides.top, overview_.left - width, width);
+        guides.bottomGrip = grip(guides.bottom, overview_.right, width);
+    } else {
+        const LONG imageWidth = guides.image.right - guides.image.left;
+        const LONG width = std::clamp(imageWidth / 3, 1L, static_cast<LONG>(Dip(36, dpi_)));
+        const LONG inset = (imageWidth - width) / 4;
+        guides.topGrip = grip(guides.top, guides.image.left + inset, width);
+        guides.bottomGrip = grip(guides.bottom, guides.image.right - inset - width, width);
+    }
+    return guides;
+}
+
+SelectionOverlay::CropHit SelectionOverlay::HitCropGrip(POINT client) const noexcept {
+    const auto preview = CropGeometry(true);
+    if (PtInRect(&preview.topGrip, client)) return {Drag::CropTop, true};
+    if (PtInRect(&preview.bottomGrip, client)) return {Drag::CropBottom, true};
+    const auto canvas = CropGeometry(false);
+    if (PtInRect(&canvas.topGrip, client)) return {Drag::CropTop, false};
+    if (PtInRect(&canvas.bottomGrip, client)) return {Drag::CropBottom, false};
+    if (!PtInRect(&canvas.image, client)) return {};
+
+    const LONG tolerance = Dip(5, dpi_);
+    const LONG top = IsRectEmpty(&canvas.topGrip) ? tolerance + 1 : std::abs(client.y - canvas.top);
+    const LONG bottom = IsRectEmpty(&canvas.bottomGrip) ? tolerance + 1 : std::abs(client.y - canvas.bottom);
+    if (top <= tolerance && top <= bottom) return {Drag::CropTop, false};
+    if (bottom <= tolerance) return {Drag::CropBottom, false};
+    return {};
+}
+
+bool SelectionOverlay::IsCropDrag() const noexcept {
+    return drag_ == Drag::CropTop || drag_ == Drag::CropBottom;
+}
+
+void SelectionOverlay::BeginCropDrag(CropHit hit, LONG clientY) noexcept {
+    drag_ = hit.edge;
+    cropOverviewDrag_ = hit.overview;
+    cropDragStart_ = cropPreview_;
+    cropDragY_ = clientY;
+    SetFocus(window_);
+    SetCapture(window_);
+    if (GetCapture() != window_) FinishCropDrag(false);
+    else SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+}
+
+void SelectionOverlay::UpdateCropDrag(LONG clientY) noexcept {
+    const double rowsPerPixel = cropOverviewDrag_ ?
+        double(viewport_.image.cy) / (overview_.bottom - overview_.top) : 1.0 / viewport_.zoom;
+    const double delta = (double(clientY) - cropDragY_) * rowsPerPixel;
+    RECT next = cropDragStart_;
+    if (drag_ == Drag::CropTop)
+        next.top = std::lround(std::clamp(next.top + delta, double(frame_->bounds.top), double(next.bottom - 1)));
+    else
+        next.bottom = std::lround(std::clamp(next.bottom + delta, double(next.top + 1), double(frame_->bounds.bottom)));
+    SetCropPreview(next);
+}
+
+void SelectionOverlay::FinishCropDrag(bool commit) noexcept {
+    const auto edge = std::exchange(drag_, Drag::None);
+    if (GetCapture() == window_) ReleaseCapture();
+    if (!commit) SetCropPreview(cropDragStart_);
+    else if (cropOverviewDrag_) CenterDocumentRow(edge == Drag::CropTop ? cropPreview_.top : cropPreview_.bottom);
+    RefreshCursor();
+}
+
+void SelectionOverlay::CenterDocumentRow(double row) noexcept {
+    const auto before = viewport_;
+    viewport_.scrollY = (row - viewport_.sourceOrigin.y) * viewport_.zoom -
+                       (viewport_.canvas.bottom - viewport_.canvas.top) / 2.0;
+    viewport_.Clamp();
+    RefreshEditorView(before);
 }
 
 void SelectionOverlay::UpdateScrollbars() noexcept {
@@ -161,7 +370,8 @@ void SelectionOverlay::ScrollEditor(int bar, UINT command) noexcept {
 
 RECT SelectionOverlay::OverviewPosition(const ImageViewport& view) const noexcept {
     if (IsRectEmpty(&overview_) || !view.image.cx || !view.image.cy) return {};
-    const RECT visible = view.Visible();
+    RECT visible = view.Visible();
+    OffsetRect(&visible, -view.sourceOrigin.x, -view.sourceOrigin.y);
     const LONG width = overview_.right - overview_.left, height = overview_.bottom - overview_.top;
     RECT box{overview_.left + MulDiv(visible.left, width, view.image.cx),
              overview_.top + MulDiv(visible.top, height, view.image.cy),
@@ -174,7 +384,7 @@ RECT SelectionOverlay::OverviewPosition(const ImageViewport& view) const noexcep
 RECT SelectionOverlay::ZoomLabel() const noexcept {
     RECT client{};
     GetClientRect(window_, &client);
-    return {client.right - Dip(154, dpi_), Dip(80, dpi_), client.right - Dip(10, dpi_), Dip(100, dpi_)};
+    return {client.right - Dip(154, dpi_), Dip(116, dpi_), client.right - Dip(10, dpi_), Dip(136, dpi_)};
 }
 
 void SelectionOverlay::RefreshEditorView(const ImageViewport& before) noexcept {
@@ -201,6 +411,35 @@ void SelectionOverlay::DrawDocumentImage(HDC dc, const Image& image, RECT bounds
     DrawImageSection(dc, image, source, viewport_.ToClient(visible));
 }
 
+void SelectionOverlay::PaintCropGuides(HDC dc, bool overview) const noexcept {
+    const auto guides = CropGeometry(overview);
+    const auto& image = guides.image;
+    if (IsRectEmpty(&image)) return;
+    const LONG top = std::clamp(guides.top, image.top, image.bottom);
+    const LONG bottom = std::clamp(guides.bottom, image.top, image.bottom);
+    const LONG width = image.right - image.left;
+    {
+        Gdiplus::Graphics graphics(dc);
+        const Gdiplus::SolidBrush shade(Gdiplus::Color(118, 0, 0, 0));
+        if (top > image.top)
+            graphics.FillRectangle(&shade, Gdiplus::Rect(image.left, image.top, width, top - image.top));
+        if (bottom < image.bottom)
+            graphics.FillRectangle(&shade, Gdiplus::Rect(image.left, bottom, width, image.bottom - bottom));
+    }
+    const auto paintGrip = [&](LONG y, const RECT& grip) {
+        if (IsRectEmpty(&grip)) return;
+        const LONG thickness = std::min<LONG>(Dip(2, dpi_), image.bottom - image.top);
+        const LONG line = std::clamp(y, image.top, image.bottom - thickness);
+        FillEditor(dc, {image.left, line, image.right, line + thickness}, kEditorAccent);
+        FillEditor(dc, grip, kEditorAccent);
+        const LONG inset = (grip.right - grip.left) / 4;
+        const LONG middle = grip.top + (grip.bottom - grip.top - 1) / 2;
+        FillEditor(dc, {grip.left + inset, middle, grip.right - inset, middle + 1}, RGB(255, 255, 255));
+    };
+    paintGrip(guides.top, guides.topGrip);
+    paintGrip(guides.bottom, guides.bottomGrip);
+}
+
 void SelectionOverlay::PaintEditor(HDC dc) noexcept {
     RECT client{};
     GetClientRect(window_, &client);
@@ -215,26 +454,31 @@ void SelectionOverlay::PaintEditor(HDC dc) noexcept {
             DrawDocumentImage(dc, frame_->image, frame_->bounds);
             DrawDocumentImage(dc, patch.image, patch.bounds);
             if (drag_ == Drag::Mark) PaintDraft(dc);
+            if (cropping_) PaintCropGuides(dc, false);
             RestoreDC(dc, saved);
         }
     }
     if (!IsRectEmpty(&overview_) && RectVisible(dc, &overview_)) {
         if (overviewImage_.empty() && SUCCEEDED(overviewImage_.Resize(overview_.right - overview_.left, overview_.bottom - overview_.top))) {
-            for (int y = 0; y < overviewImage_.height(); ++y)
+            for (int y = 0; y < overviewImage_.height(); ++y) {
+                const LONG row = viewport_.sourceOrigin.y +
+                    static_cast<LONG>(static_cast<std::int64_t>(y) * viewport_.image.cy / overviewImage_.height());
                 for (int x = 0; x < overviewImage_.width(); ++x) {
-                    const POINT point{static_cast<LONG>(static_cast<std::int64_t>(x) * frame_->image.width() / overviewImage_.width()),
-                                      static_cast<LONG>(static_cast<std::int64_t>(y) * frame_->image.height() / overviewImage_.height())};
+                    const POINT point{viewport_.sourceOrigin.x +
+                        static_cast<LONG>(static_cast<std::int64_t>(x) * viewport_.image.cx / overviewImage_.width()), row};
                     auto pixel = frame_->image.pixels()[static_cast<std::size_t>(point.y) * frame_->image.width() + point.x];
                     if (!patch.image.empty() && PtInRect(&patch.bounds, point))
                         pixel = patch.image.pixels()[static_cast<std::size_t>(point.y - patch.bounds.top) * patch.image.width() + point.x - patch.bounds.left];
                     overviewImage_.pixels()[static_cast<std::size_t>(y) * overviewImage_.width() + x] = pixel;
                 }
+            }
         }
         DrawImage(dc, overviewImage_, overview_);
         const auto box = OverviewPosition(viewport_);
-        SetDCBrushColor(dc, RGB(0, 139, 110));
+        SetDCBrushColor(dc, kEditorAccent);
         FrameRect(dc, &box, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     }
+    if (cropping_) PaintCropGuides(dc, true);
     wchar_t label[32]{};
     std::swprintf(label, std::size(label), L"缩放 %.0f%%", viewport_.zoom * 100);
     RECT text = ZoomLabel();

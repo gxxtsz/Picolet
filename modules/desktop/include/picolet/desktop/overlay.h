@@ -48,6 +48,7 @@ public:
     // 取消保存或输出失败后调用 Retry，恢复界面并保留编辑内容。
     void BeginOutput() noexcept;
     void Retry(const wchar_t* status) noexcept;
+    // 合成已应用选区内的原始像素和标注。长图裁剪预览中的临时范围不影响结果。
     HRESULT Render(Image& result) const noexcept;
 
     bool invalidated() const noexcept { return invalidated_; }
@@ -57,7 +58,16 @@ public:
 private:
     // 仅仓库内的绘制回归测试读取窗口脏区域和缓存状态，不向应用调用方增加接口。
     friend struct PaintTestAccess;
-    enum class Drag { None, Create, Move, Resize, Mark, Pan };
+    enum class Drag { None, Create, Move, Resize, Mark, Pan, CropTop, CropBottom };
+    struct CropGuides {
+        RECT image{};
+        LONG top = 0, bottom = 0;
+        RECT topGrip{}, bottomGrip{};
+    };
+    struct CropHit {
+        Drag edge = Drag::None;
+        bool overview = false;
+    };
 
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) noexcept;
     static LRESULT CALLBACK TextProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
@@ -114,6 +124,13 @@ private:
     void ScrollEditor(int bar, UINT command) noexcept;
     bool ChangeView() noexcept;
     POINT ClientCursor() const noexcept;
+    // 创建编辑器的缩放与裁剪控件。控件归编辑窗口所有，部分创建失败时由 Close 一并销毁。
+    bool CreateEditorControls(HINSTANCE instance) noexcept;
+    // 识别并分发编辑窗口的原生按钮，统一鼠标点击与键盘激活入口。
+    bool IsEditorButton(HWND button) const noexcept;
+    void PressEditorButton(HWND button) noexcept;
+    // 将原图行在画布中居中，接近首尾时限制滚动范围；也用于缩略图点击导航。
+    void CenterDocumentRow(double row) noexcept;
     // before 为本次视图操作前的快照；仅刷新画布、定位框新旧范围及变化的缩放文字。
     // 此方法同步滚动条，但不重排工具栏、不重建缩略图；位置无变化时不触发刷新。
     void RefreshEditorView(const ImageViewport& before) noexcept;
@@ -121,6 +138,23 @@ private:
     RECT OverviewPosition(const ImageViewport& view) const noexcept;
     // 缩放文字在客户区中的物理像素范围，绘制及局部刷新使用同一矩形。
     RECT ZoomLabel() const noexcept;
+
+    // 先提交正在编辑的文字，再在完整原图上预览。应用时将预览范围提交到 selection_。
+    // 取消时使用原有选区。两种退出方式都恢复编辑控件，并按最终范围重算视图。
+    void BeginCrop() noexcept;
+    void EndCrop(bool apply) noexcept;
+    void RefreshCropMode() noexcept;
+    // bounds 为原图坐标的全宽半开矩形。只更新裁后尺寸与预览，保留底图和缩略图缓存。
+    void SetCropPreview(const RECT& bounds) noexcept;
+    // 以客户区物理像素计算裁剪线和拖柄。缩略图的上下拖柄分居两侧，画布绘制与命中共用此几何。
+    CropGuides CropGeometry(bool overview) const noexcept;
+    CropHit HitCropGrip(POINT client) const noexcept;
+    void PaintCropGuides(HDC dc, bool overview) const noexcept;
+    // 鼠标捕获期间以初始客户区纵坐标计算原图行位移。取消或失去捕获时恢复本次拖动前的预览。
+    bool IsCropDrag() const noexcept;
+    void BeginCropDrag(CropHit hit, LONG clientY) noexcept;
+    void UpdateCropDrag(LONG clientY) noexcept;
+    void FinishCropDrag(bool commit) noexcept;
 
     HWND window_ = nullptr;
     HWND owner_ = nullptr;
@@ -161,10 +195,15 @@ private:
     RECT overview_{};
     Image overviewImage_;
     HWND fitButton_ = nullptr, actualButton_ = nullptr;
+    HWND cropButton_ = nullptr, applyCropButton_ = nullptr, cancelCropButton_ = nullptr, resetCropButton_ = nullptr;
+    HWND cropSizeLabel_ = nullptr;
     FontHandle editorFont_;
     UINT editorFontDpi_ = 0;
     POINT panStart_{};
     double panX_ = 0, panY_ = 0;
+    bool cropping_ = false, cropOverviewDrag_ = false;
+    RECT cropPreview_{}, cropDragStart_{};
+    LONG cropDragY_ = 0;
 };
 
 }  // namespace picolet
