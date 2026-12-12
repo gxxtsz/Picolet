@@ -771,6 +771,131 @@ struct PaintTestAccess {
         }
     }
 
+    // 用同一套实际控件模拟多种工作区。比较主栏和复制按钮的完整矩形，避免只验证按钮
+    // 仍可见却漏掉切换形状、颜色、箭头时发生的换行与整栏跳动。
+    static void TestToolbarPlacement(HINSTANCE instance) {
+        const UniqueHandle<HWND, DestroyWindow> owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"布局测试",
+            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
+        DesktopFrame frame;
+        frame.bounds = {0, 0, 1366, 728};
+        Check(owner && frame.image.Resize(1366, 728) == S_OK, "无法创建布局测试画面");
+        std::ranges::fill(frame.image.pixels(), 0xffe4edf6u);
+        for (int y = 48; y < 680; ++y)
+            std::fill_n(frame.image.pixels().data() + y * 1366 + 52, 1262,
+                        y < 124 ? 0xff234963u : y % 60 < 2 ? 0xffdce6efu : 0xfffcfdffu);
+        SelectionOverlay editor;
+        struct CloseEditor {
+            SelectionOverlay& overlay;
+            ~CloseEditor() { overlay.Close(); }
+        } cleanup{editor};
+        Check(editor.Open(instance, owner.get(), frame, {0, 0}, DefaultShortcuts()) == S_OK, "无法打开布局测试遮罩");
+        auto& bar = editor.toolbar_;
+        const auto index = [](ToolbarButton item) { return static_cast<std::size_t>(item); };
+        const auto visible = [&](ToolbarButton item) { return IsWindowVisible(bar.controls_[index(item)]) != FALSE; };
+        const auto center = [](RECT r) { return POINT{(r.left + r.right) / 2, (r.top + r.bottom) / 2}; };
+        const auto save = [&](const wchar_t* file, LONG width = 1366, LONG height = 728) {
+            Surface screen(width, height);
+            editor.PaintSelection(screen.dc());
+            screen.SaveEvidence(editor.window_, file);
+        };
+        const auto checkLayout = [&](const ToolbarArea& area) {
+            RECT hit{};
+            for (const auto& rect : {bar.main_, bar.options_, bar.palette_, bar.dimension_}) {
+                if (IsRectEmpty(&rect)) continue;
+                Check(IntersectRect(&hit, &area.bounds, &rect) && EqualRect(&hit, &rect), "工具栏或尺寸标签越出工作区");
+            }
+            Check(!IntersectRect(&hit, &bar.main_, &bar.options_) && !IntersectRect(&hit, &bar.main_, &bar.palette_) &&
+                  !IntersectRect(&hit, &bar.options_, &bar.palette_), "展开参数或色板时面板互相覆盖");
+            Check(!IsRectEmpty(&bar.dimension_) && !bar.Contains(center(bar.dimension_)), "尺寸标签仍会拦截画布点击");
+            Check(visible(ToolbarButton::Copy) && visible(ToolbarButton::Cancel), "缺少复制或取消入口");
+        };
+        for (const UINT dpi : {96u, 120u, 144u, 192u}) {
+            const ToolbarArea area{frame.bounds, dpi};
+            for (const RECT bounds : {frame.bounds, RECT{0, 0, 840, 420}, RECT{546, 280, 1366, 728}}) {
+                editor.selection_ = bounds;
+                ToolbarView view;
+                bar.Layout(area, area, bounds, view, nullptr);
+                const auto main = bar.main_, copy = bar.controlBounds_[index(ToolbarButton::Copy)];
+                Check(!IsRectEmpty(&main) && !IsRectEmpty(&copy) && bar.IsGrip(center(bar.grip_)), "缺少主栏、复制按钮或拖柄");
+                const bool sample = dpi == 144 && EqualRect(&bounds, &frame.bounds);
+                if (sample) save(L"06-全屏主栏.png");
+                for (const auto tool : {EditTool::Rectangle, EditTool::Arrow, EditTool::Text}) {
+                    view.tool = tool;
+                    for (const bool palette : {false, true}) {
+                        view.paletteOpen = palette;
+                        bar.Layout(area, area, bounds, view, nullptr);
+                        Check(EqualRect(&bar.main_, &main) && EqualRect(&bar.controlBounds_[index(ToolbarButton::Copy)], &copy),
+                              "展开参数和颜色后主栏或复制按钮发生位移");
+                        Check(!IsRectEmpty(&bar.options_) && (!palette || !IsRectEmpty(&bar.palette_)), "工具选项未显示");
+                        checkLayout(area);
+                        if (sample && tool == EditTool::Rectangle && palette) save(L"06-展开形状与色板.png");
+                    }
+                }
+            }
+        }
+        const ToolbarArea narrow{{0, 0, 420, 600}, 96};
+        editor.selection_ = narrow.bounds;
+        ToolbarView view;
+        bar.Layout(narrow, narrow, editor.selection_, view, nullptr);
+        checkLayout(narrow);
+        Check(visible(ToolbarButton::Select) && visible(ToolbarButton::More) &&
+              !visible(ToolbarButton::Reselect) && bar.overflow_[index(ToolbarButton::Reselect)],
+              "窄屏未将低频工具折叠到更多菜单");
+        save(L"06-窄屏折叠.png", 420, 600);
+
+        // 在同一工作区拖动到可用空白位置。再将主栏拖出画布，实际位置仍须可操作。
+        const ToolbarArea wide{frame.bounds, 144};
+        editor.selection_ = frame.bounds;
+        bar.Layout(wide, wide, editor.selection_, view, nullptr);
+        const auto before = bar.main_;
+        bar.MoveBy({-80, -160});
+        bar.Layout(wide, wide, editor.selection_, view, nullptr);
+        Check(!EqualRect(&before, &bar.main_) && bar.IsGrip(center(bar.grip_)), "拖动后主栏未移动或拖柄失效");
+        checkLayout(wide);
+        save(L"06-拖动主栏.png");
+        bar.MoveBy({10000, 10000});
+        bar.Layout(wide, wide, editor.selection_, view, nullptr);
+        checkLayout(wide);
+
+        editor.PressButton(ToolbarButton::Pen);
+        // 回到真实工作区和显示器 DPI，经过遮罩的拖拽入口验证取消时只还原工具栏位置。
+        editor.LayoutPanel();
+        const auto originalBar = bar.main_;
+        const auto grip = center(bar.grip_);
+        editor.BeginDrag({grip.x + frame.bounds.left, grip.y + frame.bounds.top});
+        Check(editor.drag_ == SelectionOverlay::Drag::Toolbar && GetCapture() == editor.window_,
+              "点击拖柄没有开始移动工具栏");
+        editor.UpdateDrag({grip.x + frame.bounds.left - 80, grip.y + frame.bounds.top - 140});
+        Check(!EqualRect(&bar.main_, &originalBar), "拖拽没有改变主栏位置");
+        MSG cancel{};
+        cancel.hwnd = editor.window_;
+        cancel.message = WM_KEYDOWN;
+        cancel.wParam = VK_ESCAPE;
+        Check(editor.HandleKey(cancel) && editor.drag_ == SelectionOverlay::Drag::None &&
+              GetCapture() != editor.window_ && EqualRect(&bar.main_, &originalBar) &&
+              EqualRect(&editor.selection_, &frame.bounds) && !editor.invalidated(),
+              "Esc 没有还原主栏或误取消了截图");
+        MSG toggle{};
+        toggle.hwnd = editor.window_;
+        toggle.message = WM_KEYDOWN;
+        toggle.wParam = VK_F4;
+        Check(editor.HandleKey(toggle) && !visible(ToolbarButton::Copy) && IsRectEmpty(&bar.main_) &&
+              IsRectEmpty(&bar.dimension_), "F4 没有隐藏工具栏及标签");
+        for (const POINT corner : {POINT{0, 0}, POINT{1365, 0}, POINT{0, 727}, POINT{1365, 727}}) {
+            Check(!bar.Contains(corner), "隐藏面板仍然拦截角落");
+            editor.BeginDrag(corner);
+            Check(editor.drag_ == SelectionOverlay::Drag::Mark, "画笔不能从全屏选区角落起笔");
+            editor.EndDrag({corner.x ? corner.x - 26 : 26, corner.y ? corner.y - 26 : 26});
+            Check(!visible(ToolbarButton::Copy), "落笔后工具栏自动弹回");
+        }
+        save(L"06-隐藏工具栏四角标注.png");
+        Check(editor.HandleKey(toggle) && visible(ToolbarButton::Copy) && editor.HasAnnotations(),
+              "F4 未能恢复工具栏或丢失标注");
+        editor.shortcuts_[ShortcutIndex(Shortcut::Undo)] = {0, VK_F4};
+        Check(editor.HandleKey(toggle) && visible(ToolbarButton::Copy) && editor.history_.can_redo(),
+              "F4 覆盖了用户自定义的快捷键");
+    }
+
     // Open 和 Resume 会尝试激活编辑窗口，在独立桌面运行这组用例，避免抢占用户焦点。
     // 创建失败时直接报错。测试线程退出后再关闭桌面，始终不切换用户的输入桌面。
     static void TestRecoveryOnPrivateDesktop(HINSTANCE instance) {
@@ -784,6 +909,7 @@ struct PaintTestAccess {
                 Check(SetThreadDesktop(desktop.get()) != FALSE, "无法绑定恢复测试桌面");
                 TestInterruptedSelection(instance);
                 TestTextAnchor(instance);
+                TestToolbarPlacement(instance);
             } catch (...) { failure = std::current_exception(); }
         });
         thread.join();

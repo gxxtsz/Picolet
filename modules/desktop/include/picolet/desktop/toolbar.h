@@ -14,7 +14,7 @@ namespace picolet {
 
 // 控件顺序即 Tab 顺序。主栏、参数栏和色板中的按钮都由同一个遮罩窗口接收命令。
 enum class ToolbarButton : std::size_t {
-    Select, Reselect, Fullscreen, LongCapture, RecordGif, Shapes, Arrow, Pen, Text, Mosaic, Undo, Redo, Pin, Save, Cancel, Copy,
+    Select, Reselect, Fullscreen, LongCapture, RecordGif, Shapes, Arrow, Pen, Text, Mosaic, Undo, Redo, Pin, Save, Cancel, Copy, More,
     Rectangle, Ellipse, Line, Outline, Solid, Size, Color, Red, Yellow, Green, Blue, White, Black, Count
 };
 
@@ -75,7 +75,15 @@ public:
 
     // 隐藏两级工具栏、色板和所有标签。拖动选区时可再单独调用 LayoutDimension。
     void Hide() noexcept;
+    // 只有主栏、参数栏和色板接收点击。尺寸、状态标签允许鼠标穿透到选区和画布。
     bool Contains(POINT client) const noexcept;
+    // 普通截图的主栏左侧是拖柄，隐藏期间和文档编辑时始终返回 false。
+    bool IsGrip(POINT client) const noexcept { return PtInRect(&grip_, client) != FALSE; }
+    // 返回最近一次布局实际采用的左上角，供拖动开始时记录锚点、取消拖动时恢复原位。
+    POINT Position() const noexcept { return {main_.left, main_.top}; }
+    // 以当前主栏位置加上客户区物理像素增量，下一次 Layout 将其限制在工作区内。
+    // 临时隐藏或切换标注工具保留手动位置，Close 清除。文档工具栏始终固定在顶部。
+    void MoveBy(POINT delta) noexcept;
     // 检查客户区中的候选输入框是否盖住可操作的面板和提示，供文字编辑浮窗避让。
     bool Overlaps(const RECT& box) const noexcept;
 
@@ -84,6 +92,7 @@ public:
 
     // 判断消息是否由本工具栏的控件发出。滑块值由原生控件处理，SetValue 仅同步数值标签，
     // 使拖动期间不会重排参数栏。
+    // 点击“更多”时仅列出当前折叠的操作，返回所选操作原本的按钮编号。关闭菜单返回空值。
     std::optional<ToolbarButton> Clicked(WPARAM command, LPARAM sender) const noexcept;
     bool IsButton(HWND window) const noexcept;
     bool IsSlider(HWND window) const noexcept;
@@ -119,6 +128,9 @@ private:
     UINT dimensionDpi_ = USER_DEFAULT_SCREEN_DPI;
     ToolbarView view_;
     RECT main_{}, options_{}, palette_{}, dimension_{}, status_{}, sizeLabel_{}, valueLabel_{};
+    RECT grip_{};
+    std::optional<POINT> manualPosition_;
+    std::array<bool, kCount> overflow_{};
     std::array<RECT, 5> separators_{};
     wchar_t hintText_[128]{};
     wchar_t dimensionText_[128]{};

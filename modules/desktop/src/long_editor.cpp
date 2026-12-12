@@ -149,6 +149,9 @@ void SelectionOverlay::LayoutEditor() noexcept {
             PlaceEditorControl(control, {left, gap, left + width, headerBottom});
             left += width + gap;
         }
+    } else if (toolbarHidden_) {
+        toolbar_.Hide();
+        headerBottom = 0;
     } else {
         toolbar_.HistoryTips(history_.UndoLabel(), history_.RedoLabel());
         const ToolbarView view{tool_, style_, history_.can_undo(), history_.can_redo() && !textEdit_, paletteOpen_, true,

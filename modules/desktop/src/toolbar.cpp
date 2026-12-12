@@ -4,8 +4,10 @@
 #include <gdiplus.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cwchar>
 #include <initializer_list>
+#include <limits>
 
 namespace picolet {
 namespace {
@@ -37,7 +39,7 @@ constexpr std::array<ControlSpec, Index(Button::Count)> kControls{{
     {L"形状"}, {L"箭头"}, {L"画笔"}, {L"文字"}, {L"马赛克"},
     {L"撤销", Shortcut::Undo}, {L"重做", Shortcut::Redo},
     {L"贴图", Shortcut::Pin}, {L"另存为 PNG", Shortcut::Save}, {L"取消", Shortcut::Cancel},
-    {L"完成并复制", Shortcut::Copy}, {L"矩形"}, {L"椭圆"}, {L"直线"}, {L"描边"}, {L"实心"},
+    {L"完成并复制", Shortcut::Copy}, {L"更多操作"}, {L"矩形"}, {L"椭圆"}, {L"直线"}, {L"描边"}, {L"实心"},
     {L"粗细或字号"}, {L"标注颜色"}, {L"红色"}, {L"黄色"}, {L"绿色"}, {L"蓝色"}, {L"白色"}, {L"黑色"},
 }};
 
@@ -178,6 +180,9 @@ void Glyph(Graphics& g, Button button, RECT rect, UINT dpi, COLORREF ink, COLORR
     case Button::Copy:
         line({{3, 12}, {9, 18}, {21, 6}});
         break;
+    case Button::More:
+        for (int x : {3, 10, 17}) g.FillEllipse(&fill, x, 10, 4, 4);
+        break;
     case Button::Rectangle:
         g.DrawRectangle(&pen, 4, 5, 16, 14);
         break;
@@ -272,6 +277,50 @@ RECT Place(const RECT& work, LONG left, LONG top, LONG width, LONG height) noexc
     return {left, top, left + width, top + height};
 }
 
+// 先尝试工具旁的理想位置，空间不足时检查已有面板的四边和工作区边缘。
+// 所有候选都先限制在当前屏幕内，只移动新展开的面板，已经定位的主栏不参与重排。
+RECT PlaceFree(const RECT& work, LONG left, LONG top, LONG width, LONG height, LONG gap,
+               std::initializer_list<RECT> obstacles) noexcept {
+    const auto clear = [&](const RECT& candidate) {
+        RECT overlap{};
+        for (const auto& obstacle : obstacles)
+            if (IntersectRect(&overlap, &obstacle, &candidate)) return false;
+        return true;
+    };
+    const RECT ideal = Place(work, left, top, width, height);
+    if (clear(ideal)) return ideal;
+    RECT closest{};
+    auto distance = (std::numeric_limits<std::int64_t>::max)();
+    const auto consider = [&](LONG x, LONG y) {
+        const RECT candidate = Place(work, x, y, width, height);
+        const auto cost = std::abs(std::int64_t(candidate.left) - ideal.left) +
+                          std::abs(std::int64_t(candidate.top) - ideal.top);
+        if (cost < distance && clear(candidate)) {
+            closest = candidate;
+            distance = cost;
+        }
+    };
+    const auto row = [&](LONG y) {
+        consider(left, y);
+        consider(work.left, y);
+        consider(work.right - width, y);
+        for (const auto& rect : obstacles) {
+            if (IsRectEmpty(&rect)) continue;
+            consider(rect.left - gap - width, y);
+            consider(rect.right + gap, y);
+        }
+    };
+    row(top);
+    row(work.top);
+    row(work.bottom - height);
+    for (const auto& rect : obstacles) {
+        if (IsRectEmpty(&rect)) continue;
+        row(rect.top - gap - height);
+        row(rect.bottom + gap);
+    }
+    return closest;
+}
+
 void Offset(RECT& rect, LONG x, LONG y) noexcept {
     if (!IsRectEmpty(&rect)) OffsetRect(&rect, x, y);
 }
@@ -362,6 +411,9 @@ void CaptureToolbar::Close() noexcept {
     main_ = options_ = palette_ = dimension_ = status_ = sizeLabel_ = valueLabel_ = {};
     separators_.fill({});
     controlBounds_.fill({});
+    grip_ = {};
+    manualPosition_.reset();
+    overflow_.fill(false);
     layoutValid_ = false;
     dimensionWidth_ = 0;
     controlPaintBuffer_.Reset();
@@ -379,8 +431,20 @@ void CaptureToolbar::Hide() noexcept {
     SendMessageW(tooltip_, TTM_POP, 0, 0);
     for (const auto control : controls_) ShowWindow(control, SW_HIDE);
     hovered_ = nullptr;
+    grip_ = {};
+    overflow_.fill(false);
     main_ = options_ = palette_ = dimension_ = status_ = sizeLabel_ = valueLabel_ = {};
     separators_.fill({});
+}
+
+void CaptureToolbar::MoveBy(POINT delta) noexcept {
+    if (view_.document || IsRectEmpty(&grip_) || (!delta.x && !delta.y)) return;
+    const auto& work = lastWork_.bounds;
+    manualPosition_ = POINT{
+        static_cast<LONG>(std::clamp<std::int64_t>(std::int64_t(main_.left) + delta.x, work.left, work.right)),
+        static_cast<LONG>(std::clamp<std::int64_t>(std::int64_t(main_.top) + delta.y, work.top, work.bottom))
+    };
+    layoutValid_ = false;
 }
 
 bool CaptureToolbar::OverlapsBars(const RECT& rect) const noexcept {
@@ -405,7 +469,8 @@ void CaptureToolbar::LayoutDimension(const ToolbarArea& screen, const RECT& sele
         next = Place(screen.bounds, selection.left, above, dimensionWidth_, height);
         if (above < screen.bounds.top || OverlapsBars(next)) {
             const LONG inset = std::min(gap, selection.bottom - selection.top - 1);
-            next = Place(screen.bounds, selection.left, selection.top + inset, dimensionWidth_, height);
+            next = PlaceFree(screen.bounds, selection.left, selection.top + inset, dimensionWidth_, height,
+                             gap, {main_, options_, palette_});
         }
     }
     if (EqualRect(&dimension_, &next) && !lstrcmpW(text, dimensionText_) && !fontChanged) return;
@@ -463,21 +528,44 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     const LONG optionButton = Dip(32, dpi);
     const bool selected = !IsRectEmpty(&selection);
     std::array<RECT, kCount> boxes{};
-    Rows main{inner, mainButton, spacing};
-    const auto addGroup = [&](Button first, Button last, std::size_t group) {
-        const auto count = static_cast<LONG>(Index(last) - Index(first) + 1);
-        if (group) main.Group(count * mainButton + (count - 1) * spacing, dividerGap, separators_[group - 1]);
-        for (auto i = Index(first); i <= Index(last); ++i) main.Add(boxes[i], mainButton);
+    // 折叠顺序只取决于可用宽度和会话类型。切换工具、展开颜色或撤销不会使主按钮跳行。
+    constexpr Button collapseOrder[]{
+        Button::Reselect, Button::Redo, Button::Fullscreen, Button::RecordGif, Button::LongCapture,
+        Button::Pin, Button::Pen, Button::Mosaic, Button::Undo, Button::Shapes, Button::Save,
+        Button::Text, Button::Arrow, Button::Select, Button::Cancel
     };
-    if (selected) {
-        if (view.document) main.Add(boxes[Index(Button::Select)], mainButton);
-        else addGroup(Button::Select, Button::RecordGif, 0);
-        addGroup(Button::Shapes, Button::Mosaic, 1);
-        addGroup(Button::Undo, Button::Redo, 2);
-        addGroup(Button::Pin, Button::Copy, 3);
-    } else {
-        main.Add(boxes[Index(Button::Fullscreen)], mainButton);
-        main.Add(boxes[Index(Button::Cancel)], mainButton);
+    Rows main{inner, mainButton, spacing};
+    overflow_.fill(false);
+    bool more = false;
+    const auto layoutMain = [&] {
+        main = Rows{inner, mainButton, spacing};
+        boxes.fill({});
+        separators_.fill({});
+        grip_ = {};
+        if (!view.document) main.Add(grip_, std::min<LONG>(Dip(18, dpi), std::max(1L, inner / 6)));
+        const auto group = [&](Button first, Button last, std::size_t index) {
+            LONG count = 0;
+            for (auto i = Index(first); i <= Index(last); ++i) if (!overflow_[i]) ++count;
+            if (!count) return;
+            if (index) main.Group(count * mainButton + (count - 1) * spacing, dividerGap, separators_[index - 1]);
+            for (auto i = Index(first); i <= Index(last); ++i) if (!overflow_[i]) main.Add(boxes[i], mainButton);
+        };
+        if (selected) {
+            group(Button::Select, view.document ? Button::Select : Button::RecordGif, 0);
+            group(Button::Shapes, Button::Mosaic, 1);
+            group(Button::Undo, Button::Redo, 2);
+            group(Button::Pin, more ? Button::More : Button::Copy, 3);
+        } else {
+            main.Add(boxes[Index(Button::Fullscreen)], mainButton);
+            main.Add(boxes[Index(Button::Cancel)], mainButton);
+        }
+    };
+    layoutMain();
+    for (const auto button : collapseOrder) {
+        if (!selected || main.Height() <= mainButton) break;
+        if (IsRectEmpty(&boxes[Index(button)])) continue;
+        overflow_[Index(button)] = more = true;
+        layoutMain();
     }
 
     Rows options{inner, optionButton, spacing};
@@ -517,70 +605,68 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     const LONG mainWidth = main.width + 2 * pad;
     const LONG optionHeight = hasOptions ? options.Height() + 2 * pad : 0;
     const LONG paletteHeight = palette.width ? palette.Height() + 2 * pad : 0;
-    const LONG blockHeight = mainHeight + (optionHeight ? gap + optionHeight : 0) +
-                             (paletteHeight ? gap + paletteHeight : 0);
-    const LONG below = work.bottom - selection.bottom - gap;
-    const LONG above = selection.top - work.top - gap;
-    const bool flipAbove = !view.document && selected && below < blockHeight && above >= blockHeight;
-    const bool putBelow = !flipAbove;
+    // 先独立定位主栏，参数区再选择朝向。向上时也只为主栏本身预留高度。
+    const bool below = work.bottom - selection.bottom >= mainHeight + gap;
+    const bool above = !below && selection.top - work.top >= mainHeight + gap;
     LONG desiredTop = work.top + tagHeight + gap;
-    if (selected) {
-        if (flipAbove) desiredTop = selection.top - gap - blockHeight;
-        else if (below >= blockHeight) desiredTop = selection.bottom + gap;
-        else desiredTop = selection.bottom - gap - blockHeight;
-    }
-    const LONG blockTop = view.document ? work.top + gap :
-        std::clamp(desiredTop, work.top, std::max(work.top, work.bottom - blockHeight));
-    const LONG mainX = view.document ? work.left : selected ? selection.right - mainWidth : (work.left + work.right - mainWidth) / 2;
-    main_ = Place(work, mainX, putBelow ? blockTop : blockTop + blockHeight - mainHeight, mainWidth, mainHeight);
+    if (selected) desiredTop = below ? selection.bottom + gap : (above ? selection.top : selection.bottom) - gap - mainHeight;
+    POINT origin{selected ? selection.right - mainWidth : (work.left + work.right - mainWidth) / 2, desiredTop};
+    if (view.document) origin = {work.left, work.top + gap};
+    else if (manualPosition_) origin = *manualPosition_;
+    main_ = Place(work, origin.x, origin.y, mainWidth, mainHeight);
+    Offset(grip_, main_.left + pad, main_.top + pad);
     if (hasOptions) {
-        const auto& activeBox = boxes[Index(ToolButton(view.tool))];
-        options_ = Place(work, main_.left + activeBox.left,
-                         putBelow ? main_.bottom + gap : main_.top - gap - optionHeight,
-                         options.width + 2 * pad, optionHeight);
-        if (paletteHeight) {
+        const auto tool = ToolButton(view.tool);
+        const auto& activeBox = boxes[Index(overflow_[Index(tool)] ? Button::More : tool)];
+        const LONG roomBelow = work.bottom - main_.bottom;
+        const LONG roomAbove = main_.top - work.top;
+        // 预留一行色板，避免点开颜色时参数栏和颜色按钮突然交换方向。
+        const LONG desiredSpace = 2 * gap + optionHeight + palette.height + 2 * pad;
+        const bool downward = view.document ||
+            ((roomBelow >= desiredSpace && roomAbove >= desiredSpace)
+                ? main_.top >= selection.top : roomBelow >= roomAbove);
+        options_ = PlaceFree(work, main_.left + activeBox.left,
+                             downward ? main_.bottom + gap : main_.top - gap - optionHeight,
+                             options.width + 2 * pad, optionHeight, gap, {main_});
+        if (paletteHeight && !IsRectEmpty(&options_)) {
             const auto& colorBox = boxes[Index(Button::Color)];
-            palette_ = Place(work, options_.left + pad + colorBox.right - palette.width - 2 * pad,
-                             putBelow ? options_.bottom + gap : options_.top - gap - paletteHeight,
-                             palette.width + 2 * pad, paletteHeight);
+            palette_ = PlaceFree(work, options_.left + colorBox.right - palette.width,
+                                 downward ? options_.bottom + gap : options_.top - gap - paletteHeight,
+                                 palette.width + 2 * pad, paletteHeight, gap, {main_, options_});
         }
     }
     for (std::size_t i = 0; i < separators_.size(); ++i) {
         const auto& area = i < 3 ? main_ : options_;
-        Offset(separators_[i], area.left + pad, area.top + pad);
+        if (IsRectEmpty(&area)) separators_[i] = {};
+        else Offset(separators_[i], area.left + pad, area.top + pad);
     }
+    if (IsRectEmpty(&options_)) sizeLabel_ = valueLabel_ = {};
     Offset(sizeLabel_, options_.left + pad, options_.top + pad);
     Offset(valueLabel_, options_.left + pad, options_.top + pad);
 
-    const auto placeTag = [&](LONG width, LONG left, LONG top) {
-        RECT tag = Place(work, left, top, width, tagHeight);
-        if (OverlapsBars(tag)) {
-            tag = Place(work, left, selected ? selection.top + gap : main_.bottom + gap, width, tagHeight);
-        }
-        return tag;
-    };
     if (selected) {
         if (view.document) {
             if (!dimensionFont_ || dimensionDpi_ != labelScreen.dpi) dimensionFont_.reset(CreateUiFont(labelScreen.dpi));
             dimensionDpi_ = labelScreen.dpi;
             dimensionWidth_ = 0;
             std::swprintf(dimensionText_, std::size(dimensionText_), L"%ld × %ld 像素", view.imageSize.cx, view.imageSize.cy);
-            dimension_ = {work.left + gap, blockTop + blockHeight + gap,
-                          work.left + Dip(230, dpi), blockTop + blockHeight + gap + tagHeight};
+            const LONG top = std::max({main_.bottom, options_.bottom, palette_.bottom}) + gap;
+            dimension_ = PlaceFree(work, work.left + gap, top, Dip(220, dpi), tagHeight, gap, {main_, options_, palette_});
         } else LayoutDimension(labelScreen, selection);
     } else {
         dimensionFont_.reset();
         dimensionDpi_ = dpi;
         lstrcpynW(dimensionText_, hintText_, static_cast<int>(std::size(dimensionText_)));
         const LONG width = TextWidth(parent_, font_.get(), dimensionText_) + Dip(16, dpi);
-        dimension_ = placeTag(width, (work.left + work.right - width) / 2, main_.top - gap - tagHeight);
+        dimension_ = PlaceFree(work, (work.left + work.right - width) / 2, main_.top - gap - tagHeight,
+                               width, tagHeight, gap, {main_});
     }
     if (*statusText_) {
         const LONG width = TextWidth(parent_, font_.get(), statusText_) + Dip(16, dpi);
-        if (dimension_.right + gap + width <= work.right)
-            status_ = placeTag(width, dimension_.right + gap, dimension_.top);
-        else
-            status_ = placeTag(width, dimension_.left, dimension_.bottom + gap);
+        const bool alongside = dimension_.right + gap + width <= work.right;
+        status_ = PlaceFree(work, alongside ? dimension_.right + gap : dimension_.left,
+                            alongside ? dimension_.top : dimension_.bottom + gap,
+                            width, tagHeight, gap, {main_, options_, palette_, dimension_});
     }
 
     if (bool(IsWindowEnabled(controls_[Index(Button::Undo)])) != view.canUndo) EnableWindow(controls_[Index(Button::Undo)], view.canUndo);
@@ -638,8 +724,7 @@ bool CaptureToolbar::Overlaps(const RECT& box) const noexcept {
 }
 
 bool CaptureToolbar::Contains(POINT client) const noexcept {
-    return PtInRect(&main_, client) || PtInRect(&options_, client) || PtInRect(&palette_, client) ||
-           PtInRect(&dimension_, client) || PtInRect(&status_, client);
+    return PtInRect(&main_, client) || PtInRect(&options_, client) || PtInRect(&palette_, client);
 }
 
 std::optional<ToolbarButton> CaptureToolbar::Clicked(WPARAM command, LPARAM sender) const noexcept {
@@ -647,8 +732,27 @@ std::optional<ToolbarButton> CaptureToolbar::Clicked(WPARAM command, LPARAM send
     if (HIWORD(command) != BN_CLICKED || id < kControlBase || id >= kControlBase + kCount) return std::nullopt;
     const auto index = id - kControlBase;
     const auto button = static_cast<Button>(index);
-    if (button != Button::Size && sender && controls_[index] == reinterpret_cast<HWND>(sender)) return button;
-    return std::nullopt;
+    if (button == Button::Size || !sender || controls_[index] != reinterpret_cast<HWND>(sender)) return std::nullopt;
+    if (button != Button::More) return button;
+
+    // 复用正式按钮的名称、快捷键、当前状态和禁用条件。对同一命令只走一次遮罩分发。
+    const MenuHandle menu(CreatePopupMenu());
+    RECT rect{};
+    if (!menu || !GetWindowRect(controls_[index], &rect)) return std::nullopt;
+    for (std::size_t i = 0; i < overflow_.size(); ++i) {
+        if (!overflow_[i]) continue;
+        UINT flags = MF_STRING;
+        if (!IsWindowEnabled(controls_[i])) flags |= MF_GRAYED;
+        if (Active(static_cast<Button>(i), view_)) flags |= MF_CHECKED;
+        AppendMenuW(menu.get(), flags, kControlBase + i, tooltipText_[i].data());
+    }
+    SendMessageW(tooltip_, TTM_POP, 0, 0);
+    TPMPARAMS params{sizeof(TPMPARAMS), rect};
+    const UINT choice = TrackPopupMenuEx(menu.get(), TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_RIGHTALIGN,
+                                         rect.right, rect.bottom, parent_, &params);
+    if (choice < kControlBase || choice >= kControlBase + kCount || !overflow_[choice - kControlBase])
+        return std::nullopt;
+    return static_cast<Button>(choice - kControlBase);
 }
 
 bool CaptureToolbar::IsButton(HWND window) const noexcept {
@@ -705,6 +809,16 @@ void CaptureToolbar::Paint(HDC dc) const noexcept {
         const SolidBrush divider(Opaque(kBorder));
         for (const auto& rect : separators_) {
             if (!IsRectEmpty(&rect)) graphics.FillRectangle(&divider, Box(rect));
+        }
+        if (!IsRectEmpty(&grip_)) {
+            const SolidBrush dots(Opaque(kMuted));
+            const int size = std::max(2, Dip(3, dpi_));
+            const int pitch = Dip(6, dpi_);
+            const int left = (grip_.left + grip_.right - pitch - size) / 2;
+            const int top = (grip_.top + grip_.bottom - size) / 2 - pitch;
+            for (int row = 0; row < 3; ++row)
+                for (int column = 0; column < 2; ++column)
+                    graphics.FillEllipse(&dots, left + column * pitch, top + row * pitch, size, size);
         }
     }
     const auto previous = font_ ? SelectObject(dc, font_.get()) : nullptr;

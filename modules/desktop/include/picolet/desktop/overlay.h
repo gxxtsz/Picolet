@@ -65,7 +65,7 @@ public:
 private:
     // 仅仓库内的绘制回归测试读取窗口脏区域和缓存状态，不向应用调用方增加接口。
     friend struct PaintTestAccess;
-    enum class Drag { None, Create, Move, Resize, Mark, Pan, CropTop, CropBottom };
+    enum class Drag { None, Create, Move, Resize, Mark, Pan, CropTop, CropBottom, Toolbar };
     struct CropGuides {
         RECT image{};
         LONG top = 0, bottom = 0;
@@ -207,6 +207,9 @@ private:
     bool closing_ = false;
     bool composingText_ = false;
     bool paletteOpen_ = false;
+    bool toolbarHidden_ = false;  // 本次编辑临时隐藏，继续拖动选区或绘制时保持隐藏。
+    bool menuActive_ = false;     // 原生菜单暂时接管输入，此时不挂起整次截图。
+    POINT barOrigin_{};           // 拖动把手前的客户区坐标，用于取消和越界后准确回退。
     bool editorMode_ = false;
     bool suspended_ = false;
     ImageViewport viewport_;

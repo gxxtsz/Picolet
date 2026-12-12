@@ -135,6 +135,7 @@ void SelectionOverlay::CancelCurrent() noexcept {
     if (drag_ != Drag::None) { AbortDrag(); return; }
     if (paletteOpen_) { paletteOpen_ = false; LayoutPanel(); return; }
     if (textEdit_) { if (!composingText_) FinishText(false); return; }
+    if (toolbarHidden_) { toolbarHidden_ = false; LayoutPanel(); return; }
     if (cropping_) { EndCrop(false); return; }
     if (!IsRectEmpty(&beforeReselect_)) {
         selection_ = std::exchange(beforeReselect_, RECT{});
@@ -166,6 +167,7 @@ void SelectionOverlay::CommitReselection() noexcept {
 
 void SelectionOverlay::Close() noexcept {
     beforeReselect_ = {};
+    toolbarHidden_ = menuActive_ = false;
     closing_ = true;
     drag_ = Drag::None;
     toolbar_.Close();
@@ -229,6 +231,7 @@ void SelectionOverlay::BeginOutput() noexcept {
 
 void SelectionOverlay::Retry(const wchar_t* status) noexcept {
     busy_ = pending_ = false;
+    if (status) toolbarHidden_ = false;
     status_ = status;
     LayoutPanel();
     SetForegroundWindow(window_);
@@ -264,6 +267,17 @@ bool SelectionOverlay::HandleKey(const MSG& message) noexcept {
     } else if (down && ((message.wParam == VK_ESCAPE && !mods) ||
                         (message.wParam == VK_RETURN && mods == MOD_CONTROL))) {
         if (!repeat && !composingText_) FinishText(message.wParam == VK_RETURN);
+        return true;
+    }
+    // 可配置快捷键优先。隐藏时保留画布输入，避免把 Tab 焦点留在不可见的子控件。
+    if (down && message.wParam == VK_F4 && !mods && !textEdit_ && !cropping_ && drag_ == Drag::None) {
+        if (!repeat) {
+            toolbarHidden_ = !toolbarHidden_;
+            paletteOpen_ = false;
+            SetFocus(window_);
+            LayoutPanel();
+            RefreshCursor();
+        }
         return true;
     }
     if (down && message.wParam == VK_TAB && !(mods & ~MOD_SHIFT) && drag_ == Drag::None) {
@@ -363,11 +377,13 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
             return reinterpret_cast<LRESULT>(GetStockObject(light ? BLACK_BRUSH : WHITE_BRUSH));
         }
         break;
+    case WM_ENTERMENULOOP: menuActive_ = true; break;
+    case WM_EXITMENULOOP: menuActive_ = false; break;
     case WM_ACTIVATE:
         if (LOWORD(wparam) != WA_INACTIVE) {
             activated_ = true;
             if (!busy_ && !closing_) SetFocus(textEdit_ ? textEdit_ : window_);
-        } else if (activated_ && !busy_ && !closing_ && !suspended_ && !editorMode_ && !pending_) {
+        } else if (activated_ && !menuActive_ && !busy_ && !closing_ && !suspended_ && !editorMode_ && !pending_) {
             if (drag_ != Drag::None) AbortDrag();
             if (!IsRectEmpty(&selection_) || !IsRectEmpty(&beforeReselect_)) PostAction(OverlayAction::Interrupt);
             else Cancel();
@@ -399,7 +415,9 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
             PressEditorButton(reinterpret_cast<HWND>(lparam));
             return 0;
         }
-        if (const auto button = toolbar_.Clicked(wparam, lparam)) {
+        if (!pending_ && !busy_ && !cropping_) {
+            const auto button = toolbar_.Clicked(wparam, lparam);
+            if (!button) break;
             if (!pending_ && !busy_ && !cropping_) PressButton(*button);
             return 0;
         }
@@ -424,6 +442,10 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
                 return 0;
             }
             if (editorMode_ && !PtInRect(&viewport_.canvas, client)) return 0;
+            if (toolbar_.IsGrip(client)) {
+                BeginDrag(point);
+                return 0;
+            }
             if (!toolbar_.Contains(client)) {
                 const bool hadPalette = std::exchange(paletteOpen_, false);
                 if (FinishText(true)) BeginDrag(point);
@@ -662,6 +684,10 @@ void SelectionOverlay::SetCanvasCursor(POINT point) noexcept {
         return;
     }
     const POINT client{point.x - frame_->bounds.left, point.y - frame_->bounds.top};
+    if (drag_ == Drag::Toolbar || (drag_ == Drag::None && !busy_ && toolbar_.IsGrip(client))) {
+        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        return;
+    }
     if (drag_ == Drag::None && (busy_ || toolbar_.Contains(client))) {
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         return;
@@ -733,6 +759,14 @@ Annotation SelectionOverlay::MakeMark(POINT point) const noexcept {
 void SelectionOverlay::BeginDrag(POINT point) noexcept {
     start_ = point;
     original_ = selection_;
+    if (!editorMode_ && toolbar_.IsGrip({point.x - frame_->bounds.left, point.y - frame_->bounds.top})) {
+        if (composingText_) return;
+        drag_ = Drag::Toolbar;
+        barOrigin_ = toolbar_.Position();
+        SetCapture(window_);
+        if (GetCapture() != window_) drag_ = Drag::None;
+        return;
+    }
     if (editorMode_ && (cropping_ || tool_ == EditTool::Select)) {
         drag_ = Drag::Pan;
         panStart_ = ClientCursor();
@@ -765,7 +799,7 @@ void SelectionOverlay::BeginDrag(POINT point) noexcept {
         }
         SetCanvasCursor(point);
         if (!editorMode_ && drag_ != Drag::Mark && !IsRectEmpty(&selection_)) {
-            toolbar_.LayoutDimension(DimensionScreen(), ToClient(selection_));
+            if (!toolbarHidden_) toolbar_.LayoutDimension(DimensionScreen(), ToClient(selection_));
             RepaintSelection(selection_);
         }
     }
@@ -775,6 +809,12 @@ void SelectionOverlay::UpdateDrag(POINT point) noexcept {
     const RECT previous = selection_;
     const POINT delta{point.x - start_.x, point.y - start_.y};
     switch (drag_) {
+    case Drag::Toolbar: {
+        const auto current = toolbar_.Position();
+        toolbar_.MoveBy({barOrigin_.x + delta.x - current.x, barOrigin_.y + delta.y - current.y});
+        LayoutPanel();
+        return;
+    }
     case Drag::CropTop:
     case Drag::CropBottom:
         UpdateCropDrag(ClientCursor().y);
@@ -821,7 +861,7 @@ void SelectionOverlay::UpdateDrag(POINT point) noexcept {
     default: return;
     }
     if (!EqualRect(&selection_, &previous)) {
-        toolbar_.LayoutDimension(DimensionScreen(), ToClient(selection_));
+        if (!toolbarHidden_) toolbar_.LayoutDimension(DimensionScreen(), ToClient(selection_));
         RepaintSelection(previous);
     }
 }
@@ -831,7 +871,7 @@ void SelectionOverlay::EndDrag(POINT point) noexcept {
     if (IsCropDrag()) { FinishCropDrag(true); return; }
     const auto finished = std::exchange(drag_, Drag::None);
     if (GetCapture() == window_) ReleaseCapture();
-    if (finished == Drag::Pan) { RefreshCursor(); return; }
+    if (finished == Drag::Pan || finished == Drag::Toolbar) { RefreshCursor(); return; }
     if (finished == Drag::Create) CommitReselection();
     bool contentChanged = false;
     if (finished == Drag::Mark && (draft_.tool == EditTool::Pen || !SamePoint(draft_.first, draft_.last))) {
@@ -849,6 +889,14 @@ void SelectionOverlay::AbortDrag() noexcept {
     if (IsCropDrag()) { FinishCropDrag(false); return; }
     const RECT previous = selection_;
     const auto aborted = std::exchange(drag_, Drag::None);
+    if (aborted == Drag::Toolbar) {
+        const auto current = toolbar_.Position();
+        toolbar_.MoveBy({barOrigin_.x - current.x, barOrigin_.y - current.y});
+        if (GetCapture() == window_) ReleaseCapture();
+        LayoutPanel();
+        RefreshCursor();
+        return;
+    }
     selection_ = original_;
     draft_ = {};
     if (GetCapture() == window_) ReleaseCapture();
@@ -1019,7 +1067,8 @@ ToolbarArea SelectionOverlay::DimensionScreen() const noexcept {
 
 void SelectionOverlay::LayoutPanel() noexcept {
     if (editorMode_) { LayoutEditor(); return; }
-    if (closing_ || busy_ || drag_ != Drag::None || !window_) return;
+    if (closing_ || busy_ || (drag_ != Drag::None && drag_ != Drag::Toolbar) || !window_) return;
+    if (toolbarHidden_) { toolbar_.Hide(); LayoutText(); return; }
     const bool selected = !IsRectEmpty(&selection_);
     const HMONITOR monitor = selected ? MonitorFromRect(&selection_, MONITOR_DEFAULTTONEAREST)
                                       : MonitorFromPoint(anchor_, MONITOR_DEFAULTTONEAREST);
