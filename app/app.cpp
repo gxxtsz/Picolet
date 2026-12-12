@@ -1,3 +1,4 @@
+#include "privacy.h"
 #include <picolet/capture/capture_edit.h>
 #include <picolet/capture/image.h>
 #include <picolet/capture/scroll_stitcher.h>
@@ -44,7 +45,7 @@ constexpr UINT kCaptureRequest = WM_APP + 4;
 constexpr UINT_PTR kGifRecordingTimer = 0x5047;
 constexpr UINT_PTR kInterruptedTimer = 0x5048;
 constexpr UINT kInterruptedLifetime = 5 * 60 * 1000;
-enum TrayCommand : UINT { TrayCapture = 2001, TraySettings, TrayExit, TrayRestartElevated, TrayRestore, TrayDiscard, TrayGuide, TrayDirectory };
+enum TrayCommand : UINT { TrayCapture = 2001, TraySettings, TrayExit, TrayRestartElevated, TrayRestore, TrayDiscard, TrayGuide, TrayDirectory, TrayPrivacy };
 enum class Operation { Idle, PendingCapture, Selecting, Scrolling, RecordingGif, EditingLong, EditingSettings, Output, Restarting, Exiting };
 
 // 遮罩保存指向冻结帧的指针，原生窗口又保存指向遮罩的指针。挂起和恢复仅转移所有权，
@@ -133,6 +134,8 @@ private:
     void HandleTrayMessage(WPARAM wparam, LPARAM lparam) noexcept;
     void ShowTrayMenu(POINT anchor) noexcept;
     void ShowSettings() noexcept;
+    // 在托盘打开内存历史、临时文件统计与清理。历史输出只读所选成品，不产生重复记录。
+    void ManagePrivacy() noexcept;
     // 只定位当前进程所在文件夹。绝不打开启动登记中可能已过期或指向别处的路径。
     void OpenProgramDirectory() noexcept;
     // 托盘就绪后显示引导。开机启动不弹前台窗口，手动打开引导不会重复写首次标记。
@@ -200,6 +203,7 @@ private:
     RECT lastArea_{};  // 仅保存成功输出时的桌面区域。显示器变化、锁屏和进程退出即失效。
     bool longEditing_ = false;
     PinWindows pins_;
+    ScreenshotHistory history_;
     HWND editingPin_ = nullptr;
 };
 
@@ -221,6 +225,8 @@ bool App::Initialize() noexcept {
     if (!CreateWindowExW(WS_EX_TOOLWINDOW, kControllerClass, kTitle, WS_POPUP,
                          0, 0, 0, 0, nullptr, nullptr, instance_, this)) return false;
     sessionNotifications_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
+    // 没有可靠的会话变更通知就不能保证锁屏清空，因此本次启动暂不保留图片。
+    history_.Enable(sessionNotifications_ && ReadHistoryEnabled());
     CleanupGifClipboardFiles();
     if (AddTrayIcon()) return true;
     // 登录启动时 Explorer 可能仍在初始化：保留消息循环异步等待，不阻塞界面线程。
@@ -319,6 +325,8 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
         return 0;
     case WM_DESTROY:
         operation_ = Operation::Exiting;
+        ClosePrivacyDialog();
+        history_.Clear();
         CancelPngExport();
         if (sessionNotifications_) WTSUnRegisterSessionNotification(window_);
         DiscardInterrupted();
@@ -435,6 +443,7 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
     }
     AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
     AppendGifOptions(menu.get(), ReadGifOptions());
+    AppendMenuW(menu.get(), MF_STRING, TrayPrivacy, L"隐私与截图历史…");
     AppendMenuW(menu.get(), MF_STRING, TrayGuide, L"截图使用引导…");
     AppendMenuW(menu.get(), MF_STRING, TraySettings, StartupNeedsAttention() ? L"设置…\t启动路径需更新" : L"设置…");
     AppendMenuW(menu.get(), MF_STRING, TrayDirectory, L"打开程序目录\tPicolet " PICOLET_VERSION_WTEXT);
@@ -477,6 +486,7 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
     case TrayGuide: Guide(false); break;
     case TraySettings: ShowSettings(); break;
     case TrayDirectory: OpenProgramDirectory(); break;
+    case TrayPrivacy: ManagePrivacy(); break;
     case TrayRestartElevated:
     case TrayExit:
         if (ConfirmClosingPins()) {
@@ -697,6 +707,8 @@ void App::HandleSessionChange(WPARAM event) noexcept {
         return;
     }
     lastArea_ = {};
+    ClosePrivacyDialog();
+    history_.Clear();
     CancelPngExport();
     DiscardInterrupted();
     if (operation_ == Operation::Selecting || operation_ == Operation::EditingLong || operation_ == Operation::Output) {
@@ -706,6 +718,63 @@ void App::HandleSessionChange(WPARAM event) noexcept {
     } else if (operation_ == Operation::PendingCapture || operation_ == Operation::Scrolling ||
                operation_ == Operation::RecordingGif) {
         EndCapture();
+    }
+}
+
+void App::ManagePrivacy() noexcept {
+    operation_ = Operation::EditingSettings;
+    while (!sessionLocked_ && operation_ != Operation::Exiting) {
+        GifStorage usage{};
+        const bool available = SUCCEEDED(InspectGifStorage(usage));
+        const auto choice = ShowPrivacy(instance_, window_, history_, usage, available);
+        if (sessionLocked_ || operation_ == Operation::Exiting || choice.action == PrivacyAction::Close) break;
+        if (choice.action == PrivacyAction::Toggle) {
+            const bool enable = !history_.enabled();
+            if (enable && !sessionNotifications_)
+                sessionNotifications_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
+            if (enable && !sessionNotifications_)
+                ShowError(window_, L"无法监听锁屏事件，本次无法开启历史。");
+            else if (FAILED(WriteHistoryEnabled(enable)))
+                ShowError(window_, L"无法保存历史开关，已保留原设置。");
+            else history_.Enable(enable);
+            continue;
+        }
+        if (choice.action == PrivacyAction::Clear) {
+            history_.Clear();
+            continue;
+        }
+        if (choice.action == PrivacyAction::ClearGif) {
+            GifStorage remaining{};
+            if (!available || FAILED(ClearGifStorage(remaining)))
+                ShowError(window_, L"未能完成清理。请检查剪贴板和临时目录是否可用。");
+            else if (remaining.count)
+                Notify(L"已清理可移除的 GIF，其余文件仍由剪贴板引用、被占用或只读。");
+            else Notify(L"GIF 临时文件已清理。");
+            continue;
+        }
+        const auto* item = history_.Get(choice.index);
+        if (!item) continue;
+        // 保存会运行模态消息循环。先取得独立引用，锁屏清空列表时由取消机制停止编码，
+        // 操作返回后再释放最后的只读像素，之后不能重新加入历史。
+        const auto image = item->image;
+        HRESULT result = E_INVALIDARG;
+        if (choice.action == PrivacyAction::Copy) result = CopyImageToClipboard(window_, *image);
+        else if (choice.action == PrivacyAction::Save) result = SavePngWithDialog(window_, *image);
+        else if (choice.action == PrivacyAction::Pin) {
+            Image copy;
+            result = CopyImageRect(*image, {0, 0, image->width(), image->height()}, copy);
+            if (result == S_OK) result = pins_.Open(instance_, window_, std::move(copy), item->anchor);
+        }
+        if (sessionLocked_ || operation_ == Operation::Exiting) break;
+        if (result == S_OK) {
+            if (choice.action == PrivacyAction::Copy) Notify(L"已复制历史截图。");
+            break;
+        }
+        if (FAILED(result)) ShowError(window_, L"输出未成功，历史记录仍保留，可以重试。");
+    }
+    if (operation_ != Operation::Exiting) {
+        operation_ = Operation::Idle;
+        ResumeHotkeys();
     }
 }
 
@@ -761,6 +830,8 @@ void App::HandleOverlayAction(OverlayAction action) noexcept {
         return;
     }
     HRESULT status = E_UNEXPECTED;
+    Image pinHistory;
+    HRESULT retained = S_OK;
     const wchar_t* error = L"无法输出截图，请重试。";
     switch (action) {
     case OverlayAction::Copy:
@@ -775,6 +846,7 @@ void App::HandleOverlayAction(OverlayAction action) noexcept {
         error = L"保存失败，请检查保存位置后重试。";
         break;
     case OverlayAction::Pin:
+        retained = history_.PreparePin(image, pinHistory);
         status = pins_.Open(instance_, window_, std::move(image), longEditing_ ? longAnchor_ : editor.selection());
         error = L"无法打开贴图，请重试。";
         break;
@@ -782,8 +854,15 @@ void App::HandleOverlayAction(OverlayAction action) noexcept {
         break;
     }
     if (operation_ == Operation::Exiting) return;
-    if (status == S_OK && !editingPin_ && !sessionLocked_ && !editor.invalidated())
-        lastArea_ = longEditing_ ? longAnchor_ : editor.selection();
+    if (status == S_OK && !sessionLocked_ && !editor.invalidated()) {
+        const auto area = longEditing_ ? longAnchor_ : editor.selection();
+        if (!editingPin_) lastArea_ = area;
+        if (history_.enabled() && retained == S_OK)
+            retained = history_.Remember(std::move(action == OverlayAction::Pin ? pinHistory : image), area);
+        if (FAILED(retained))
+            Notify(retained == HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE) ? L"输出成功。单张图片超过 128 MiB，未加入历史。"
+                                                                      : L"输出成功。内存不足，未加入历史。");
+    }
     if (status == S_OK || editor.invalidated()) {
         EndCapture();
     } else {

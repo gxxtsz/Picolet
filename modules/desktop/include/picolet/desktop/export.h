@@ -14,7 +14,7 @@ HRESULT CopyImageToClipboard(HWND owner, const Image& image) noexcept;
 // 保存成功返回 S_OK，选择路径或编码时取消返回 S_FALSE。失败时调用方可以恢复原编辑会话。
 HRESULT SavePngWithDialog(HWND owner, const Image& image) noexcept;
 
-// 在 UI 线程收到锁屏、注销或退出通知时调用。使本线程正在进行的保存失效，停止尚未提交的
+// 在 UI 线程收到锁屏、注销或退出通知时调用。同时关闭当前文件选择器，使本线程的保存失效，停止尚未提交的
 // 编码，避免会话失效后继续复制。已进入文件移动阶段的保存不会回滚，函数本身不等待工作线程。
 void CancelPngExport() noexcept;
 

@@ -18,6 +18,8 @@ namespace {
 // 文件选择器、覆盖确认和编码进度均会嵌套分派窗口消息。用线程内的计数区分进入这些窗口
 // 前后的会话，锁屏后即便文件已提交，也不能再自动把内容写入剪贴板。
 thread_local std::uint64_t exportGeneration = 0;
+// 历史另存时，文件对话框也会延长成品图片的生命周期。锁屏时主动收起，及时释放引用。
+thread_local IFileSaveDialog* activePicker = nullptr;
 
 struct PngJob {
     enum class Phase { Encoding, Cancelling, Committing };
@@ -124,6 +126,7 @@ bool AskRetryCopy(HWND owner) noexcept {
 
 void CancelPngExport() noexcept {
     ++exportGeneration;
+    if (activePicker) activePicker->Close(HRESULT_FROM_WIN32(ERROR_CANCELLED));
     for (auto* job = activeJob; job; job = job->previous) job->Cancel();
 }
 
@@ -229,7 +232,11 @@ HRESULT SavePngWithDialog(HWND owner, const Image& image) noexcept {
     if (FAILED(status)) return status;
 
     for (;;) {
+        if (generation != exportGeneration) return S_FALSE;
+        auto* previousPicker = activePicker;
+        activePicker = dialog.get();
         status = dialog->Show(owner);
+        activePicker = previousPicker;
         if (generation != exportGeneration || (owner && !IsWindow(owner))) return S_FALSE;
         if (status == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return S_FALSE;
         if (FAILED(status)) return status;

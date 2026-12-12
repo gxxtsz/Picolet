@@ -2,6 +2,7 @@
 #include <picolet/capture/gif.h>
 #include <picolet/capture/png_export.h>
 #include <picolet/desktop/export.h>
+#include <picolet/desktop/gif_clipboard.h>
 #include <picolet/desktop/hotkeys.h>
 #include "hdr_color.h"
 #include "magnifier.h"
@@ -12,10 +13,12 @@
 #include <picolet/win32.h>
 
 #include <wincodec.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <chrono>
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
@@ -1248,6 +1251,134 @@ void TestGifScaleAndSave() {
     }
 }
 
+// 使用独立目录与内存里的 DROPFILES。测试过程中不读取、不清空、不替换系统剪贴板，
+// 也不重定向进程临时目录，避免测试失败时退回用户的真实缓存。
+void TestGifStorage() {
+    namespace fs = std::filesystem;
+    GUID unique{};
+    wchar_t token[39]{};
+    Check(SUCCEEDED(CoCreateGuid(&unique)) && StringFromGUID2(unique, token, static_cast<int>(std::size(token))) > 0,
+          "生成 GIF 清理测试目录名失败");
+    const auto root = fs::current_path() / (std::wstring(L"清理隔离 ") + token);
+    Check(fs::create_directory(root), "无法创建 GIF 清理隔离目录");
+    const TempDirectory cleanup{root};
+    const auto directory = root / L"Picolet-GifClipboard";
+    struct Clipboard {
+        HANDLE files = nullptr;
+        HRESULT status = S_OK;
+        int opens = 0, closes = 0;
+        const wchar_t* replacement = nullptr;
+        const wchar_t* target = nullptr;
+    } mock;
+    const detail::GifStorageClipboard clipboard{
+        &mock,
+        [](void* context, HANDLE& files) noexcept -> HRESULT {
+            auto& state = *static_cast<Clipboard*>(context);
+            ++state.opens;
+            if (FAILED(state.status)) return state.status;
+            // 模拟扫描和删除之间有应用把同名文件替换为另一张图片。
+            if (state.replacement && !MoveFileExW(state.replacement, state.target, MOVEFILE_REPLACE_EXISTING))
+                return LastErrorResult();
+            files = state.files;
+            return S_OK;
+        },
+        [](void* context) noexcept { ++static_cast<Clipboard*>(context)->closes; }
+    };
+    GifStorage info{1, 1};
+    const auto inspect = [&] { return detail::ScanGifStorage(root.c_str(), info, nullptr, false); };
+    const auto clear = [&](bool expired = false) { return detail::ScanGifStorage(root.c_str(), info, &clipboard, expired); };
+    Check(inspect() == S_OK && !info.bytes && !info.count && clear() == S_OK &&
+          !fs::exists(directory) && !mock.opens, "空目录统计或清理产生了副作用");
+    Check(fs::create_directory(directory), "创建 GIF 专用测试目录失败");
+    constexpr unsigned char bytes[]{
+        'G','I','F','8','9','a', 1,0,1,0,128,0,0, 0,0,0,255,255,255,
+        44,0,0,0,0,1,0,1,0,0, 2,2,68,1,0,59
+    };
+    const auto create = [&](const fs::path& path) {
+        std::ofstream stream(path, std::ios::binary);
+        stream.write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+        stream.close();
+        Check(stream.good(), "写入 GIF 测试文件失败");
+        return path;
+    };
+    const auto name = [&](wchar_t digit) {
+        return std::wstring(L"Picolet_2026-12-12_10-00-0") + digit + L"_" + token + L".gif";
+    };
+    const auto current = create(directory / name(L'0'));
+    const auto old = create(directory / name(L'1'));
+    const auto fresh = create(directory / name(L'2'));
+    const auto locked = create(directory / name(L'3'));
+    const auto foreign = create(directory / L"无关.gif");
+    const auto malformed = create(directory / (std::wstring(L"Picolet_2026-02-30_10-00-00_") + token + L".gif"));
+    const auto invalid = directory / name(L'4');
+    std::ofstream(invalid, std::ios::binary) << "not a generated GIF file";
+    const auto outside = create(root / name(L'5'));
+    const auto hardLink = directory / name(L'5');
+    Check(CreateHardLinkW(hardLink.c_str(), outside.c_str(), nullptr) != FALSE, "创建 GIF 硬链接测试样本失败");
+    const auto symbolic = directory / name(L'6');
+    // 普通账户可能无符号链接权限。支持创建时同时核对链接本身及其目标均未被处理。
+    const bool linked = CreateSymbolicLinkW(symbolic.c_str(), outside.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != FALSE;
+    const auto nested = directory / name(L'7');
+    Check(fs::create_directory(nested), "创建伪装成 GIF 的子目录失败");
+    const auto child = create(nested / name(L'8'));
+    const auto expired = fs::file_time_type::clock::now() - std::chrono::hours(25);
+    for (const auto& path : {current, old, foreign, malformed, invalid, outside, child}) fs::last_write_time(path, expired);
+    const auto accurate = [&](std::size_t count) { return info.count == count && info.bytes == count * sizeof(bytes); };
+    Check(inspect() == S_OK && accurate(4) && !mock.opens, "GIF 占用错误计入无关文件、链接或目录");
+    mock.status = HRESULT_FROM_WIN32(ERROR_BUSY);
+    info = {111, 222};
+    Check(clear() == mock.status && info.bytes == 111 && info.count == 222 && fs::exists(old) &&
+          fs::exists(fresh) && !mock.closes, "模拟剪贴板占用时清理了文件或误报成功");
+    mock.status = S_OK;
+    const auto alias = directory / L"." / current.filename();
+    const auto size = sizeof(DROPFILES) + (alias.native().size() + 2) * sizeof(wchar_t);
+    const GlobalMemory storage(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size));
+    auto* drop = storage ? static_cast<DROPFILES*>(GlobalLock(storage.get())) : nullptr;
+    Check(drop != nullptr, "无法准备模拟文件列表");
+    drop->pFiles = sizeof(DROPFILES);
+    drop->fWide = TRUE;
+    GlobalUnlock(storage.get());
+    mock.files = storage.get();
+    Check(FAILED(clear()) && fs::exists(old) && info.count == 222 && mock.closes == 1,
+          "无法读取模拟文件列表时仍删除了临时文件或没有释放锁");
+    drop = static_cast<DROPFILES*>(GlobalLock(storage.get()));
+    Check(drop != nullptr, "锁定模拟文件列表失败");
+    std::memcpy(drop + 1, alias.c_str(), (alias.native().size() + 1) * sizeof(wchar_t));
+    GlobalUnlock(storage.get());
+    Check(clear(true) == S_OK && accurate(3) && fs::exists(current) && !fs::exists(old) &&
+          fs::exists(fresh) && fs::exists(locked), "24 小时自动清理误删新文件、剪贴板别名或漏删过期文件");
+    {
+        const auto raw = CreateFileW(locked.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Check(raw != INVALID_HANDLE_VALUE, "独占 GIF 测试文件失败");
+        const KernelHandle hold(raw);
+        Check(clear() == S_OK && accurate(2) && fs::exists(current) && !fs::exists(fresh) && fs::exists(locked),
+              "主动清理误删被引用或占用的文件，或未报告保留量");
+    }
+    mock.files = nullptr;
+    const auto swap = create(root / L"外部替换.gif");
+    mock.replacement = swap.c_str();
+    mock.target = current.c_str();
+    Check(clear() == S_OK && accurate(1) && fs::exists(current) && !fs::exists(locked) && !fs::exists(swap),
+          "清理误删同名替换文件或未处理已解除占用的 GIF");
+    mock.replacement = nullptr;
+    Check(clear() == S_OK && accurate(0) && !fs::exists(current) && mock.opens == mock.closes + 1,
+          "清空模拟剪贴板引用后未正确释放空间或锁定次数不匹配");
+    Check(fs::exists(foreign) && fs::exists(malformed) && fs::exists(invalid) && fs::exists(child) &&
+          fs::equivalent(hardLink, outside) && (!linked || fs::is_symlink(symbolic)),
+          "主动清理移除了无关文件、链接或子目录中的文件");
+    // 把专用目录替换为目录符号链接，链接内的合法同名 GIF 也绝不应被读取或清理。
+    const auto otherRoot = root / L"另一临时目录";
+    Check(fs::create_directory(otherRoot), "创建目录链接测试环境失败");
+    const auto redirect = otherRoot / L"Picolet-GifClipboard";
+    if (CreateSymbolicLinkW(redirect.c_str(), directory.c_str(),
+                            SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE | SYMBOLIC_LINK_FLAG_DIRECTORY)) {
+        create(fresh);
+        Check(FAILED(detail::ScanGifStorage(otherRoot.c_str(), info, &clipboard, false)) &&
+              fs::exists(fresh) && fs::is_symlink(redirect), "清理跟随了重解析目录");
+        Check(RemoveDirectoryW(redirect.c_str()) != FALSE, "释放测试目录链接失败");
+    }
+}
+
 void TestGifMasks() {
     DesktopFrame frame;
     frame.bounds = {-12, -8, 8, 8};
@@ -1351,6 +1482,7 @@ int main() {
         TestGif();
         TestGifMasks();
         TestGifScaleAndSave();
+        TestGifStorage();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         status = 1;

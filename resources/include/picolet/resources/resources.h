@@ -4,6 +4,19 @@
 #define IDD_HOTKEYS             102
 #define IDD_SELECTION_SIZE      103
 #define IDD_STARTUP_PATHS       104
+#define IDD_PRIVACY             105
+
+// 隐私管理只读展示会话历史和临时文件统计，任何操作均交还主窗口处理。
+#define IDC_HISTORY_TOGGLE     1040
+#define IDC_HISTORY_CLEAR      1041
+#define IDC_HISTORY_LIST       1042
+#define IDC_HISTORY_PREVIEW    1043
+#define IDC_HISTORY_COPY       1044
+#define IDC_HISTORY_SAVE       1045
+#define IDC_HISTORY_PIN        1046
+#define IDC_HISTORY_STATUS     1047
+#define IDC_GIF_CLEAR          1048
+#define IDC_GIF_USAGE          1049
 
 // 连续编号与 Shortcut 枚举顺序对应。重做和长截图分别追加在原有命令末尾，旧编号保持不变。
 #define IDC_SHORTCUT_FIRST     1001

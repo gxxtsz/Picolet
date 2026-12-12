@@ -11,6 +11,7 @@
 #include <picolet/desktop/shortcut_dialog.h>
 #include <picolet/resources/resources.h>
 #include <picolet/win32.h>
+#include "../app/privacy.h"
 
 #include <commctrl.h>
 #include <objbase.h>
@@ -294,7 +295,8 @@ void TestGifPreviewActions(HINSTANCE instance, HWND owner, std::span<const std::
 
 // 通过生产标注历史取得遮挡区，使用两种不同颜色模拟桌面内容改变。
 // 编码后的字节直接交给预览窗口，跳过实时桌面采集，不启动录制工作线程。
-void TestGifPreview(HINSTANCE instance, HWND owner, const fs::path& temporary) {
+// 返回同一份模拟样片，供隐私窗口测试构造隔离的 GIF 存储快照。
+std::vector<std::uint8_t> TestGifPreview(HINSTANCE instance, HWND owner, const fs::path& temporary) {
     auto frame = MakeFrame({0, 0, 400, 200}, 0xffffffffu);
     AnnotationHistory history;
     Annotation mask;
@@ -360,6 +362,156 @@ void TestGifPreview(HINSTANCE instance, HWND owner, const fs::path& temporary) {
     Check(!IsWindow(panel) && !fs::exists(temporary / L"Picolet-GifClipboard"), "放弃后遗留预览或文件");
     TestGifPreviewActions(instance, owner, bytes);
     Check(!fs::exists(temporary / L"Picolet-GifClipboard"), "模拟预览输出不应创建剪贴板临时文件");
+    return bytes;
+}
+
+// 只执行隐私窗口本身的交互。外层应用才有权执行复制、另存、贴图、删除或写入偏好，
+// 因而这里可以逐项点击真实按钮，并核对返回的意图及下标，不触及用户数据。
+struct PrivacyProbe {
+    static constexpr UINT_PTR timer = 0x5056;
+    static constexpr std::uint32_t recent = 0xff176756u, earlier = 0xff28578du;
+    bool enabled = false, hasImages = false, gifAvailable = false, canClearGif = false, visited = false;
+    int command = 0;
+    std::size_t index = 0;
+    const wchar_t* evidence = nullptr;
+    std::exception_ptr failure;
+
+    void Inspect(HWND dialog) const {
+        const auto item = [&](int id) {
+            const HWND child = GetDlgItem(dialog, id);
+            Check(child && IsWindowVisible(child), "隐私窗口缺少预期控件");
+            return child;
+        };
+        const auto usage = WindowText(item(IDC_GIF_USAGE));
+        const auto status = WindowText(item(IDC_HISTORY_STATUS));
+        Check(IsWindowEnabled(item(IDC_HISTORY_TOGGLE)) &&
+              IsDlgButtonChecked(dialog, IDC_HISTORY_TOGGLE) == static_cast<UINT>(enabled ? BST_CHECKED : BST_UNCHECKED) &&
+              status.find(!enabled ? L"默认关闭" : hasImages ? L"2 张" : L"0 张") != std::wstring::npos,
+              "历史开关与存储状态不一致");
+        Check((IsWindowEnabled(item(IDC_GIF_CLEAR)) != FALSE) == canClearGif &&
+              usage.find(!gifAvailable ? L"无法读取" : canClearGif ? L"1 个文件" : L"0 个文件") != std::wstring::npos,
+              "GIF 文件计数、清理状态或读取失败提示错误");
+        for (const int button : {IDC_HISTORY_COPY, IDC_HISTORY_SAVE, IDC_HISTORY_PIN, IDC_HISTORY_CLEAR, IDC_HISTORY_LIST})
+            Check((IsWindowEnabled(item(button)) != FALSE) == hasImages, "历史操作与列表是否为空不一致");
+        if (hasImages) {
+            const HWND list = item(IDC_HISTORY_LIST);
+            Check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 2 && SendMessageW(list, LB_GETCURSEL, 0, 0) == 0,
+                  "历史打开时没有默认选择最新截图");
+            if (index) {
+                Check(SendMessageW(list, LB_SETCURSEL, index, 0) == static_cast<LRESULT>(index),
+                      "无法选中较早的截图");
+                // LB_SETCURSEL 本身不通知父窗口，补发与用户单击列表时相同的选择变化通知。
+                SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDC_HISTORY_LIST, LBN_SELCHANGE),
+                             reinterpret_cast<LPARAM>(list));
+            }
+        }
+        if (!evidence) return;
+        const Image picture = PrintClient(dialog, true);
+        if (hasImages) {
+            // 只在 SS_OWNERDRAW 的实际显示范围内取样。两张测试图片分别为竖图、横图，
+            // 不同底色既能验证最新在前，也能发现换行选择后仍旧显示上一张预览的错误。
+            RECT box{};
+            Check(GetWindowRect(item(IDC_HISTORY_PREVIEW), &box) != FALSE, "未找到历史预览区域");
+            MapWindowPoints(nullptr, dialog, reinterpret_cast<POINT*>(&box), 2);
+            Check(box.left >= 0 && box.top >= 0 && box.right <= picture.width() && box.bottom <= picture.height(),
+                  "历史缩略预览越出客户区");
+            const auto expected = index ? earlier : recent;
+            const auto other = index ? recent : earlier;
+            std::size_t hits = 0;
+            for (LONG y = box.top; y < box.bottom; ++y) {
+                const auto* row = picture.pixels().data() + y * picture.width();
+                hits += std::count(row + box.left, row + box.right, expected);
+                Check(std::find(row + box.left, row + box.right, other) == row + box.right, "切换历史后预览残留旧图");
+            }
+            Check(hits > 100, "预览未绘制选中截图的原始颜色");
+        }
+        SaveEvidence(evidence, picture);
+    }
+
+    static LRESULT CALLBACK Proc(HWND owner, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) noexcept {
+        if (msg != WM_TIMER || wp != timer) return DefSubclassProc(owner, msg, wp, lp);
+        const HWND dialog = FindWindowW(L"#32770", L"隐私与截图历史");
+        if (!dialog || !IsWindowVisible(dialog) || GetWindowThreadProcessId(dialog, nullptr) != GetCurrentThreadId())
+            return 0;
+        KillTimer(owner, timer);
+        auto& self = *reinterpret_cast<PrivacyProbe*>(data);
+        try {
+            self.Inspect(dialog);
+            self.visited = true;
+            if (self.command) SendDlgItemMessageW(dialog, self.command, BM_CLICK, 0, 0);
+            else ClosePrivacyDialog();  // 模拟锁屏通知要求立即退出隐私窗口，不锁定真实桌面。
+        } catch (...) { self.failure = std::current_exception(); }
+        if (IsWindowVisible(dialog)) PostMessageW(dialog, WM_CLOSE, 0, 0);
+        return 0;
+    }
+};
+
+void TestPrivacy(HINSTANCE instance, HWND owner, const fs::path& temporary, const std::vector<std::uint8_t>& bytes) {
+    ScreenshotHistory history;
+    GifStorage gif{};
+    const auto choose = [&](int button, PrivacyAction action, std::size_t index, bool available, const wchar_t* file) {
+        PrivacyProbe probe;
+        probe.enabled = history.enabled();
+        probe.hasImages = history.size() != 0;
+        probe.gifAvailable = available;
+        probe.canClearGif = available && gif.count != 0;
+        probe.command = button;
+        probe.index = index;
+        probe.evidence = file;
+        const auto count = history.size();
+        const auto wasEnabled = history.enabled();
+        const auto used = history.bytes();
+        Check(SetWindowSubclass(owner, PrivacyProbe::Proc, 1, reinterpret_cast<DWORD_PTR>(&probe)) &&
+              SetTimer(owner, PrivacyProbe::timer, 40, nullptr), "无法监测隐私窗口");
+        const auto choice = ShowPrivacy(instance, owner, history, gif, available);
+        KillTimer(owner, PrivacyProbe::timer);
+        RemoveWindowSubclass(owner, PrivacyProbe::Proc, 1);
+        if (probe.failure) std::rethrow_exception(probe.failure);
+        const bool output = action == PrivacyAction::Copy || action == PrivacyAction::Save || action == PrivacyAction::Pin;
+        Check(probe.visited && choice.action == action && (!output || choice.index == index),
+              "隐私窗口返回了错误操作或历史下标");
+        Check(count == history.size() && used == history.bytes() && wasEnabled == history.enabled() &&
+              !ReadHistoryEnabled(), "仅查看隐私窗口或请求操作就改写了历史或设置");
+    };
+    Check(!history.enabled() && !ReadHistoryEnabled(), "历史记录没有默认关闭");
+    choose(IDC_HISTORY_TOGGLE, PrivacyAction::Toggle, 0, true, L"21-历史默认关闭.png");
+    history.Enable(true);
+    choose(0, PrivacyAction::Close, 0, true, L"21-已开启但无记录.png");
+
+    // 在已隔离的 TEMP 中写入先前编码生成的样片。只向界面传入存储量快照，不枚举系统剪贴板。
+    const auto directory = temporary / L"Picolet-GifClipboard";
+    const auto path = directory / L"Picolet_2026-12-12_12-13-14_{12345678-1234-1234-1234-123456789ABC}.gif";
+    Check(fs::create_directory(directory), "隐私测试目录已存在或创建失败");
+    {
+        std::ofstream stream(path, std::ios::binary);
+        stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        stream.close();
+        Check(stream && fs::file_size(path) == bytes.size(), "无法准备隔离的 GIF 文件");
+    }
+    Check(picolet::detail::ScanGifStorage(temporary.c_str(), gif, nullptr, false) == S_OK &&
+          gif.count == 1 && gif.bytes == bytes.size(), "未正确统计隔离目录的 GIF 样片");
+    const auto remember = [&](RECT anchor, std::uint32_t color) {
+        auto frame = MakeFrame(anchor, color);
+        const int width = frame.image.width(), height = frame.image.height();
+        for (int y = height / 5; y < height - 18; ++y) {
+            auto* row = frame.image.pixels().data() + y * width;
+            std::fill(row + 16, row + width - 16, 0xfff9fbfdu);
+            if (y % 44 >= 14 && y % 44 < 22)
+                std::fill(row + 34, row + width - 38 - (y / 44) % 3 * 24, 0xff99adc3u);
+        }
+        Check(history.Remember(std::move(frame.image), anchor) == S_OK, "模拟截图没有加入内存历史");
+    };
+    remember({-540, 60, -20, 360}, PrivacyProbe::earlier);
+    remember({180, 130, 460, 590}, PrivacyProbe::recent);
+    choose(IDC_HISTORY_COPY, PrivacyAction::Copy, 0, true, L"21-最新截图预览.png");
+    choose(IDC_HISTORY_SAVE, PrivacyAction::Save, 1, true, L"21-选择第二张截图.png");
+    choose(IDC_HISTORY_PIN, PrivacyAction::Pin, 1, true, nullptr);
+    choose(0, PrivacyAction::Close, 1, true, nullptr);
+    choose(IDC_HISTORY_CLEAR, PrivacyAction::Clear, 0, false, L"21-GIF查询失败.png");
+    choose(IDC_GIF_CLEAR, PrivacyAction::ClearGif, 0, true, nullptr);
+    choose(IDC_HISTORY_TOGGLE, PrivacyAction::Toggle, 0, true, nullptr);
+    Check(fs::file_size(path) == bytes.size() && fs::remove(path) && fs::remove(directory),
+          "隐私窗口提前清理了样片或产生了额外文件");
 }
 
 // 在当前线程内观察真实贴图菜单和重新编辑请求。复制与另存只检查菜单项，
@@ -1369,7 +1521,8 @@ void RunWindowTests(const fs::path& temporary) {
                                       0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
     Check(bool(owner), "创建测试所有者窗口失败");
     TestGifCountdown(instance, owner.get(), temporary);
-    TestGifPreview(instance, owner.get(), temporary);
+    const auto sample = TestGifPreview(instance, owner.get(), temporary);
+    TestPrivacy(instance, owner.get(), temporary, sample);
     TestPinMenu(instance);
     TestPinManagement(instance);
     TestPinReader(instance);

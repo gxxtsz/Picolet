@@ -4,6 +4,7 @@
 #include <picolet/desktop/gif_options.h>
 #include <picolet/desktop/pin_menu.h>
 #include <picolet/desktop/shortcut_dialog.h>
+#include "../app/history.h"
 
 #include <commctrl.h>
 #include <shellapi.h>
@@ -425,6 +426,105 @@ void TestPinPreference(HKEY root) {
     Check(denial.Restore() == S_OK, "无法恢复贴图偏好测试权限");
 }
 
+// 只向隔离的 v1 偏好写入开关。用合成成图验证像素所有权和淘汰顺序，不采集桌面。
+void TestScreenshotHistory(HKEY root) {
+    HKEY raw = nullptr;
+    Check(RegOpenKeyExW(root, kUserPreferencePath, 0, KEY_ALL_ACCESS, &raw) == ERROR_SUCCESS,
+          "无法读取隔离历史偏好");
+    const UniqueHandle<HKEY, RegCloseKey> key(raw);
+    const auto valueCount = [&] {
+        DWORD count = 0;
+        Check(RegQueryInfoKeyW(key.get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &count,
+                               nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS, "无法统计隔离偏好");
+        return count;
+    };
+    const auto before = valueCount();
+    ScreenshotHistory history;
+    const RECT anchor{-360, -40, -358, -38};
+    Image final;
+    Check(final.Resize(2, 3) == S_OK, "无法创建历史成图");
+    final.pixels()[0] = 0xff2468acu;
+    final.pixels()[5] = 0xffff0022u;
+    const auto* pixels = final.pixels().data();
+    Image pending;
+    Check(history.PreparePin(final, pending) == S_FALSE && pending.empty() && final.pixels().data() == pixels,
+          "历史关闭时仍为贴图复制了像素");
+    Check(!ReadHistoryEnabled() && !history.enabled() && history.Remember(std::move(final), anchor) == S_FALSE &&
+          !final.empty() && !history.size() && !history.bytes() && !history.Get(0) && valueCount() == before,
+          "历史默认开启、关闭时接管了图片或提前写入偏好");
+    Check(WriteHistoryEnabled(true) == S_OK && ReadHistoryEnabled(), "无法显式开启历史");
+    history.Enable(ReadHistoryEnabled());
+    Check(history.Remember(Image{}, anchor) == E_INVALIDARG && history.Remember(std::move(final), anchor) == S_OK &&
+          final.empty() && history.size() == 1 && history.bytes() == 24, "空图入列或成图未转移到历史");
+    const auto* first = history.Get(0);
+    Check(first && first->image && first->image->pixels().data() == pixels && first->image->height() == 3 &&
+          first->image->pixels()[0] == 0xff2468acu && first->image->pixels()[5] == 0xffff0022u &&
+          EqualRect(&first->anchor, &anchor) && first->time.wYear && first->time.wMonth && first->time.wDay,
+          "最终像素被复制或更改，或丢失了负坐标锚点和时间");
+    const std::weak_ptr<const Image> oldest = first->image;
+    // 模拟贴图接管原图后的两种结果。失败时丢弃临时副本，成功时入列不得再次复制像素。
+    const auto pin = [&](HRESULT output) {
+        Image copy;
+        const auto& source = *history.Get(0)->image;
+        Check(history.PreparePin(source, copy) == S_OK && copy.pixels().data() != source.pixels().data() &&
+              copy.byte_size() == source.byte_size() && !std::memcmp(copy.pixels().data(), source.pixels().data(),
+                                                                   source.byte_size()), "贴图副本未保留最终像素");
+        if (output != S_OK) return;
+        const auto* transferred = copy.pixels().data();
+        Check(history.Remember(std::move(copy), anchor) == S_OK && history.Get(0)->image->pixels().data() == transferred,
+              "贴图成功后重复复制或未记录成图");
+    };
+    pin(E_FAIL);
+    Check(history.size() == 1 && history.bytes() == 24 && history.Get(0)->image->pixels().data() == pixels,
+          "贴图失败时临时副本进入了历史");
+    pin(S_OK);
+    Check(history.size() == 2 && history.bytes() == 48, "贴图成功后历史数量或字节数错误");
+    const auto add = [&](int width, int height, std::uint32_t color) {
+        Image image;
+        Check(image.Resize(width, height) == S_OK, "无法分配历史测试图片");
+        image.pixels()[0] = color;
+        Check(history.Remember(std::move(image), anchor) == S_OK, "记录历史成图失败");
+    };
+    for (unsigned i = 1; i <= 10; ++i) add(1, 1, 0xff000000u + i);
+    history.Enable(true);
+    Check(oldest.expired() && history.size() == 10 && history.bytes() == 40 && !history.Get(10),
+          "超过十张没有正确释放最早记录，或重复开启清空了历史");
+    for (std::size_t i = 0; i < history.size(); ++i)
+        Check(history.Get(i)->image->pixels()[0] == 0xff00000au - i, "历史未按最新优先排列");
+
+    // 两张各 64 MiB。第二张入列必须一次释放全部小图，精确达到上限时仍保留第一张大图。
+    constexpr std::size_t mib = 1024 * 1024;
+    add(8192, 2048, 0xff000011u);
+    add(8192, 2048, 0xff000022u);
+    Check(history.size() == 2 && history.bytes() == 128 * mib && history.Get(1)->image->pixels()[0] == 0xff000011u,
+          "按字节淘汰没有保留恰好达到上限的两张图");
+    add(1, 1, 0xff000033u);
+    Check(history.size() == 2 && history.bytes() == 64 * mib + 4 && history.Get(1)->image->pixels()[0] == 0xff000022u,
+          "超过像素总量时淘汰顺序错误");
+    const auto held = history.Get(0)->image;
+    const std::weak_ptr<const Image> large = history.Get(1)->image;
+    history.Clear();
+    Check(history.enabled() && ReadHistoryEnabled() && !history.size() && !history.bytes() && !history.Get(0) &&
+          large.expired() && held->pixels()[0] == 0xff000033u, "清空历史改变了开关、残留引用或中断已借出的图像");
+    add(1, 1, 0xff000044u);
+    Image oversized;
+    Check(oversized.Resize(8192, 4097) == S_OK &&
+          history.PreparePin(oversized, pending) == HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE) && pending.empty() &&
+          history.Remember(std::move(oversized), anchor) == HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE) &&
+          !oversized.empty() && history.size() == 1 && history.bytes() == 4 &&
+          history.Get(0)->image->pixels()[0] == 0xff000044u, "单图超限时错误接管图像或挤掉既有记录");
+    const std::weak_ptr<const Image> last = history.Get(0)->image;
+    history.Enable(false);
+    Check(!history.enabled() && !history.bytes() && !history.size() && last.expired() &&
+          valueCount() == before + 1 && ReadHistoryEnabled(), "关闭未释放历史或记录图片时改写了偏好");
+    Check(WriteHistoryEnabled(false) == S_OK && !ReadHistoryEnabled() &&
+          WritePreference(L"HistoryEnabled", 2) == S_OK && !ReadHistoryEnabled(), "关闭或损坏的偏好意外启用历史");
+    WriteDenial denial(key.get());
+    Check(denial.Deny() == S_OK && WriteHistoryEnabled(true) == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) &&
+          !ReadHistoryEnabled() && denial.Restore() == S_OK && WriteHistoryEnabled(false) == S_OK,
+          "写入受限时历史开关误报成功或无法恢复");
+}
+
 HWND TestWindow() {
     return CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"Picolet 设置测试",
                            WS_POPUP, -20000, -20000, 40, 40, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -803,6 +903,7 @@ int RunStartupVerification(int argc, wchar_t** argv) {
             TestPinPreference(sandbox.root());
             TestPinTrayCommands();
             TestGifPreference();
+            TestScreenshotHistory(sandbox.root());
             TestTrayRetry();
             TestHotkeyRegistration();
             TestDialogs(sandbox.root());

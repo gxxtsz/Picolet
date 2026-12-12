@@ -13,6 +13,7 @@ add_library(picolet_desktop STATIC
     "src/startup.cpp"
     "src/export.cpp"
     "src/gif_clipboard.cpp"
+    "src/privacy.cpp"
 )
 add_library(Picolet::desktop ALIAS picolet_desktop)
 picolet_configure_target(picolet_desktop)
