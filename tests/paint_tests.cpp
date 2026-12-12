@@ -10,6 +10,7 @@
 #include <gdiplus.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <array>
 #include <cwchar>
 #include <exception>
 #include <filesystem>
@@ -808,6 +809,151 @@ struct PaintTestAccess {
         }
     }
 
+    // 在独立桌面的实际遮罩上检查按钮的可达性。缩放通过布局参数模拟，系统主题只读，
+    // 高对比度配色直接注入本次测试的工具栏。验收图使用生产控件的实际绘制和键盘焦点。
+    static void TestToolbarAccess(SelectionOverlay& editor) {
+        using Button = ToolbarButton;
+        auto& bar = editor.toolbar_;
+        const auto index = [](Button button) { return static_cast<std::size_t>(button); };
+        const auto control = [&](Button button) { return bar.controls_[index(button)]; };
+        const auto key = [&](UINT code, bool shift = false) {
+            BYTE state[256]{};
+            if (shift) state[VK_SHIFT] = 0x80;
+            MSG msg{};
+            msg.hwnd = GetFocus();
+            msg.message = WM_KEYDOWN;
+            msg.wParam = code;
+            Check(SetKeyboardState(state) != FALSE, "无法模拟工具栏导航键");
+            const bool handled = editor.HandleKey(msg);
+            state[VK_SHIFT] = 0;
+            SetKeyboardState(state);
+            return handled;
+        };
+        const auto save = [&](const ToolbarArea& area, const wchar_t* file) {
+            Surface screen(area.bounds.right, area.bounds.bottom);
+            editor.PaintSelection(screen.dc());
+            screen.SaveEvidence(editor.window_, file);
+        };
+        // 检查真实按钮窗口的尺寸和物理间距，同时确认焦点可以双向返回原按钮。
+        // 较窄的工作区会折叠低频操作，键盘不能停在已隐藏的按钮上。
+        const auto checkLayout = [&](const ToolbarArea& area, const wchar_t* file) {
+            editor.selection_ = area.bounds;
+            bar.Layout(area, area, area.bounds, ToolbarView{}, nullptr);
+            const auto rect = [&](Button item) {
+                RECT result{}, clipped{};
+                const auto button = control(item);
+                Check(IsWindowVisible(button) && IsWindowEnabled(button) && GetWindowRect(button, &result),
+                      "常用工具栏操作被隐藏或禁用");
+                MapWindowPoints(nullptr, editor.window_, reinterpret_cast<POINT*>(&result), 2);
+                Check(EqualRect(&result, &bar.controlBounds_[index(item)]) &&
+                      IntersectRect(&clipped, &area.bounds, &result) && EqualRect(&result, &clipped),
+                      "按钮实际位置与工作区布局不符");
+                return result;
+            };
+            const auto cancel = rect(Button::Cancel), copy = rect(Button::Copy);
+            rect(Button::More);
+            Check(cancel.top == copy.top && copy.left - cancel.right >= Dip(13, area.dpi) &&
+                  copy.right - copy.left >= Dip(44, area.dpi) &&
+                  std::ranges::any_of(bar.separators_, [&](RECT line) {
+                      return !IsRectEmpty(&line) && line.left >= cancel.right && line.right <= copy.left &&
+                             line.top >= copy.top && line.bottom <= copy.bottom;
+                  }), "复制与取消缺少独立间距、分隔线或复制按钮太窄");
+            SetFocus(editor.window_);
+            Check(key(VK_TAB) && bar.IsButton(GetFocus()) && IsWindowVisible(GetFocus()) && IsWindowEnabled(GetFocus()),
+                  "Tab 未从画布进入可操作的按钮");
+            const auto first = GetFocus();
+            Check(key(VK_RIGHT) && GetFocus() != first && bar.IsButton(GetFocus()) && IsWindowVisible(GetFocus()) &&
+                  IsWindowEnabled(GetFocus()) && key(VK_LEFT) && GetFocus() == first, "左右键未跳过不可用按钮并返回原处");
+            Check(key(VK_TAB) && GetFocus() != first && key(VK_TAB, true) && GetFocus() == first &&
+                  EqualRect(&editor.selection_, &area.bounds), "Tab 往返失败或工具栏导航改变了选区");
+            SetFocus(control(Button::Copy));
+            save(area, file);
+        };
+        checkLayout({{0, 0, 1366, 728}, 96}, L"18-工具栏-100%.png");
+        checkLayout({{0, 0, 1024, 600}, 120}, L"18-小屏-125%.png");
+        checkLayout({{0, 0, 1366, 728}, 144}, L"18-工具栏-150%.png");
+        checkLayout({{0, 0, 1366, 728}, 192}, L"18-工具栏-200%.png");
+        checkLayout({{0, 0, 420, 600}, 96}, L"18-窄屏-100%.png");
+
+        const ToolbarArea area{{0, 0, 1366, 728}, 144};
+        editor.selection_ = {110, 80, 1240, 440};
+        SetFocus(editor.window_);
+        ToolbarView view;
+        bar.Layout(area, area, editor.selection_, view, nullptr);
+        // 直接查询已注册的系统 tooltip，而非只检查生成文案时使用的内部缓冲。
+        // 在本进程子控件上模拟悬停和移出，不移动真实鼠标，也不依赖系统悬停延迟。
+        const auto hover = [&](Button item, const wchar_t* keyword) {
+            const HWND button = control(item);
+            Check(IsWindowVisible(button) != FALSE, "悬停提示的目标按钮不可见");
+            SendMessageW(button, WM_MOUSEMOVE, 0, MAKELPARAM(8, 8));
+            wchar_t label[256]{};
+            TOOLINFOW tip{};
+            tip.cbSize = sizeof(tip);
+            tip.uFlags = TTF_IDISHWND;
+            tip.hwnd = editor.window_;
+            tip.uId = reinterpret_cast<UINT_PTR>(button);
+            tip.lpszText = label;
+            SendMessageW(bar.tooltip_, TTM_GETTEXTW, std::size(label), reinterpret_cast<LPARAM>(&tip));
+            Check(bar.hovered_ == button && std::wcsstr(label, keyword) &&
+                  !lstrcmpW(label, bar.tooltipText_[index(item)].data()), "原生悬停提示缺少用途、范围或快捷键");
+            if (item == Button::Copy) save(area, L"18-悬停复制.png");
+            SendMessageW(button, WM_MOUSELEAVE, 0, 0);
+            Check(!bar.hovered_, "鼠标移出后仍有按钮保持悬停");
+        };
+        hover(Button::LongCapture, L"选区");
+        hover(Button::RecordGif, L"选区");
+        hover(Button::Cancel, L"放弃");
+        hover(Button::Copy, L"剪贴板");
+        hover(Button::More, L"F10");
+
+        // 不依赖 PNG 输出是否开启。直接检查生产自绘的焦点、突出色和色板样本像素。
+        const auto countColor = [&](Button item, COLORREF color) {
+            const auto button = control(item);
+            RECT rect{};
+            Check(IsWindowVisible(button) && GetClientRect(button, &rect), "无法检查工具栏按钮像素");
+            Surface screen(rect.right, rect.bottom);
+            DRAWITEMSTRUCT draw{};
+            draw.CtlType = ODT_BUTTON;
+            draw.CtlID = static_cast<UINT>(GetDlgCtrlID(button));
+            draw.itemAction = ODA_DRAWENTIRE;
+            draw.itemState = GetFocus() == button ? ODS_FOCUS : 0;
+            draw.hwndItem = button;
+            draw.hDC = screen.dc();
+            draw.rcItem = rect;
+            Check(bar.DrawButton(draw) && GdiFlush(), "无法绘制带键盘焦点的工具栏按钮");
+            const auto pixel = RGB(GetBValue(color), GetGValue(color), GetRValue(color));
+            LONG count = 0;
+            for (LONG y = 0; y < rect.bottom; ++y)
+                for (LONG x = 0; x < rect.right; ++x)
+                    if (screen.Pixel(x, y) == pixel) ++count;
+            return count;
+        };
+        const auto previous = bar.colors_;
+        bar.colors_ = CaptureToolbar::ContrastColors(RGB(0, 0, 0), RGB(255, 255, 255), RGB(255, 255, 0),
+                                                      RGB(0, 0, 0), RGB(180, 180, 180));
+        const LONG inactive = countColor(Button::Cancel, RGB(255, 255, 0));
+        SetFocus(control(Button::Cancel));
+        Check(countColor(Button::Cancel, RGB(255, 255, 0)) > inactive + Dip(36, area.dpi) * 2 &&
+              countColor(Button::Copy, RGB(255, 255, 0)) > Dip(36, area.dpi) * 2,
+              "高对比度下没有清晰的键盘焦点或复制主操作");
+        save(area, L"18-高对比度-键盘焦点.png");
+        view.tool = EditTool::Rectangle;
+        view.paletteOpen = true;
+        bar.Layout(area, area, editor.selection_, view, nullptr);
+        const auto slider = control(Button::Size);
+        SetFocus(slider);
+        Check(IsWindowVisible(slider) && !key(VK_LEFT) && !key(VK_RIGHT) && GetFocus() == slider &&
+              countColor(Button::Red, kToolbarColors.front()) > 0, "滑块左右键被截获或主题改变了色板的真实颜色");
+        save(area, L"18-高对比度-色板与滑块.png");
+        for (const UINT msg : {WM_SETTINGCHANGE, WM_SYSCOLORCHANGE}) {
+            bar.colors_.surface = previous.surface ^ 0x00ffffffu;
+            SendMessageW(editor.window_, msg, 0, 0);
+            Check(bar.colors_.surface == previous.surface && bar.colors_.contrast == previous.contrast &&
+                  GetFocus() == slider, "系统主题变化后未恢复真实配色或丢失焦点");
+        }
+        SetFocus(editor.window_);
+    }
+
     // 用同一套实际控件模拟多种工作区。比较主栏和复制按钮的完整矩形，避免只验证按钮
     // 仍可见却漏掉切换形状、颜色、箭头时发生的换行与整栏跳动。
     static void TestToolbarPlacement(HINSTANCE instance) {
@@ -826,6 +972,7 @@ struct PaintTestAccess {
             ~CloseEditor() { overlay.Close(); }
         } cleanup{editor};
         Check(editor.Open(instance, owner.get(), frame, {0, 0}, DefaultShortcuts()) == S_OK, "无法打开布局测试遮罩");
+        TestToolbarAccess(editor);
         auto& bar = editor.toolbar_;
         const auto index = [](ToolbarButton item) { return static_cast<std::size_t>(item); };
         const auto visible = [&](ToolbarButton item) { return IsWindowVisible(bar.controls_[index(item)]) != FALSE; };
@@ -936,44 +1083,79 @@ struct PaintTestAccess {
     // 只和本线程的原生“更多”弹出菜单交互。菜单循环内的异常不能越过窗口过程，
     // 因此先收起菜单，再在发起测试的调用栈上报告失败。
     struct OutputMenuProbe {
+        const CaptureToolbar* toolbar = nullptr;
         bool conflict = false;
         bool checked = false;
-        bool selected = false;
+        bool escapeSent = false;
         const wchar_t* evidence = nullptr;
+        const wchar_t* groupedEvidence = nullptr;
         std::exception_ptr failure;
         static constexpr UINT_PTR timer = 0x504f;
+
+        // 逐项读取原生弹出菜单，核对命令 ID、可用状态和说明。折叠的按钮必须恰好出现一次，
+        // 当前不可用的操作不可经菜单绕过。首尾、连续分隔线都会产生没有内容的分组。
+        bool Inspect(HMENU menu) const noexcept {
+            if (!toolbar) return false;
+            constexpr UINT base = 4000;
+            constexpr UINT command = base + static_cast<UINT>(ToolbarButton::SaveAndCopy);
+            const auto* expected = conflict ? L"保存并复制" : L"保存并复制（Ctrl+Shift+S）";
+            const int count = GetMenuItemCount(menu);
+            if (count <= 0 || GetMenuItemID(menu, 0) != command) return false;
+            std::array<bool, CaptureToolbar::kCount> seen{};
+            bool separated = true;
+            for (int n = 0; n < count; ++n) {
+                const UINT state = GetMenuState(menu, n, MF_BYPOSITION);
+                if (state & MF_SEPARATOR) {
+                    if (separated) return false;
+                    separated = true;
+                    continue;
+                }
+                separated = false;
+                const UINT id = GetMenuItemID(menu, n);
+                if (id < base || id - base >= seen.size()) return false;
+                const auto index = id - base;
+                wchar_t caption[256]{};
+                if (seen[index] || !GetMenuStringW(menu, id, caption, 256, MF_BYCOMMAND) ||
+                    lstrcmpW(caption, toolbar->tooltipText_[index].data()) ||
+                    ((state & (MF_DISABLED | MF_GRAYED)) != 0) != !IsWindowEnabled(toolbar->controls_[index]))
+                    return false;
+                if (id == command && (lstrcmpW(caption, expected) || (state & (MF_DISABLED | MF_GRAYED)))) return false;
+                if (id == base + static_cast<UINT>(ToolbarButton::SnapWindow) &&
+                    bool(state & MF_CHECKED) != toolbar->view_.snapWindow) return false;
+                if (id == base + static_cast<UINT>(ToolbarButton::Magnifier) &&
+                    bool(state & MF_CHECKED) != toolbar->view_.magnifier) return false;
+                seen[index] = true;
+            }
+            return !separated && seen == toolbar->overflow_;
+        }
+
         static LRESULT CALLBACK Proc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) noexcept {
             auto& self = *reinterpret_cast<OutputMenuProbe*>(data);
-            if (msg == WM_INITMENUPOPUP) {
-                const auto menu = reinterpret_cast<HMENU>(wp);
-                constexpr UINT command = 4000 + static_cast<UINT>(ToolbarButton::SaveAndCopy);
-                wchar_t caption[96]{};
-                const auto* expected = self.conflict ? L"保存并复制" : L"保存并复制（Ctrl+Shift+S）";
-                self.checked = GetMenuStringW(menu, command, caption, 96, MF_BYCOMMAND) &&
-                    !lstrcmpW(caption, expected) && !(GetMenuState(menu, command, MF_BYCOMMAND) & (MF_DISABLED | MF_GRAYED)) &&
-                    GetMenuItemID(menu, 0) == command;
-            }
-            if (msg == WM_ENTERIDLE && wp == MSGF_MENU && !self.selected) {
+            if (msg == WM_INITMENUPOPUP) self.checked = self.Inspect(reinterpret_cast<HMENU>(wp));
+            if (msg == WM_ENTERIDLE && wp == MSGF_MENU && !self.escapeSent) {
                 try {
                     const HWND popup = reinterpret_cast<HWND>(lp);
                     RECT client{};
                     Check(self.checked && GetWindowThreadProcessId(popup, nullptr) == GetCurrentThreadId() &&
-                          GetClientRect(popup, &client), "保存并复制菜单缺失、禁用或快捷键说明不准确");
-                    if (self.evidence) {
+                          GetClientRect(popup, &client), "更多菜单分组、命令范围、可用状态或快捷键说明不准确");
+                    if (self.evidence || self.groupedEvidence) {
                         Surface screen(client.right, client.bottom);
                         SendMessageW(popup, WM_PRINT, reinterpret_cast<WPARAM>(screen.dc()), PRF_CLIENT | PRF_ERASEBKGND);
-                        screen.SaveEvidence(popup, self.evidence);
+                        if (self.evidence) screen.SaveEvidence(popup, self.evidence);
+                        if (self.groupedEvidence) screen.SaveEvidence(popup, self.groupedEvidence);
                     }
-                    // 隔离桌面没有活动键盘。核对原生命令 ID 后退出菜单，在原窗口上调用同一分发入口。
-                    self.selected = EndMenu() != FALSE;
-                    Check(self.selected, "无法退出保存并复制菜单");
+                    // WM_ENTERIDLE 后系统会等待新消息。仅调用 EndMenu 可能要等到保护定时器到期才返回。
+                    // 给本线程的菜单循环投递 Esc，立即唤醒并按真实键盘路径收起菜单，不向系统注入输入。
+                    self.escapeSent = PostMessageW(window, WM_KEYDOWN, VK_ESCAPE, 1) != FALSE;
+                    Check(self.escapeSent, "无法向更多菜单投递 Esc");
                 } catch (...) {
                     self.failure = std::current_exception();
                     EndMenu();
+                    PostMessageW(window, WM_NULL, 0, 0);
                 }
                 return 0;
             }
-            if (msg == WM_TIMER && wp == timer) { EndMenu(); return 0; }
+            if (msg == WM_TIMER && wp == timer) { self.escapeSent = false; EndMenu(); return 0; }
             if (msg == WM_NCDESTROY) RemoveWindowSubclass(window, Proc, id);
             return DefSubclassProc(window, msg, wp, lp);
         }
@@ -1021,13 +1203,25 @@ struct PaintTestAccess {
                 editor.Retry(nullptr);
             };
             const HWND more = editor.toolbar_.controls_[static_cast<std::size_t>(ToolbarButton::More)];
+            probe.toolbar = &editor.toolbar_;
+            if (!document) probe.groupedEvidence = conflict ? L"18-常规更多菜单.png" : L"18-窄屏更多菜单.png";
+            else if (!conflict) probe.groupedEvidence = L"18-长图更多菜单.png";
             Check(IsWindowVisible(more) && SetWindowSubclass(editor.window_, OutputMenuProbe::Proc, 1,
                   reinterpret_cast<DWORD_PTR>(&probe)) && SetTimer(editor.window_, OutputMenuProbe::timer, 2000, nullptr),
                   "未找到可用的更多菜单");
-            SendMessageW(more, BM_CLICK, 0, 0);
+            if (conflict) {
+                MSG key{};
+                key.hwnd = editor.window_;
+                key.message = WM_SYSKEYDOWN;
+                key.wParam = VK_F10;
+                BYTE state[256]{};
+                SetFocus(editor.window_);
+                Check(SetKeyboardState(state) && editor.HandleKey(key) && GetFocus() == editor.window_,
+                      "F10 未打开菜单或关闭后未恢复画布键盘操作");
+            } else SendMessageW(more, BM_CLICK, 0, 0);
             KillTimer(editor.window_, OutputMenuProbe::timer);
             if (probe.failure) std::rethrow_exception(probe.failure);
-            Check(probe.selected, "未能检查保存并复制菜单");
+            Check(probe.escapeSent && !editor.pending_ && !editor.invalidated(), "Esc 未正常收起更多菜单或退出了截图");
             editor.PressButton(ToolbarButton::SaveAndCopy);
             expect(OverlayAction::SaveAndCopy);
             const auto shortcut = [&](UINT key, bool shift, OverlayAction expected) {

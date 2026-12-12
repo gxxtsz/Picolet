@@ -1,6 +1,7 @@
 #include <picolet/desktop/overlay.h>
 
 #include <objidl.h>
+#include <shellscalingapi.h>
 #include <gdiplus.h>
 #include <windowsx.h>
 #include <algorithm>
@@ -47,11 +48,15 @@ HRESULT SelectionOverlay::OpenEditor(HINSTANCE instance, HWND owner, const Deskt
     cropPreview_ = {};
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
-    if (!GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &monitor)) return E_FAIL;
+    const auto screen = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoW(screen, &monitor)) return E_FAIL;
     const RECT work = monitor.rcWork;
-    dpi_ = USER_DEFAULT_SCREEN_DPI;
-    const int width = std::min<LONG>(work.right - work.left, 1200);
-    const int height = std::min<LONG>(work.bottom - work.top, 850);
+    // 极高缩放下为折叠工具栏、色板和正文预留空间，同时不超出目标显示器工作区。
+    UINT vertical = 0;
+    if (FAILED(GetDpiForMonitor(screen, MDT_EFFECTIVE_DPI, &dpi_, &vertical)) || dpi_ == 0)
+        dpi_ = USER_DEFAULT_SCREEN_DPI;
+    const int width = std::min<LONG>(work.right - work.left, std::max(1200, Dip(600, dpi_)));
+    const int height = std::min<LONG>(work.bottom - work.top, std::max(850, Dip(425, dpi_)));
     const HWND window = CreateWindowExW(WS_EX_APPWINDOW, L"Picolet.SelectionOverlay",
         partial ? L"Picolet 长图编辑 · 仅保留已截部分" : L"Picolet 长图编辑",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_HSCROLL | WS_VSCROLL,

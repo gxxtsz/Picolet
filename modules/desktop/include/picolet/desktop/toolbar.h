@@ -27,6 +27,7 @@ inline constexpr Hotkey kSaveAndCopyHotkey{MOD_CONTROL | MOD_SHIFT, 'S'};
 inline constexpr Hotkey kExactSizeHotkey{MOD_CONTROL, 'D'};
 inline constexpr Hotkey kReuseAreaHotkey{MOD_CONTROL, 'R'};
 inline constexpr Hotkey kMagnifierHotkey{0, 'M'};
+inline constexpr Hotkey kMoreHotkey{0, VK_F10};
 inline bool CanUseToolbarHotkey(const ShortcutBindings& shortcuts, Hotkey key) noexcept {
     for (const auto& binding : shortcuts)
         if (binding == key) return false;
@@ -81,6 +82,12 @@ public:
     // 创建隐藏控件和提示窗。快捷键显示文本会复制到本对象，不依赖调用方的存储期。
     bool Create(HWND parent, HINSTANCE instance, const ShortcutBindings& shortcuts) noexcept;
     void Close() noexcept;
+    // 创建时读取一次系统高对比度主题。父窗收到 WM_SETTINGCHANGE 或 WM_SYSCOLORCHANGE
+    // 后也应调用本方法。只更新工具栏、滑块和标签配色，不改变历史、画笔颜色或焦点。
+    void RefreshContrast() noexcept;
+    // 返回借用的“更多”按钮句柄，供遮罩将键盘入口和鼠标点击汇入同一命令路径。
+    // 尚未创建或已关闭时为空。隐藏工具栏时控件仍存在，触发前须检查其可见和启用状态。
+    HWND MoreButton() const noexcept { return controls_[static_cast<std::size_t>(ToolbarButton::More)]; }
     // 在布局前更新两枚历史按钮的操作说明，保留用户配置的快捷键。
     // 传入空串表示没有可用动作。函数立即复制文字，不保留传入指针。
     void HistoryTips(const wchar_t* undo, const wchar_t* redo) noexcept;
@@ -132,14 +139,33 @@ public:
 private:
     // 绘制测试核对无变化布局及标签的脏区域；不增加应用侧可调用接口。
     friend struct PaintTestAccess;
+    // 默认配色与系统高对比度共用同一绘制路径。色板样本始终表示真实的导出颜色。
+    struct Colors {
+        COLORREF surface = RGB(255, 255, 255), ink = RGB(22, 24, 27), muted = RGB(96, 101, 111);
+        COLORREF border = RGB(213, 218, 225), disabled = RGB(149, 155, 165), alert = RGB(201, 38, 48);
+        COLORREF primary = RGB(0, 119, 71), onPrimary = RGB(255, 255, 255);
+        COLORREF hover = RGB(227, 238, 252), active = RGB(209, 226, 249), down = RGB(190, 214, 246);
+        COLORREF focus = RGB(13, 73, 168);
+        bool contrast = false;
+    };
+    // 按系统背景、正文、突出色、突出色上的文字、禁用文字构造配色。
+    // 将映射与读系统设置分开，隔离窗口可验证不同主题，无需改变用户的桌面配色。
+    static Colors ContrastColors(COLORREF background, COLORREF text, COLORREF highlight,
+                                 COLORREF highlightedText, COLORREF disabled) noexcept;
     static constexpr auto kCount = static_cast<std::size_t>(ToolbarButton::Count);
     static LRESULT CALLBACK ButtonProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
                                        UINT_PTR id, DWORD_PTR data) noexcept;
     void InvalidateSurfaces() const noexcept;
+    // 同步“更多”菜单与系统悬停提示的动态文案。原生提示控件可能复制字符串，更新缓冲后
+    // 还须通知它刷新。相同文本跳过通知，避免鼠标移动期间反复重启提示计时。
+    void UpdateTip(ToolbarButton button, const wchar_t* text) noexcept;
     // 判断标签候选位置是否会被工具栏、参数栏或色板占用。
     bool OverlapsBars(const RECT& rect) const noexcept;
 
     HWND parent_ = nullptr;
+    Colors colors_;
+    bool moreHotkey_ = false;
+    LONG copyTextWidth_ = 0;
     std::array<wchar_t, 128> undoTip_{}, redoTip_{};
     HWND tooltip_ = nullptr;
     HWND hovered_ = nullptr;
@@ -156,7 +182,7 @@ private:
     RECT grip_{};
     std::optional<POINT> manualPosition_;
     std::array<bool, kCount> overflow_{};
-    std::array<RECT, 5> separators_{};
+    std::array<RECT, 7> separators_{}; // 前五条分隔主栏中的操作组，后两条分隔形状和样式参数。
     wchar_t hintText_[128]{};
     wchar_t dimensionText_[128]{};
     wchar_t statusText_[128]{};

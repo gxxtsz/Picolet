@@ -350,13 +350,33 @@ bool SelectionOverlay::HandleKey(const MSG& message) noexcept {
         }
         return true;
     }
-    if (down && message.wParam == VK_TAB && !(mods & ~MOD_SHIFT) && drag_ == Drag::None) {
+    // F10 在截图期间直接打开“更多”。复用原生按钮消息，保留当前菜单启用条件和消失后的焦点。
+    if (down && !textEdit_ && !cropping_ && !toolbarHidden_ && drag_ == Drag::None &&
+        Hotkey{mods, static_cast<UINT>(message.wParam)} == kMoreHotkey && CanUseToolbarHotkey(shortcuts_, kMoreHotkey)) {
+        const HWND more = toolbar_.MoreButton();
+        if (!repeat && IsWindowVisible(more) && IsWindowEnabled(more)) {
+            const auto previous = SetFocus(more);
+            SendMessageW(more, BM_CLICK, 0, 0);
+            // 菜单取消后回到画布或原按钮，避免方向键改为切换工具。保留主动打开的输入框焦点。
+            if (GetFocus() == more && IsWindowVisible(previous) && IsWindowEnabled(previous)) SetFocus(previous);
+        }
+        return true;
+    }
+    // 仅在工具栏按钮获焦时接管左右键。参数滑块、画布微调和长图滚动仍沿用各自的按键。
+    const bool arrow = !mods && toolbar_.IsButton(message.hwnd) &&
+                       (message.wParam == VK_LEFT || message.wParam == VK_RIGHT);
+    if (down && (arrow || (message.wParam == VK_TAB && !(mods & ~MOD_SHIFT))) && drag_ == Drag::None) {
         const HWND current = message.hwnd == window_ ? nullptr : message.hwnd;
-        if (const HWND next = GetNextDlgTabItem(window_, current, (mods & MOD_SHIFT) != 0)) SetFocus(next);
+        const bool reverse = arrow ? message.wParam == VK_LEFT : (mods & MOD_SHIFT) != 0;
+        if (const HWND next = GetNextDlgTabItem(window_, current, reverse)) {
+            SendMessageW(window_, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS), 0);
+            SetFocus(next);
+        }
         return true;
     }
     if (down && message.wParam == VK_RETURN && !mods && (toolbar_.IsButton(message.hwnd) || IsEditorButton(message.hwnd))) {
-        if (!repeat) SendMessageW(message.hwnd, BM_CLICK, 0, 0);
+        if (!repeat && message.hwnd == GetFocus() && IsWindowVisible(message.hwnd) && IsWindowEnabled(message.hwnd))
+            SendMessageW(message.hwnd, BM_CLICK, 0, 0);
         return true;
     }
     if (editorMode_ && down && !mods && message.hwnd == window_) {
@@ -559,6 +579,10 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
             !toolbar_.Contains(ClientCursor()) && ObjectMenu(MessagePoint())) return 0;
         CancelCurrent();
         return 0;
+    case WM_SYSCOLORCHANGE:
+    case WM_SETTINGCHANGE:
+        toolbar_.RefreshContrast();
+        break;
     case WM_DISPLAYCHANGE:
         if (suspended_) return 0;
         if (editorMode_) { LayoutEditor(); InvalidateRect(window_, nullptr, FALSE); return 0; }

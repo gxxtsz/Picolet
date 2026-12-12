@@ -47,13 +47,6 @@ constexpr std::array<ControlSpec, Index(Button::Count)> kControls{{
     {L"自动识别窗口"}, {L"像素放大镜", Shortcut::Count, kMagnifierHotkey},
 }};
 
-constexpr COLORREF kWhite = RGB(255, 255, 255);
-constexpr COLORREF kBorder = RGB(223, 225, 229);
-constexpr COLORREF kInk = RGB(22, 24, 27);
-constexpr COLORREF kMuted = RGB(96, 101, 111);
-constexpr COLORREF kRed = RGB(216, 47, 48);
-constexpr COLORREF kGreen = RGB(0, 139, 74);
-
 Color Opaque(COLORREF color) noexcept {
     return Color(255, GetRValue(color), GetGValue(color), GetBValue(color));
 }
@@ -89,7 +82,8 @@ void Rounded(Graphics& graphics, const RectF& rect, float radius, COLORREF color
 }
 
 // 图标均在 24×24 的逻辑画布内定义。实际尺寸随显示器 DPI 缩放，线端保持圆润。
-void Glyph(Graphics& g, Button button, RECT rect, UINT dpi, COLORREF ink, COLORREF swatch) noexcept {
+void Glyph(Graphics& g, Button button, RECT rect, UINT dpi, COLORREF ink, COLORREF swatch,
+           COLORREF recordingDot, COLORREF border) noexcept {
     const float w = static_cast<float>(rect.right - rect.left);
     const float h = static_cast<float>(rect.bottom - rect.top);
     const float extent = std::min({static_cast<float>(Dip(24, dpi)), w - 2.0f, h - 2.0f});
@@ -132,7 +126,7 @@ void Glyph(Graphics& g, Button button, RECT rect, UINT dpi, COLORREF ink, COLORR
         line({{9, 17}, {12, 20}, {15, 17}});
         break;
     case Button::RecordGif: {
-        const SolidBrush recording(Opaque(kRed));
+        const SolidBrush recording(Opaque(recordingDot));
         g.DrawEllipse(&pen, 4, 4, 16, 16);
         g.FillEllipse(&recording, 8, 8, 8, 8);
         break;
@@ -203,7 +197,7 @@ void Glyph(Graphics& g, Button button, RECT rect, UINT dpi, COLORREF ink, COLORR
         g.FillRectangle(&fill, 6, 6, 12, 12);
         break;
     case Button::Color:
-        Rounded(g, {0, 5, 13, 14}, 2.5f, swatch, &kBorder);
+        Rounded(g, {0, 5, 13, 14}, 2.5f, swatch, &border);
         line({{17, 10}, {20, 13}, {23, 10}});
         break;
     default:
@@ -237,6 +231,7 @@ Button ToolButton(EditTool tool) noexcept {
     case EditTool::Arrow: return Button::Arrow;
     case EditTool::Pen: return Button::Pen;
     case EditTool::Text: return Button::Text;
+    case EditTool::Mosaic: return Button::Mosaic;
     default: return Button::Shapes;
     }
 }
@@ -348,10 +343,54 @@ void Caption(HDC dc, RECT rect, const wchar_t* value, COLORREF color, UINT align
     DrawTextW(dc, value, -1, &rect, alignment | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
+// 始终在控件边界内绘制实线。内侧留一条底色，使选中或主操作使用同一突出色时也能认出焦点。
+void FocusRing(HDC dc, RECT rect, UINT dpi, COLORREF focus, COLORREF surface) noexcept {
+    const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    const int width = std::max(2, Dip(2, dpi));
+    const auto previous = SetDCBrushColor(dc, focus);
+    for (int i = 0; i < width && !IsRectEmpty(&rect); ++i) {
+        FrameRect(dc, &rect, brush);
+        InflateRect(&rect, -1, -1);
+    }
+    SetDCBrushColor(dc, surface);
+    if (!IsRectEmpty(&rect)) FrameRect(dc, &rect, brush);
+    SetDCBrushColor(dc, previous);
+}
+
 }  // namespace
+
+CaptureToolbar::Colors CaptureToolbar::ContrastColors(COLORREF background, COLORREF text, COLORREF highlight,
+                                                     COLORREF highlightedText, COLORREF disabled) noexcept {
+    Colors colors;
+    colors.surface = background;
+    colors.ink = colors.muted = colors.border = colors.alert = text;
+    colors.disabled = disabled;
+    colors.primary = colors.active = colors.focus = highlight;
+    colors.onPrimary = highlightedText;
+    colors.hover = colors.down = text;
+    colors.contrast = true;
+    return colors;
+}
+
+void CaptureToolbar::RefreshContrast() noexcept {
+    HIGHCONTRASTW contrast{};
+    contrast.cbSize = sizeof(contrast);
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+        (contrast.dwFlags & HCF_HIGHCONTRASTON)) {
+        colors_ = ContrastColors(GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT),
+                                 GetSysColor(COLOR_HIGHLIGHT), GetSysColor(COLOR_HIGHLIGHTTEXT),
+                                 GetSysColor(COLOR_GRAYTEXT));
+    } else colors_ = {};
+    if (!parent_) return;
+    InvalidateSurfaces();
+    for (const HWND control : controls_)
+        if (control && IsWindowVisible(control)) InvalidateRect(control, nullptr, FALSE);
+}
 
 bool CaptureToolbar::Create(HWND parent, HINSTANCE instance, const ShortcutBindings& shortcuts) noexcept {
     parent_ = parent;
+    RefreshContrast();
+    moreHotkey_ = CanUseToolbarHotkey(shortcuts, kMoreHotkey);
     tooltip_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, nullptr,
                                WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0,
                                parent, nullptr, instance, nullptr);
@@ -379,6 +418,15 @@ bool CaptureToolbar::Create(HWND parent, HINSTANCE instance, const ShortcutBindi
         auto& label = tooltipText_[i];
         if (*key) std::swprintf(label.data(), label.size(), L"%ls（%ls）", spec.name, key);
         else lstrcpynW(label.data(), spec.name, static_cast<int>(label.size()));
+        // 保留原控件名，悬停和折叠菜单额外说明作用范围与输出去向。
+        const auto explain = [&](const wchar_t* text) {
+            const auto end = std::wcslen(label.data());
+            lstrcpynW(label.data() + end, text, static_cast<int>(label.size() - end));
+        };
+        if (button == Button::LongCapture) explain(L" · 滚动拼接选区内的内容");
+        if (button == Button::RecordGif) explain(L" · 录制选区内的动态画面");
+        if (button == Button::Copy) explain(L" · 将带标注的图片复制到剪贴板");
+        if (button == Button::Cancel) explain(L" · 取消当前操作，或放弃本次截图");
         if (i == Index(Button::Undo)) undoTip_ = label;
         if (i == Index(Button::Redo)) redoTip_ = label;
         TOOLINFOW tip{};
@@ -401,10 +449,24 @@ bool CaptureToolbar::Create(HWND parent, HINSTANCE instance, const ShortcutBindi
     return true;
 }
 
+void CaptureToolbar::UpdateTip(ToolbarButton button, const wchar_t* text) noexcept {
+    auto& label = tooltipText_[Index(button)];
+    if (!lstrcmpW(label.data(), text)) return;
+    lstrcpynW(label.data(), text, static_cast<int>(label.size()));
+    TOOLINFOW tip{};
+    tip.cbSize = sizeof(tip);
+    tip.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    tip.hwnd = parent_;
+    tip.uId = reinterpret_cast<UINT_PTR>(controls_[Index(button)]);
+    tip.lpszText = label.data();
+    SendMessageW(tooltip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tip));
+}
+
 void CaptureToolbar::HistoryTips(const wchar_t* undo, const wchar_t* redo) noexcept {
     const auto update = [&](Button button, const auto& base, const wchar_t* action) {
-        auto& text = tooltipText_[Index(button)];
+        std::array<wchar_t, 128> text{};
         std::swprintf(text.data(), text.size(), L"%ls%ls%ls", base.data(), *action ? L" · " : L"", action);
+        UpdateTip(button, text.data());
     };
     update(Button::Undo, undoTip_, undo);
     update(Button::Redo, redoTip_, redo);
@@ -415,6 +477,7 @@ void CaptureToolbar::Close() noexcept {
     for (auto& control : controls_) if (control) DestroyWindow(std::exchange(control, nullptr));
     hovered_ = parent_ = nullptr;
     font_.reset();
+    copyTextWidth_ = 0;
     dimensionFont_.reset();
     main_ = options_ = palette_ = dimension_ = status_ = sizeLabel_ = valueLabel_ = {};
     separators_.fill({});
@@ -511,13 +574,13 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
         !lstrcmpW(nextStatus, statusText_)) return;
     const bool viewChanged = !layoutValid_ || !sameView(view_, view) || dpi_ != workArea.dpi;
     const bool documentChanged = !layoutValid_ || view_.document != view.document;
-    const bool textToolChanged = !layoutValid_ || (view_.tool == EditTool::Text) != (view.tool == EditTool::Text);
     InvalidateSurfaces();
     SendMessageW(tooltip_, TTM_POP, 0, 0);
     const UINT dpi = workArea.dpi;
     if (dpi_ != dpi || !font_) {
         dpi_ = dpi;
         font_.reset(CreateUiFont(dpi_));
+        copyTextWidth_ = std::max<LONG>(Dip(26, dpi), TextWidth(parent_, font_.get(), L"复制"));
     }
     view_ = view;
     main_ = options_ = palette_ = dimension_ = status_ = sizeLabel_ = valueLabel_ = {};
@@ -533,11 +596,18 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     const LONG inner = available - 2 * pad;
     const LONG spacing = Dip(2, dpi);
     const LONG dividerGap = Dip(13, dpi);
+    const LONG gripWidth = view.document ? 0L : std::min<LONG>(Dip(18, dpi), std::max(1L, inner / 9));
     const LONG mainButton = Dip(36, dpi);
+    // 优先保留文字。通常同时显示对钩和“复制”，极窄工作区省略对钩，仍留出文字左右边距。
+    const LONG fullCopy = std::max<LONG>(Dip(76, dpi), copyTextWidth_ + Dip(42, dpi));
+    const LONG compactCopy = std::max<LONG>(Dip(44, dpi), copyTextWidth_ + Dip(12, dpi));
+    const LONG actionRoom = inner - (gripWidth ? gripWidth + spacing : 0) - dividerGap - spacing;
+    const LONG copyWidth = actionRoom >= fullCopy + 2 * mainButton ? fullCopy : compactCopy;
+    const LONG buttonWidth = std::clamp<LONG>((actionRoom - copyWidth) / 2, Dip(28, dpi), mainButton);
     const LONG optionButton = Dip(32, dpi);
     const bool selected = !IsRectEmpty(&selection);
     std::array<RECT, kCount> boxes{};
-    // 折叠顺序只取决于可用宽度和会话类型。切换工具、展开颜色或撤销不会使主按钮跳行。
+    // 折叠的控件数量只取决于可用宽度和会话类型。切换工具、展开颜色或撤销不会使主按钮跳行。
     constexpr Button collapseOrder[]{
         Button::Reselect, Button::Redo, Button::Fullscreen, Button::RecordGif, Button::LongCapture,
         Button::Pin, Button::Pen, Button::Mosaic, Button::Undo, Button::Shapes, Button::Save,
@@ -550,32 +620,38 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     overflow_[Index(Button::Magnifier)] = true;
     for (const auto command : {Button::ExactSize, Button::ReuseArea, Button::SnapWindow})
         overflow_[Index(command)] = !view.document;
-    auto& more = tooltipText_[Index(Button::More)];
-    lstrcpynW(more.data(), view.document ? L"更多操作 · 保存并复制、像素放大镜" :
-        selected ? L"更多操作 · 保存并复制、选区设置、像素放大镜" : L"更多操作 · 输入宽高、复用选区、识别窗口、像素放大镜",
-        static_cast<int>(more.size()));
+    std::array<wchar_t, 128> more{};
+    const auto* summary = view.document ? L"保存并复制、像素放大镜" :
+        selected ? L"保存并复制、选区设置、像素放大镜" : L"输入宽高、复用选区、识别窗口、像素放大镜";
+    std::swprintf(more.data(), more.size(), L"更多操作%ls · %ls", moreHotkey_ ? L"（F10）" : L"", summary);
+    UpdateTip(Button::More, more.data());
     const auto layoutMain = [&] {
         main = Rows{inner, mainButton, spacing};
         boxes.fill({});
         separators_.fill({});
         grip_ = {};
-        if (!view.document) main.Add(grip_, std::min<LONG>(Dip(18, dpi), std::max(1L, inner / 6)));
+        if (gripWidth) main.Add(grip_, gripWidth);
         const auto group = [&](Button first, Button last, std::size_t index) {
             LONG count = 0;
             for (auto i = Index(first); i <= Index(last); ++i) if (!overflow_[i]) ++count;
             if (!count) return;
-            if (index) main.Group(count * mainButton + (count - 1) * spacing, dividerGap, separators_[index - 1]);
-            for (auto i = Index(first); i <= Index(last); ++i) if (!overflow_[i]) main.Add(boxes[i], mainButton);
+            const LONG width = count * buttonWidth + (count - 1) * spacing +
+                               (first == Button::Copy ? copyWidth - buttonWidth : 0);
+            if (index && main.x > gripWidth) main.Group(width, dividerGap, separators_[index - 1]);
+            for (auto i = Index(first); i <= Index(last); ++i)
+                if (!overflow_[i]) main.Add(boxes[i], i == Index(Button::Copy) ? copyWidth : buttonWidth);
         };
         if (selected) {
             group(Button::Select, view.document ? Button::Select : Button::RecordGif, 0);
             group(Button::Shapes, Button::Mosaic, 1);
             group(Button::Undo, Button::Redo, 2);
-            group(Button::Pin, Button::More, 3);
+            group(Button::Pin, Button::Save, 3);
+            group(Button::Cancel, Button::Cancel, 4);
+            group(Button::Copy, Button::More, 5);
         } else {
-            main.Add(boxes[Index(Button::Fullscreen)], mainButton);
-            main.Add(boxes[Index(Button::Cancel)], mainButton);
-            if (!view.document) main.Add(boxes[Index(Button::More)], mainButton);
+            main.Add(boxes[Index(Button::Fullscreen)], buttonWidth);
+            main.Add(boxes[Index(Button::Cancel)], buttonWidth);
+            if (!view.document) main.Add(boxes[Index(Button::More)], buttonWidth);
         }
     };
     layoutMain();
@@ -584,6 +660,17 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
         if (IsRectEmpty(&boxes[Index(button)])) continue;
         overflow_[Index(button)] = true;
         layoutMain();
+    }
+    // 窄屏仍有标注槽位时，优先显示当前工具。仅在同组等宽替换，保证复制、取消和更多始终在原位。
+    const auto tool = ToolButton(view.tool);
+    if (selected && view.tool != EditTool::Select && overflow_[Index(tool)]) {
+        for (auto i = Index(Button::Mosaic); i >= Index(Button::Shapes); --i) {
+            if (overflow_[i]) continue;
+            overflow_[i] = true;
+            overflow_[Index(tool)] = false;
+            layoutMain();
+            break;
+        }
     }
 
     Rows options{inner, optionButton, spacing};
@@ -597,7 +684,7 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
             for (auto i = Index(Button::Rectangle); i <= Index(Button::Line); ++i) options.Add(boxes[i], optionButton);
         }
         if (fillControls) {
-            options.Group(2 * optionButton + spacing, dividerGap, separators_[3]);
+            options.Group(2 * optionButton + spacing, dividerGap, separators_[5]);
             options.Add(boxes[Index(Button::Outline)], optionButton);
             options.Add(boxes[Index(Button::Solid)], optionButton);
         }
@@ -606,7 +693,7 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
             const LONG valueWidth = Dip(25, dpi);
             const LONG sliderWidth = std::clamp<LONG>(inner - sizeWidth - valueWidth - 2 * spacing,
                                                       Dip(50, dpi), Dip(122, dpi));
-            options.Group(sizeWidth + sliderWidth + valueWidth + spacing * 2, dividerGap, separators_[4]);
+            options.Group(sizeWidth + sliderWidth + valueWidth + spacing * 2, dividerGap, separators_[6]);
             options.Add(sizeLabel_, sizeWidth);
             options.Add(boxes[Index(Button::Size)], sliderWidth);
             options.Add(valueLabel_, valueWidth);
@@ -634,7 +721,6 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     main_ = Place(work, origin.x, origin.y, mainWidth, mainHeight);
     Offset(grip_, main_.left + pad, main_.top + pad);
     if (hasOptions) {
-        const auto tool = ToolButton(view.tool);
         const auto& activeBox = boxes[Index(overflow_[Index(tool)] ? Button::More : tool)];
         const LONG roomBelow = work.bottom - main_.bottom;
         const LONG roomAbove = main_.top - work.top;
@@ -654,7 +740,7 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
         }
     }
     for (std::size_t i = 0; i < separators_.size(); ++i) {
-        const auto& area = i < 3 ? main_ : options_;
+        const auto& area = i < 5 ? main_ : options_;
         if (IsRectEmpty(&area)) separators_[i] = {};
         else Offset(separators_[i], area.left + pad, area.top + pad);
     }
@@ -691,7 +777,7 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
 
     if (bool(IsWindowEnabled(controls_[Index(Button::Undo)])) != view.canUndo) EnableWindow(controls_[Index(Button::Undo)], view.canUndo);
     if (documentChanged) SetWindowTextW(controls_[Index(Button::Select)], view.document ? L"移动视图" : L"调整选区");
-    lstrcpynW(tooltipText_[Index(Button::Select)].data(), view.document ? L"移动视图" : L"调整选区", 128);
+    UpdateTip(Button::Select, view.document ? L"移动视图" : L"调整选区");
     if (bool(IsWindowEnabled(controls_[Index(Button::Redo)])) != view.canRedo) EnableWindow(controls_[Index(Button::Redo)], view.canRedo);
     const auto reuse = controls_[Index(Button::ReuseArea)];
     if (bool(IsWindowEnabled(reuse)) != view.reuseArea) EnableWindow(reuse, view.reuseArea);
@@ -699,7 +785,11 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
         const bool text = view.tool == EditTool::Text;
         const HWND slider = controls_[Index(Button::Size)];
         value_ = text ? view.style.textSize : view.style.width;
-        if (textToolChanged) SetWindowTextW(slider, text ? L"字号" : L"粗细");
+        const wchar_t* name = text ? L"字号" : L"粗细";
+        if (lstrcmpW(tooltipText_[Index(Button::Size)].data(), name)) {
+            SetWindowTextW(slider, name);
+            UpdateTip(Button::Size, name);
+        }
         const int minimum = text ? ToolbarStyle::kMinTextSize : ToolbarStyle::kMinWidth;
         const int maximum = text ? ToolbarStyle::kMaxTextSize : ToolbarStyle::kMaxWidth;
         if (SendMessageW(slider, TBM_GETRANGEMIN, 0, 0) != minimum || SendMessageW(slider, TBM_GETRANGEMAX, 0, 0) != maximum)
@@ -768,22 +858,23 @@ std::optional<ToolbarButton> CaptureToolbar::Clicked(WPARAM command, LPARAM send
         if (Active(static_cast<Button>(i), view_)) flags |= MF_CHECKED;
         AppendMenuW(menu.get(), flags, kControlBase + i, tooltipText_[i].data());
     };
-    // 有选区时把组合输出固定在首项，空选区直接提供精确框选。窄屏折叠项单独分组。
-    if (overflow_[Index(Button::SaveAndCopy)]) append(Index(Button::SaveAndCopy));
-    if (overflow_[Index(Button::Magnifier)]) {
-        if (GetMenuItemCount(menu.get()) > 0) AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-        for (const auto item : {Button::ExactSize, Button::ReuseArea, Button::SnapWindow, Button::Magnifier})
-            if (overflow_[Index(item)]) append(Index(item));
-    }
-    bool separated = false;
-    for (std::size_t i = 0; i < Index(Button::More); ++i) {
-        if (!overflow_[i]) continue;
-        if (!separated) {
-            AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-            separated = true;
+    // 主栏折叠项归入相应功能组。首组的第一项固定为“保存并复制”，没有可见项的组不加分隔线。
+    const auto group = [&](std::initializer_list<Button> buttons) {
+        bool first = true;
+        for (const auto command : buttons) {
+            const auto i = Index(command);
+            if (!overflow_[i]) continue;
+            if (first && GetMenuItemCount(menu.get()) > 0) AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+            append(i);
+            first = false;
         }
-        append(i);
-    }
+    };
+    group({Button::SaveAndCopy, Button::Pin, Button::Save});
+    group({Button::ExactSize, Button::ReuseArea, Button::SnapWindow, Button::Magnifier});
+    group({Button::Select, Button::Reselect, Button::Fullscreen, Button::LongCapture, Button::RecordGif});
+    group({Button::Shapes, Button::Arrow, Button::Pen, Button::Text, Button::Mosaic});
+    group({Button::Undo, Button::Redo});
+    group({Button::Cancel});
     if (GetMenuItemCount(menu.get()) <= 0) return std::nullopt;
     SendMessageW(tooltip_, TTM_POP, 0, 0);
     TPMPARAMS params{sizeof(TPMPARAMS), rect};
@@ -828,6 +919,9 @@ LRESULT CALLBACK CaptureToolbar::ButtonProc(HWND window, UINT message, WPARAM wp
     } else if (message == WM_MOUSELEAVE && self.hovered_ == window) {
         self.hovered_ = nullptr;
         InvalidateRect(window, nullptr, FALSE);
+    } else if (message == WM_SETFOCUS || message == WM_KILLFOCUS) {
+        // 滑块由父窗口完整自绘，同样需要在焦点转移时刷新。
+        InvalidateRect(window, nullptr, FALSE);
     } else if (message == WM_NCDESTROY) {
         RemoveWindowSubclass(window, ButtonProc, id);
     }
@@ -844,14 +938,14 @@ void CaptureToolbar::Paint(HDC dc) const noexcept {
             auto box = Box(*rect);
             box.Inflate(-0.5f, -0.5f);
             const UINT dpi = rect == &dimension_ ? dimensionDpi_ : dpi_;
-            Rounded(graphics, box, static_cast<float>(Dip(10, dpi)), kWhite, &kBorder);
+            Rounded(graphics, box, static_cast<float>(Dip(10, dpi)), colors_.surface, &colors_.border);
         }
-        const SolidBrush divider(Opaque(kBorder));
+        const SolidBrush divider(Opaque(colors_.border));
         for (const auto& rect : separators_) {
             if (!IsRectEmpty(&rect)) graphics.FillRectangle(&divider, Box(rect));
         }
         if (!IsRectEmpty(&grip_)) {
-            const SolidBrush dots(Opaque(kMuted));
+            const SolidBrush dots(Opaque(colors_.muted));
             const int size = std::max(2, Dip(3, dpi_));
             const int pitch = Dip(6, dpi_);
             const int left = (grip_.left + grip_.right - pitch - size) / 2;
@@ -863,20 +957,22 @@ void CaptureToolbar::Paint(HDC dc) const noexcept {
     }
     const auto previous = font_ ? SelectObject(dc, font_.get()) : nullptr;
     const int oldMode = SetBkMode(dc, TRANSPARENT);
+    const auto oldText = GetTextColor(dc);
     if (!IsRectEmpty(&dimension_)) {
         const auto previousLabel = dimensionFont_ ? SelectObject(dc, dimensionFont_.get()) : nullptr;
         RECT text = dimension_;
         InflateRect(&text, -Dip(8, dimensionDpi_), 0);
-        Caption(dc, text, dimensionText_, kInk, DT_CENTER);
+        Caption(dc, text, dimensionText_, colors_.ink, DT_CENTER);
         if (previousLabel) SelectObject(dc, previousLabel);
     }
     RECT statusText = status_;
     InflateRect(&statusText, -Dip(8, dpi_), 0);
-    Caption(dc, statusText, statusText_, kInk, DT_LEFT);
-    Caption(dc, sizeLabel_, view_.tool == EditTool::Text ? L"字号" : L"粗细", kMuted, DT_CENTER);
+    Caption(dc, statusText, statusText_, colors_.ink, DT_LEFT);
+    Caption(dc, sizeLabel_, view_.tool == EditTool::Text ? L"字号" : L"粗细", colors_.muted, DT_CENTER);
     wchar_t number[12]{};
     std::swprintf(number, std::size(number), L"%d", value_);
-    Caption(dc, valueLabel_, number, kInk, DT_CENTER);
+    Caption(dc, valueLabel_, number, colors_.ink, DT_CENTER);
+    SetTextColor(dc, oldText);
     SetBkMode(dc, oldMode);
     if (previous) SelectObject(dc, previous);
 }
@@ -888,35 +984,62 @@ bool CaptureToolbar::DrawButton(const DRAWITEMSTRUCT& item) const noexcept {
     const bool active = Active(button, view_);
     const bool pressed = enabled && (item.itemState & ODS_SELECTED);
     const bool hovered = enabled && item.hwndItem == hovered_;
-    const COLORREF ink = !enabled ? RGB(163, 167, 175) : button == Button::Copy ? kGreen :
-                         button == Button::Cancel ? kRed : kInk;
+    const bool copy = button == Button::Copy;
+    const bool primary = copy && enabled;
+    const bool focused = (item.itemState & ODS_FOCUS) || GetFocus() == item.hwndItem;
+    COLORREF ink = !enabled ? colors_.disabled : button == Button::Cancel ? colors_.alert : colors_.ink;
+    COLORREF shade = pressed ? colors_.down : hovered ? colors_.hover : colors_.active;
+    if (colors_.contrast) {
+        // 高对比度主题的每种底色只搭配其系统指定的文字色，避免深底黑字或浅底白字。
+        if (pressed || hovered) ink = colors_.surface;
+        else if (primary || active) ink = colors_.onPrimary;
+    } else if (primary) {
+        shade = pressed ? RGB(0, 78, 47) : hovered ? RGB(0, 97, 58) : colors_.primary;
+        ink = colors_.onPrimary;
+    } else if (button == Button::Cancel && (hovered || pressed)) {
+        shade = pressed ? RGB(255, 209, 209) : RGB(255, 233, 234);
+    }
+    RECT glyph = item.rcItem, title = item.rcItem;
+    const LONG width = title.right - title.left;
+    const bool withCheck = copy && width >= copyTextWidth_ + Dip(36, dpi_);
+    if (withCheck) {
+        glyph.left += (width - copyTextWidth_ - Dip(26, dpi_)) / 2;
+        glyph.right = glyph.left + Dip(21, dpi_);
+        title.left = glyph.right + Dip(5, dpi_);
+    }
     BufferedPaint drawing(controlPaintBuffer_, item.hDC, item.rcItem);
     const auto dc = drawing.dc();
-    FillRect(dc, &item.rcItem, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    const auto previousBrush = SetDCBrushColor(dc, colors_.surface);
+    FillRect(dc, &item.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    SetDCBrushColor(dc, previousBrush);
     {
         Graphics graphics(dc);
         Smooth(graphics);
-        if (active || pressed || hovered) {
+        if (primary || active || pressed || hovered) {
             auto background = Box(item.rcItem);
             background.Inflate(-1.0f, -1.0f);
-            const COLORREF shade = pressed ? RGB(219, 222, 228) :
-                                   active ? RGB(231, 233, 237) : RGB(242, 243, 245);
             Rounded(graphics, background, static_cast<float>(Dip(6, dpi_)), shade);
         }
         if (IsSwatch(button)) {
             auto swatch = Box(item.rcItem);
             swatch.Inflate(-static_cast<float>(Dip(5, dpi_)), -static_cast<float>(Dip(5, dpi_)));
             Rounded(graphics, swatch, static_cast<float>(Dip(3, dpi_)),
-                    kToolbarColors[Index(button) - Index(Button::Red)], &kBorder);
-        } else {
-            Glyph(graphics, button, item.rcItem, dpi_, ink, kToolbarColors[view_.style.color]);
+                    kToolbarColors[Index(button) - Index(Button::Red)], colors_.contrast ? &ink : &colors_.border);
+        } else if (!copy || withCheck) {
+            Glyph(graphics, button, glyph, dpi_, ink, kToolbarColors[view_.style.color],
+                  colors_.contrast ? ink : colors_.alert, colors_.contrast ? ink : colors_.border);
         }
     }
-    if (item.itemState & ODS_FOCUS) {
-        RECT focus = item.rcItem;
-        InflateRect(&focus, -Dip(2, dpi_), -Dip(2, dpi_));
-        DrawFocusRect(dc, &focus);
+    if (copy) {
+        const auto previousFont = font_ ? SelectObject(dc, font_.get()) : nullptr;
+        const auto oldText = GetTextColor(dc);
+        const int oldMode = SetBkMode(dc, TRANSPARENT);
+        Caption(dc, title, L"复制", ink, withCheck ? DT_LEFT : DT_CENTER);
+        SetTextColor(dc, oldText);
+        SetBkMode(dc, oldMode);
+        if (previousFont) SelectObject(dc, previousFont);
     }
+    if (focused) FocusRing(dc, item.rcItem, dpi_, colors_.focus, colors_.surface);
     return true;
 }
 
@@ -930,7 +1053,9 @@ std::optional<LRESULT> CaptureToolbar::DrawSlider(const NMHDR& item) const noexc
     SendMessageW(item.hwndFrom, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
     BufferedPaint drawing(controlPaintBuffer_, draw.hdc, client);
     const auto dc = drawing.dc();
-    FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    const auto previousBrush = SetDCBrushColor(dc, colors_.surface);
+    FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    SetDCBrushColor(dc, previousBrush);
     {
         Graphics graphics(dc);
         Smooth(graphics);
@@ -939,16 +1064,14 @@ std::optional<LRESULT> CaptureToolbar::DrawSlider(const NMHDR& item) const noexc
         const float center = static_cast<float>(client.bottom) / 2.0f;
         const auto height = static_cast<float>(Dip(4, dpi_));
         Rounded(graphics, {track.X, center - height / 2.0f, track.Width, height},
-                height / 2.0f, RGB(218, 221, 226));
+                height / 2.0f, colors_.border);
         const auto size = std::min({grip.Width, grip.Height, static_cast<float>(Dip(15, dpi_))});
         const auto x = grip.X + (grip.Width - size) / 2.0f;
-        constexpr COLORREF thumbBorder = RGB(193, 198, 207);
-        Rounded(graphics, {x, center - size / 2.0f, size, size}, size / 2.0f, kWhite, &thumbBorder);
+        const auto thumbBorder = colors_.contrast ? colors_.ink : colors_.focus;
+        const auto thumbColor = colors_.contrast || hovered_ == item.hwndFrom ? colors_.focus : colors_.surface;
+        Rounded(graphics, {x, center - size / 2.0f, size, size}, size / 2.0f, thumbColor, &thumbBorder);
     }
-    if (GetFocus() == item.hwndFrom) {
-        InflateRect(&client, -1, -1);
-        DrawFocusRect(dc, &client);
-    }
+    if (GetFocus() == item.hwndFrom) FocusRing(dc, client, dpi_, colors_.focus, colors_.surface);
     return CDRF_SKIPDEFAULT;
 }
 
