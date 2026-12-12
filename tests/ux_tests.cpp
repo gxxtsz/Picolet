@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
@@ -240,7 +241,7 @@ struct PinProbe {
     PinWindows pins;
     HWND pin = nullptr;
     Image source;
-    bool menuValid = false, escapeSent = false;
+    bool menuValid = false, escapeSent = false, reading = false;
     Image menuImage;
     std::exception_ptr failure;
     static constexpr UINT_PTR timer = 0x5049;
@@ -271,6 +272,8 @@ struct PinProbe {
             self.menuValid = GetMenuItemID(menu, 0) == static_cast<UINT>(PinCommand::Copy) &&
                 has(PinCommand::Copy, L"复制原图") && has(PinCommand::Save, L"另存为 PNG…") &&
                 has(PinCommand::Edit, L"重新编辑") && has(PinCommand::ActualSize, L"恢复 100%") &&
+                has(PinCommand::ToggleReading, self.reading ? L"切换为普通贴图" : L"切换为阅读模式") &&
+                (!self.reading || has(PinCommand::FitWidth, L"适应宽度")) &&
                 has(PinCommand::Close, L"关闭");
         }
         if (msg == WM_ENTERIDLE && wp == MSGF_MENU && !self.escapeSent) {
@@ -296,6 +299,19 @@ struct PinProbe {
         if (msg == WM_NCDESTROY) RemoveWindowSubclass(window, PinProc, id);
         return DefSubclassProc(window, msg, wp, lp);
     }
+
+    // 菜单检查只读取当前窗口的可用项，随后退出原生菜单循环，避免触发系统保存或剪贴板操作。
+    void InspectMenu(HWND target, WPARAM modifiers, bool reader = false) {
+        reading = reader;
+        menuValid = escapeSent = false;
+        Check(SetWindowSubclass(target, PinProc, 1, reinterpret_cast<DWORD_PTR>(this)) &&
+              SetTimer(target, timer, 1500, nullptr), "无法监测贴图菜单");
+        SendMessageW(target, WM_RBUTTONUP, modifiers, MAKELPARAM(60, 60));
+        KillTimer(target, timer);
+        if (failure) std::rethrow_exception(failure);
+        Check(menuValid, "贴图菜单未创建或缺少操作");
+        Check(escapeSent && IsWindowVisible(target), "Esc 未正常退出菜单并保留贴图");
+    }
 };
 
 void TestPinMenu(HINSTANCE instance) {
@@ -319,17 +335,7 @@ void TestPinMenu(HINSTANCE instance) {
     RECT rect{};
     Check(probe.pin && GetWindow(probe.pin, GW_OWNER) == owner.get() && GetWindowRect(probe.pin, &rect) &&
           rect.right - rect.left == width / 2 + 24 && rect.bottom - rect.top == 128 + 24, "初始贴图未适配为半尺寸");
-    const auto openAndDismiss = [&](HWND pin, WPARAM modifiers) {
-        probe.menuValid = probe.escapeSent = false;
-        Check(SetWindowSubclass(pin, PinProbe::PinProc, 1, reinterpret_cast<DWORD_PTR>(&probe)) &&
-              SetTimer(pin, PinProbe::timer, 1500, nullptr), "无法监测贴图菜单");
-        SendMessageW(pin, WM_RBUTTONUP, modifiers, MAKELPARAM(60, 60));
-        KillTimer(pin, PinProbe::timer);
-        if (probe.failure) std::rethrow_exception(probe.failure);
-        Check(probe.menuValid, "贴图菜单未创建或缺少操作");
-        Check(probe.escapeSent && IsWindowVisible(pin), "Esc 未正常退出菜单并保留贴图");
-    };
-    openAndDismiss(probe.pin, 0);
+    probe.InspectMenu(probe.pin, 0);
     SaveEvidence(L"04-贴图右键菜单.png", probe.menuImage);
     SendMessageW(probe.pin, WM_COMMAND, static_cast<WPARAM>(PinCommand::Edit), 0);
     Check(probe.source.width() == width && probe.source.height() == 256 &&
@@ -344,9 +350,102 @@ void TestPinMenu(HINSTANCE instance) {
     const HWND remaining = FindWindowW(L"Picolet.Pin", nullptr);
     Check(!IsWindow(probe.pin) && remaining && GetWindow(remaining, GW_OWNER) == owner.get(), "关闭未仅作用于当前贴图");
     Check(SUCCEEDED(WritePinRightClickClose(true)), "无法设置右键直接关闭");
-    openAndDismiss(remaining, MK_SHIFT);
+    probe.InspectMenu(remaining, MK_SHIFT);
     SendMessageW(remaining, WM_RBUTTONUP, 0, MAKELPARAM(30, 30));
     Check(!IsWindow(remaining) && SUCCEEDED(WritePinRightClickClose(false)), "兼容模式没有直接关闭贴图");
+}
+
+// 使用超过 32767 行的模拟长图。首尾色带、末行和正文等距分隔线都属于原图，
+// 从实际客户区绘制结果反推阅读位置和缩放倍率，不读取窗口内部的滚动量。
+void TestPinReader(HINSTANCE instance) {
+    PinProbe probe;
+    const Window owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"长图贴图测试", WS_POPUP,
+                                      0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
+    Check(owner && SetWindowSubclass(owner.get(), PinProbe::OwnerProc, 1, reinterpret_cast<DWORD_PTR>(&probe)),
+          "无法创建长图重编接收窗口");
+    constexpr int width = 1440, height = 33280, period = 64, shadow = 12;
+    constexpr std::uint32_t head = 0xff194869u, rule = 0xffbbcddcu, tail = 0xff136f62u, last = 0xfff6a523u;
+    auto frame = MakeFrame({0, 0, width, height}, 0xfff9fbfdu);
+    for (int y = 0; y < height; ++y) {
+        auto* row = frame.image.pixels().data() + static_cast<std::size_t>(y) * width;
+        const int local = y % period;
+        if (y < period) std::fill_n(row, width, head);
+        else if (y >= height - period) std::fill_n(row, width, y == height - 1 ? last : tail);
+        else if (local < 8) std::fill_n(row, width, rule);
+        else {
+            if (local >= 16 && local < 56) std::fill_n(row + 24, 56, y / period % 2 ? 0xff679aabu : 0xff96b99fu);
+            if (local >= 20 && local < 30) std::fill_n(row + 98, 390 + y / period % 5 * 65, 0xff435974u);
+            if (local >= 42 && local < 47) std::fill_n(row + 98, 940, 0xff8da1b3u);
+        }
+    }
+    Check(probe.pins.Open(instance, owner.get(), std::move(frame.image), {60, 60, 740, 480}) == S_OK,
+          "无法打开超长贴图");
+    probe.pin = FindWindowW(L"Picolet.Pin", nullptr);
+    RECT initial{};
+    Check(probe.pin && GetWindow(probe.pin, GW_OWNER) == owner.get() && GetWindowRect(probe.pin, &initial) &&
+          WindowText(probe.pin).find(L"阅读模式") != std::wstring::npos, "超长图未自动进入阅读模式");
+    const auto capture = [&] {
+        RECT current{};
+        Check(GetWindowRect(probe.pin, &current) && EqualRect(&initial, &current), "缩放或滚动改变了阅读视窗大小或位置");
+        return PrintClient(probe.pin);
+    };
+    const auto command = [&](PinCommand id) { SendMessageW(probe.pin, WM_COMMAND, static_cast<WPARAM>(id), 0); };
+    // 滚轮消息包含模拟指针的屏幕坐标，绝不移动真实指针，也不向其他窗口转发输入。
+    const auto wheel = [&](int steps, UINT modifiers = 0) {
+        SendMessageW(probe.pin, WM_MOUSEWHEEL, MAKEWPARAM(modifiers, steps * WHEEL_DELTA),
+                     MAKELPARAM((initial.left + initial.right) / 2, (initial.top + initial.bottom) / 2));
+    };
+    const auto spacing = [&](const Image& picture) {
+        int first = -1;
+        bool previous = false;
+        for (int y = shadow; y < picture.height() - shadow; ++y) {
+            const bool here = picture.pixels()[static_cast<std::size_t>(y) * picture.width() + picture.width() / 2] == rule;
+            if (here && !previous) {
+                if (first >= 0) return y - first;
+                first = y;
+            }
+            previous = here;
+        }
+        throw std::runtime_error("阅读区没有绘制连续的原图行");
+    };
+    const auto top = capture();
+    const int fit = MulDiv(period, top.width() - 2 * shadow, width);
+    Check(std::abs(spacing(top) - fit) <= 2 && top.pixels()[top.width() * (shadow + 5) + top.width() / 2] == head,
+          "阅读视窗未从首行适应宽度");
+    SaveEvidence(L"14-贴图-顶部适宽.png", top);
+    probe.InspectMenu(probe.pin, 0, true);
+    SaveEvidence(L"14-贴图-阅读菜单.png", probe.menuImage);
+    command(PinCommand::ActualSize);
+    Check(spacing(capture()) == period, "阅读视窗 100% 未按原始行距显示");
+    wheel(1, MK_CONTROL);
+    const auto zoomed = capture();
+    Check(spacing(zoomed) > period, "Ctrl 滚轮没有放大正文");
+    SaveEvidence(L"14-贴图-放大正文.png", zoomed);
+    wheel(-1, MK_SHIFT);
+    const auto shifted = capture();
+    Check(!std::ranges::equal(zoomed.pixels(), shifted.pixels()) && spacing(shifted) == spacing(zoomed),
+          "Shift 滚轮未横向浏览或意外改变倍率");
+    command(PinCommand::FitWidth);
+    const auto fitted = capture();
+    Check(spacing(fitted) == spacing(top) && fitted.pixels()[top.width() * (shadow + 5) + top.width() / 2] == head,
+          "重新适宽后没有回到长图顶部");
+    command(PinCommand::ActualSize);
+    for (int i = 0; i < 5; ++i) wheel(-100);
+    const auto bottom = capture();
+    Check(spacing(bottom) == period && std::ranges::count(bottom.pixels(), last) >= bottom.width() - 2 * shadow &&
+          std::ranges::find(bottom.pixels(), head) == bottom.pixels().end(), "纵向滚动未以原尺寸抵达长图最后一行");
+    SaveEvidence(L"14-贴图-滚到末行.png", bottom);
+    command(PinCommand::Edit);
+    Check(probe.source.width() == width && probe.source.height() == height &&
+          probe.source.pixels().front() == head && probe.source.pixels().back() == last,
+          "重新编辑只取得可见视窗，未能保留完整原图");
+    command(PinCommand::ToggleReading);
+    Check(WindowText(probe.pin).find(L"阅读模式") == std::wstring::npos, "阅读视窗无法切回普通贴图");
+    command(PinCommand::ActualSize);
+    Check(WindowText(probe.pin).find(L"阅读模式") != std::wstring::npos && spacing(PrintClient(probe.pin)) == period,
+          "超长图切回普通模式后恢复 100% 未使用安全的阅读视窗");
+    command(PinCommand::Close);
+    Check(!IsWindow(probe.pin), "阅读视窗无法关闭");
 }
 
 // 在系统对话框自己的模态循环内检查引导。只向本线程的引导窗口发送按钮消息，
@@ -845,6 +944,7 @@ void RunWindowTests(const fs::path& temporary) {
     Check(bool(owner), "创建测试所有者窗口失败");
     TestGifPreview(instance, owner.get(), temporary);
     TestPinMenu(instance);
+    TestPinReader(instance);
     TestCaptureGuide(owner.get());
     TestSettingsLayout(instance, owner.get());
     LongCaptureTestAccess::Test(instance, owner.get());

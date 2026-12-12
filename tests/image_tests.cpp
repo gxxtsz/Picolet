@@ -5,6 +5,7 @@
 #include <picolet/desktop/hotkeys.h>
 #include "hdr_color.h"
 #include "pin_shadow.h"
+#include "pin_reader.h"
 #include <picolet/win32.h>
 
 #include <wincodec.h>
@@ -111,6 +112,35 @@ void TestSelectionAdjustments() {
     const RECT reduced = ResizeSelection(selection, EdgeRight | EdgeBottom, {-4000, -4000}, desktop);
     const RECT expectedReduce{-180, -140, -179, -139};
     Check(EqualRect(&reduced, &expectedReduce), "缩放越过对边后没有保留最小的单像素选区");
+}
+
+// 桌面左侧的小屏和混合缩放不应改变原图坐标。滚动和缩放只读图，不改变窗口宽高。
+void TestPinReader() {
+    constexpr RECT work{-1342, 12, -12, 714};
+    Check(!PreferPinReader({400, 600}, work) && !PreferPinReader({25, 300}, work) &&
+          !PreferPinReader({1400, 2000}, work) && PreferPinReader({1920, 30000}, work),
+          "自动阅读模式未区分普通截图和超长图");
+    for (const UINT dpi : {96u, 120u, 144u, 192u}) {
+        auto view = MakePinReader({1920, 30000}, work, dpi);
+        const auto fixed = view.canvas;
+        Check(view.zoom < 1 && view.Visible().top == 0 && view.Visible().right == 1920 &&
+              fixed.right + kPinShadowInset <= 1354 && fixed.bottom + kPinShadowInset + Dip(34, dpi) <= 726,
+              "阅读视窗没有从图首适应宽度，或超出屏幕");
+        const POINT cursor{300, 210};
+        for (int i = 0; i < 4; ++i) ReadPinWheel(view, cursor, -30, 0, dpi);
+        Check(view.scrollY == Dip(90, dpi) && view.scrollX == 0, "触摸板小步滚动量丢失");
+        const auto before = view.ToImage(cursor);
+        ReadPinWheel(view, cursor, WHEEL_DELTA, MK_CONTROL, dpi);
+        const auto after = view.ToImage(cursor);
+        Check(std::abs(before.x - after.x) <= 2 && std::abs(before.y - after.y) <= 2,
+              "阅读缩放没有保留光标下的图像位置");
+        ReadPinWheel(view, cursor, -12000, MK_SHIFT, dpi);
+        ReadPinWheel(view, cursor, -120000, 0, dpi);
+        Check(view.Visible().right == 1920 && view.Visible().bottom == 30000 && EqualRect(&view.canvas, &fixed),
+              "阅读无法到达图末或窗口大小变化");
+        view.FitWidth();
+        Check(view.Visible().left == 0 && view.Visible().top == 0, "适应宽度没有回到图首");
+    }
 }
 
 void TestPinShadow() {
@@ -1054,6 +1084,7 @@ int main() {
         TestCaptureDisplay();
         TestSelectionAdjustments();
         TestPinShadow();
+        TestPinReader();
         TestAnnotations();
         TestAnnotationObjects();
         TestAnnotationInk();

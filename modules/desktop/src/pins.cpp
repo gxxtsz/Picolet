@@ -1,5 +1,6 @@
 #include <picolet/desktop/pins.h>
 
+#include "pin_reader.h"
 #include "pin_shadow.h"
 #include <picolet/desktop/export.h>
 #include <picolet/desktop/settings.h>
@@ -9,12 +10,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
+#include <iterator>
 #include <limits>
 
 namespace picolet {
 namespace {
 
 constexpr wchar_t kPinClass[] = L"Picolet.Pin";
+constexpr UINT kRefreshReader = WM_APP + 73;
 
 RECT WorkArea(HMONITOR monitor) noexcept {
     MONITORINFO info{};
@@ -51,6 +55,9 @@ struct PinWindows::Pin {
     double scale = 1.0;
     double minScale = 0.1;
     bool dragging = false;
+    ImageViewport reader{};  // 阅读坐标使用客户区物理像素，包含左上角的阴影留白。
+
+    bool Reading() const noexcept { return !IsRectEmpty(&reader.canvas); }
 
     static LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
         if (message == WM_NCCREATE) {
@@ -68,9 +75,61 @@ struct PinWindows::Pin {
         return self ? self->Handle(message, wparam, lparam) : DefWindowProcW(hwnd, message, wparam, lparam);
     }
 
-    // 按新的图片主体矩形合成窗口。imageBounds 是桌面物理坐标，四周另加固定宽度的阴影。
-    // 先完成离屏绘制，再一次性提交位置、尺寸和像素。提交失败时调用方保留原有缩放倍率。
-    HRESULT Present(const RECT& imageBounds) const noexcept {
+    // 只传输可见的原图行。缩放或滚到末尾时将绘制范围裁到正文，状态条始终在图像外面。
+    // 文字描述当前原图行数，底部轨道标出这段内容在整幅图中的比例和位置。
+    bool PaintReader(HDC dc, RECT body, const ImageViewport& view) const noexcept {
+        const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+        SetDCBrushColor(dc, RGB(239, 242, 246));
+        FillRect(dc, &body, brush);
+        const int saved = SaveDC(dc);
+        if (!saved) return false;
+        const auto& canvas = view.canvas;
+        const auto visible = view.Visible();
+        const bool drawn = IntersectClipRect(dc, canvas.left, canvas.top, canvas.right, canvas.bottom) != ERROR &&
+                           DrawImageSection(dc, *image, visible, view.ToClient(visible));
+        RestoreDC(dc, saved);
+        if (!drawn) return false;
+
+        const auto dpi = GetDpiForWindow(window);
+        RECT bar{body.left, canvas.bottom, body.right, body.bottom};
+        SetDCBrushColor(dc, RGB(29, 36, 48));
+        FillRect(dc, &bar, brush);
+        const auto width = bar.right - bar.left;
+        const LONG first = visible.top + 1;
+        const LONG last = std::min<LONG>(image->height(), static_cast<LONG>(std::ceil(
+            (canvas.bottom - view.Origin().y) / view.zoom)));
+        const LONG thumb = std::min(width, std::max<LONG>(Dip(8, dpi), MulDiv(last - first + 1, width, image->height())));
+        const LONG offset = MulDiv(first - 1, width - thumb, std::max<LONG>(1, image->height() - (last - first + 1)));
+        RECT track{bar.left + offset, bar.bottom - Dip(3, dpi), bar.left + offset + thumb, bar.bottom};
+        SetDCBrushColor(dc, RGB(62, 230, 193));
+        FillRect(dc, &track, brush);
+
+        const FontHandle font(CreateUiFont(dpi));
+        const auto old = font ? SelectObject(dc, font.get()) : nullptr;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(246, 249, 255));
+        wchar_t label[96]{};
+        std::swprintf(label, std::size(label), L"%.0f%%   ·   %ld–%ld / %d 行", view.zoom * 100, first, last, image->height());
+        InflateRect(&bar, -Dip(10, dpi), 0);
+        bar.bottom = track.top;
+        constexpr UINT flags = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+        DrawTextW(dc, label, -1, &bar, flags | DT_LEFT | DT_END_ELLIPSIS);
+        constexpr wchar_t hint[] = L"滚轮上下   Shift + 滚轮左右   Ctrl + 滚轮缩放";
+        RECT measured{}, hints{};
+        DrawTextW(dc, label, -1, &measured, flags | DT_CALCRECT);
+        DrawTextW(dc, hint, -1, &hints, flags | DT_CALCRECT);
+        if (measured.right + hints.right + Dip(12, dpi) <= bar.right - bar.left) {
+            SetTextColor(dc, RGB(189, 203, 222));
+            DrawTextW(dc, hint, -1, &bar, flags | DT_RIGHT);
+        }
+        if (old) SelectObject(dc, old);
+        return true;
+    }
+
+    // 按新的主体矩形合成窗口。imageBounds 是桌面物理坐标，四周另加固定宽度的阴影。
+    // 阅读时 view 指定滚动和缩放后的候选视口。提交失败时调用方保留原有显示状态。
+    // WM_PRINTCLIENT 也走这条离屏路径，只向指定 DC 输出同一份像素，不移动现有窗口。
+    HRESULT Present(const RECT& imageBounds, const ImageViewport* view = nullptr, HDC print = nullptr) const noexcept {
         const LONG width = imageBounds.right - imageBounds.left;
         const LONG height = imageBounds.bottom - imageBounds.top;
         SIZE size{width + 2 * kPinShadowInset, height + 2 * kPinShadowInset};
@@ -99,14 +158,15 @@ struct PinWindows::Pin {
         const RECT destination{kPinShadowInset, kPinShadowInset, kPinShadowInset + width, kPinShadowInset + height};
         HRESULT result = E_FAIL;
         if (SetStretchBltMode(dc.get(), HALFTONE) && SetBrushOrgEx(dc.get(), 0, 0, nullptr) &&
-            DrawImage(dc.get(), *image, destination) && GdiFlush()) {
+            (view ? PaintReader(dc.get(), destination, *view) : DrawImage(dc.get(), *image, destination)) && GdiFlush()) {
             ApplyPinShadow({static_cast<std::uint32_t*>(bits), static_cast<std::size_t>(count)}, size);
             POINT position{imageBounds.left - kPinShadowInset, imageBounds.top - kPinShadowInset};
             POINT source{};
             BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
             SetLastError(ERROR_SUCCESS);
-            result = UpdateLayeredWindow(window, nullptr, &position, &size, dc.get(), &source, 0, &blend, ULW_ALPHA)
-                ? S_OK : LastErrorResult();
+            const BOOL shown = print ? BitBlt(print, 0, 0, size.cx, size.cy, dc.get(), 0, 0, SRCCOPY)
+                : UpdateLayeredWindow(window, nullptr, &position, &size, dc.get(), &source, 0, &blend, ULW_ALPHA);
+            result = shown ? S_OK : LastErrorResult();
         }
         SelectObject(dc.get(), original);
         return result;
@@ -118,6 +178,75 @@ struct PinWindows::Pin {
         const RECT visible = KeepReachable(bounds, WorkArea(monitor), window);
         SetWindowPos(window, HWND_TOPMOST, visible.left - kPinShadowInset, visible.top - kPinShadowInset,
                      0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    enum class Mode { Ordinary, Reader, Actual, Refresh };
+
+    // 切换模式时以原主体左上角为锚，先把新窗口放在可用工作区内，再提交模式和倍率。
+    // 刷新显示器配置时尽量保留当前原图行与缩放，避免从一台屏幕拖到另一台后跳回首行。
+    HRESULT SetMode(Mode mode, POINT anchor, RECT available) noexcept {
+        const auto dpi = GetDpiForWindow(window);
+        ImageViewport next{};
+        SIZE body{};
+        if (mode == Mode::Ordinary) {
+            const auto fitted = FitImage(*image, available);
+            body = {fitted.right - fitted.left, fitted.bottom - fitted.top};
+        } else {
+            next = MakePinReader({image->width(), image->height()}, available, dpi);
+            if (IsRectEmpty(&next.canvas)) return E_FAIL;
+            body = {next.canvas.right - next.canvas.left, next.canvas.bottom - next.canvas.top + Dip(34, dpi)};
+            if (mode == Mode::Actual) next.zoom = 1.0;
+            if (mode == Mode::Refresh && Reading()) {
+                auto fit = reader;
+                fit.FitWidth();
+                if (reader.zoom != fit.zoom) next.zoom = reader.zoom;
+                next.scrollX = reader.scrollX * next.zoom / reader.zoom;
+                next.scrollY = reader.scrollY * next.zoom / reader.zoom;
+                next.Clamp();
+            }
+        }
+        if (body.cx <= 0 || body.cy <= 0) return E_FAIL;
+        const LONG x = std::clamp(anchor.x, available.left, available.right - body.cx);
+        const LONG y = std::clamp(anchor.y, available.top, available.bottom - body.cy);
+        const auto status = Present({x, y, x + body.cx, y + body.cy}, mode == Mode::Ordinary ? nullptr : &next);
+        if (FAILED(status)) return status;
+        reader = next;
+        if (!Reading()) {
+            scale = std::min(double(body.cx) / image->width(), double(body.cy) / image->height());
+            minScale = std::min(0.1, scale);
+        }
+        SetWindowTextW(window, Reading() ? L"Picolet 贴图 · 阅读模式" : L"Picolet 贴图");
+        return S_OK;
+    }
+
+    // 阅读视口仅改变内容，不改变窗口大小和位置。分层位图提交失败时继续使用旧视口。
+    HRESULT ShowPage(const ImageViewport& next) noexcept {
+        if (next.zoom == reader.zoom && next.scrollX == reader.scrollX && next.scrollY == reader.scrollY) return S_OK;
+        RECT body{};
+        if (!GetWindowRect(window, &body)) return LastErrorResult();
+        InflateRect(&body, -kPinShadowInset, -kPinShadowInset);
+        const auto status = Present(body, &next);
+        if (SUCCEEDED(status)) reader = next;
+        return status;
+    }
+
+    // 直接使用消息中的屏幕坐标，防止处理高频滚轮期间指针已移动。原生水平滚轮正值向右，
+    // 与按住 Shift 向下滚轮方向一致。正在拖动贴图时不改变阅读位置。
+    void Wheel(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
+        if (!Reading()) {
+            if (message == WM_MOUSEWHEEL) Zoom(GET_WHEEL_DELTA_WPARAM(wparam));
+            return;
+        }
+        POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        RECT client{};
+        if (dragging || !ScreenToClient(window, &point) || !GetClientRect(window, &client) || !PtInRect(&client, point))
+            return;
+        const bool horizontal = message == WM_MOUSEHWHEEL;
+        const int delta = GET_WHEEL_DELTA_WPARAM(wparam);
+        auto next = reader;
+        ReadPinWheel(next, point, horizontal ? -delta : delta,
+                     horizontal ? MK_SHIFT : GET_KEYSTATE_WPARAM(wparam), GetDpiForWindow(window));
+        ShowPage(next);
     }
 
     // 调整图片显示倍率，以光标下的图像位置为锚。指向可见阴影时，取最近的图片边缘。
@@ -172,6 +301,8 @@ struct PinWindows::Pin {
         add(PinCommand::Save, L"另存为 PNG…");
         add(PinCommand::Edit, L"重新编辑");
         AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+        add(PinCommand::ToggleReading, Reading() ? L"切换为普通贴图" : L"切换为阅读模式");
+        if (Reading()) add(PinCommand::FitWidth, L"适应宽度");
         add(PinCommand::ActualSize, L"恢复 100%");
         AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
         add(PinCommand::Close, L"关闭");
@@ -200,11 +331,35 @@ struct PinWindows::Pin {
             if (const HWND owner = GetWindow(target, GW_OWNER))
                 SendMessageW(owner, kEditPin, reinterpret_cast<WPARAM>(original.get()), reinterpret_cast<LPARAM>(target));
             return;
+        case PinCommand::ToggleReading:
+        case PinCommand::FitWidth:
         case PinCommand::ActualSize: {
             RECT rect{};
             if (!GetWindowRect(target, &rect)) return;
+            const RECT work = WorkArea(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST));
+            RECT available = work;
+            InflateRect(&available, -kPinShadowInset, -kPinShadowInset);
+            const POINT anchor{rect.left + kPinShadowInset, rect.top + kPinShadowInset};
+            if (command == PinCommand::ToggleReading || (command == PinCommand::FitWidth && !Reading())) {
+                error = L"无法切换显示方式，已保留当前贴图。";
+                status = SetMode(Reading() ? Mode::Ordinary : Mode::Reader, anchor, available);
+                break;
+            }
+            if (Reading()) {
+                auto next = reader;
+                const auto& area = next.canvas;
+                if (command == PinCommand::FitWidth) next.FitWidth();
+                else next.ZoomAt(1.0, {(area.left + area.right) / 2, (area.top + area.bottom) / 2});
+                status = ShowPage(next);
+                break;
+            }
+            // 超长图即使主动切回普通贴图，也不能为 100% 分配一张可能高达数万行的窗口位图。
+            if (PreferPinReader({original->width(), original->height()}, available)) {
+                status = SetMode(Mode::Actual, anchor, available);
+                break;
+            }
             const POINT center{rect.left + (rect.right - rect.left) / 2, rect.top + (rect.bottom - rect.top) / 2};
-            status = ResizeAt(rect, center, WorkArea(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST)), 1.0);
+            status = ResizeAt(rect, center, work, 1.0);
             break;
         }
         case PinCommand::Close:
@@ -241,14 +396,33 @@ struct PinWindows::Pin {
             dragging = false;
             return 0;
         case WM_MOUSEWHEEL:
-            Zoom(GET_WHEEL_DELTA_WPARAM(wparam));
+        case WM_MOUSEHWHEEL:
+            Wheel(message, wparam, lparam);
             return 0;
         case WM_DPICHANGED:
-            // 图片尺寸和阴影宽度都使用物理像素，换屏时沿用当前分层位图尺寸。
+            // 普通贴图按原始物理像素显示。阅读视窗在系统完成 DPI 切换后再计算状态条与工作区。
+            if (Reading()) PostMessageW(window, kRefreshReader, 0, 0);
             return 0;
+        case kRefreshReader:
         case WM_DISPLAYCHANGE: {
             RECT rect{};
-            if (GetWindowRect(window, &rect)) Move(rect, MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST));
+            if (!image || !GetWindowRect(window, &rect)) return 0;
+            const auto monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+            if (Reading()) {
+                RECT available = WorkArea(monitor);
+                InflateRect(&available, -kPinShadowInset, -kPinShadowInset);
+                if (SUCCEEDED(SetMode(Mode::Refresh, {rect.left + kPinShadowInset, rect.top + kPinShadowInset}, available)))
+                    return 0;
+            }
+            Move(rect, monitor);
+            return 0;
+        }
+        case WM_PRINTCLIENT: {
+            RECT body{};
+            if (wparam && image && GetWindowRect(window, &body)) {
+                InflateRect(&body, -kPinShadowInset, -kPinShadowInset);
+                Present(body, Reading() ? &reader : nullptr, reinterpret_cast<HDC>(wparam));
+            }
             return 0;
         }
         case WM_RBUTTONUP: {
@@ -331,7 +505,12 @@ HRESULT PinWindows::Open(HINSTANCE instance, HWND owner, Image&& image, const RE
                                         WS_POPUP, x - kPinShadowInset, y - kPinShadowInset,
                                         width + 2 * kPinShadowInset, height + 2 * kPinShadowInset,
                                         owner, nullptr, instance, &pin);
-    HRESULT result = window ? pin.Present({x, y, x + width, y + height}) : LastErrorResult();
+    HRESULT result = window ? S_OK : LastErrorResult();
+    if (window) {
+        const bool read = PreferPinReader({pin.image->width(), pin.image->height()}, available);
+        result = read ? pin.SetMode(Pin::Mode::Reader, {selection.left, selection.top}, available)
+                      : pin.Present({x, y, x + width, y + height});
+    }
     if (SUCCEEDED(result)) {
         SetLastError(ERROR_SUCCESS);
         if (!SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
