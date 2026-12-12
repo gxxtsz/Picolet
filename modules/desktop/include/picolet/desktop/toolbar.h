@@ -12,13 +12,13 @@
 
 namespace picolet {
 
-// 可见控件的顺序即 Tab 顺序。SaveAndCopy、ExactSize、ReuseArea 和 SnapWindow
-// 仅在“更多”菜单里提供，沿用主栏的按钮命令分发。后三项只用于普通截图。
+// 可见控件的顺序即 Tab 顺序。SaveAndCopy 和 Magnifier 在两种模式下都由“更多”菜单提供。
+// ExactSize、ReuseArea 和 SnapWindow 仅用于普通截图。菜单沿用主栏的按钮命令分发。
 // 主栏、参数栏和色板中的按钮都由同一个遮罩窗口接收命令。
 enum class ToolbarButton : std::size_t {
     Select, Reselect, Fullscreen, LongCapture, RecordGif, Shapes, Arrow, Pen, Text, Mosaic, Undo, Redo, Pin, Save, Cancel, Copy, More,
     SaveAndCopy, Rectangle, Ellipse, Line, Outline, Solid, Size, Color, Red, Yellow, Green, Blue, White, Black,
-    ExactSize, ReuseArea, SnapWindow, Count
+    ExactSize, ReuseArea, SnapWindow, Magnifier, Count
 };
 
 // 便捷按键仅在没有占用时使用。工具栏提示与遮罩的按键分发共用同一判断，
@@ -26,6 +26,7 @@ enum class ToolbarButton : std::size_t {
 inline constexpr Hotkey kSaveAndCopyHotkey{MOD_CONTROL | MOD_SHIFT, 'S'};
 inline constexpr Hotkey kExactSizeHotkey{MOD_CONTROL, 'D'};
 inline constexpr Hotkey kReuseAreaHotkey{MOD_CONTROL, 'R'};
+inline constexpr Hotkey kMagnifierHotkey{0, 'M'};
 inline bool CanUseToolbarHotkey(const ShortcutBindings& shortcuts, Hotkey key) noexcept {
     for (const auto& binding : shortcuts)
         if (binding == key) return false;
@@ -64,6 +65,7 @@ struct ToolbarView {
     SIZE imageSize{};       // 文档模式尺寸标签使用原图像素，不随预览缩放。
     bool snapWindow = true; // 普通截图中“自动识别窗口”的勾选状态，切换由遮罩处理。
     bool reuseArea = false; // 存在可复用的历史范围时启用相应菜单命令，工具栏不保存任何截图坐标。
+    bool magnifier = false; // 当前是否启用像素放大镜。指针暂离图像时保留勾选，以便返回图像后继续取色。
 };
 
 // 显示区域使用遮罩客户区的物理坐标，dpi 只决定此处的界面尺寸和字体。
@@ -96,6 +98,9 @@ public:
     void Hide() noexcept;
     // 只有主栏、参数栏和色板接收点击。尺寸、状态标签允许鼠标穿透到选区和画布。
     bool Contains(POINT client) const noexcept;
+    // 返回当前主栏、参数栏、色板、尺寸和状态标签的客户区物理矩形快照，隐藏项为空。
+    // 放大镜需要避开所有可见元素，包括允许鼠标穿透、不会被 Contains 命中的标签。
+    std::array<RECT, 5> Obstacles() const noexcept { return {main_, options_, palette_, dimension_, status_}; }
     // 普通截图的主栏左侧是拖柄，隐藏期间和文档编辑时始终返回 false。
     bool IsGrip(POINT client) const noexcept { return PtInRect(&grip_, client) != FALSE; }
     // 返回最近一次布局实际采用的左上角，供拖动开始时记录锚点、取消拖动时恢复原位。

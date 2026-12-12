@@ -31,6 +31,7 @@ constexpr bool IsShape(EditTool tool) noexcept {
 struct ControlSpec {
     const wchar_t* name;
     Shortcut shortcut = Shortcut::Count;
+    Hotkey fallback{}; // 没有可配置按键的命令，在此键未被占用时附带快捷键提示。
 };
 
 constexpr std::array<ControlSpec, Index(Button::Count)> kControls{{
@@ -39,10 +40,11 @@ constexpr std::array<ControlSpec, Index(Button::Count)> kControls{{
     {L"形状"}, {L"箭头"}, {L"画笔"}, {L"文字"}, {L"马赛克"},
     {L"撤销", Shortcut::Undo}, {L"重做", Shortcut::Redo},
     {L"贴图", Shortcut::Pin}, {L"另存为 PNG", Shortcut::Save}, {L"取消", Shortcut::Cancel},
-    {L"完成并复制", Shortcut::Copy}, {L"更多操作"}, {L"保存并复制"},
+    {L"完成并复制", Shortcut::Copy}, {L"更多操作"}, {L"保存并复制", Shortcut::Count, kSaveAndCopyHotkey},
     {L"矩形"}, {L"椭圆"}, {L"直线"}, {L"描边"}, {L"实心"},
     {L"粗细或字号"}, {L"标注颜色"}, {L"红色"}, {L"黄色"}, {L"绿色"}, {L"蓝色"}, {L"白色"}, {L"黑色"},
-    {L"输入选区宽高…"}, {L"复用上次选区"}, {L"自动识别窗口"},
+    {L"输入选区宽高…", Shortcut::Count, kExactSizeHotkey}, {L"复用上次选区", Shortcut::Count, kReuseAreaHotkey},
+    {L"自动识别窗口"}, {L"像素放大镜", Shortcut::Count, kMagnifierHotkey},
 }};
 
 constexpr COLORREF kWhite = RGB(255, 255, 255);
@@ -225,6 +227,7 @@ bool Active(Button button, const ToolbarView& view) noexcept {
     case Button::Solid: return view.style.filled;
     case Button::Color: return view.paletteOpen;
     case Button::SnapWindow: return view.snapWindow;
+    case Button::Magnifier: return view.magnifier;
     default: return IsSwatch(button) && Index(button) - Index(Button::Red) == view.style.color;
     }
 }
@@ -367,10 +370,8 @@ bool CaptureToolbar::Create(HWND parent, HINSTANCE instance, const ShortcutBindi
         // 两类控件都完整自绘，统一抑制提前擦背景；滑块仍保留系统键盘及拖动行为。
         if (!SetWindowSubclass(controls_[i], ButtonProc, 1, reinterpret_cast<DWORD_PTR>(this))) return false;
         wchar_t key[96]{};
-        if (button == Button::SaveAndCopy || button == Button::ExactSize || button == Button::ReuseArea) {
-            const auto hotkey = button == Button::SaveAndCopy ? kSaveAndCopyHotkey :
-                                button == Button::ExactSize ? kExactSizeHotkey : kReuseAreaHotkey;
-            if (CanUseToolbarHotkey(shortcuts, hotkey)) FormatHotkey(hotkey, key);
+        if (spec.fallback.key) {
+            if (CanUseToolbarHotkey(shortcuts, spec.fallback)) FormatHotkey(spec.fallback, key);
         } else if (spec.shortcut != Shortcut::Count) {
             const auto binding = shortcuts[ShortcutIndex(spec.shortcut)];
             if (binding.key) FormatHotkey(binding, key);
@@ -500,7 +501,7 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
             a.style.color == b.style.color && a.style.filled == b.style.filled && a.canUndo == b.canUndo &&
             a.canRedo == b.canRedo && a.paletteOpen == b.paletteOpen && a.document == b.document &&
             a.imageSize.cx == b.imageSize.cx && a.imageSize.cy == b.imageSize.cy &&
-            a.snapWindow == b.snapWindow && a.reuseArea == b.reuseArea;
+            a.snapWindow == b.snapWindow && a.reuseArea == b.reuseArea && a.magnifier == b.magnifier;
     };
     wchar_t nextStatus[128]{};
     lstrcpynW(nextStatus, status ? status : L"", static_cast<int>(std::size(nextStatus)));
@@ -546,11 +547,12 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     overflow_.fill(false);
     // 有选区的截图和长图编辑都保留“更多”，组合输出始终在其中，不改变原有保存图标的行为。
     overflow_[Index(Button::SaveAndCopy)] = selected;
+    overflow_[Index(Button::Magnifier)] = true;
     for (const auto command : {Button::ExactSize, Button::ReuseArea, Button::SnapWindow})
         overflow_[Index(command)] = !view.document;
     auto& more = tooltipText_[Index(Button::More)];
-    lstrcpynW(more.data(), view.document ? L"更多操作 · 保存并复制" :
-        selected ? L"更多操作 · 保存并复制、选区设置" : L"更多操作 · 输入宽高、复用选区、识别窗口",
+    lstrcpynW(more.data(), view.document ? L"更多操作 · 保存并复制、像素放大镜" :
+        selected ? L"更多操作 · 保存并复制、选区设置、像素放大镜" : L"更多操作 · 输入宽高、复用选区、识别窗口、像素放大镜",
         static_cast<int>(more.size()));
     const auto layoutMain = [&] {
         main = Rows{inner, mainButton, spacing};
@@ -768,9 +770,10 @@ std::optional<ToolbarButton> CaptureToolbar::Clicked(WPARAM command, LPARAM send
     };
     // 有选区时把组合输出固定在首项，空选区直接提供精确框选。窄屏折叠项单独分组。
     if (overflow_[Index(Button::SaveAndCopy)]) append(Index(Button::SaveAndCopy));
-    if (overflow_[Index(Button::ExactSize)]) {
+    if (overflow_[Index(Button::Magnifier)]) {
         if (GetMenuItemCount(menu.get()) > 0) AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-        for (const auto item : {Button::ExactSize, Button::ReuseArea, Button::SnapWindow}) append(Index(item));
+        for (const auto item : {Button::ExactSize, Button::ReuseArea, Button::SnapWindow, Button::Magnifier})
+            if (overflow_[Index(item)]) append(Index(item));
     }
     bool separated = false;
     for (std::size_t i = 0; i < Index(Button::More); ++i) {

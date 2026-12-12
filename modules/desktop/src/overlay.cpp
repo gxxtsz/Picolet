@@ -1,6 +1,7 @@
 #include <picolet/desktop/overlay.h>
 #include <picolet/desktop/preferences.h>
 #include "precision.h"
+#include "magnifier.h"
 #include "size_dialog.h"
 
 #include <commctrl.h>
@@ -140,6 +141,7 @@ void SelectionOverlay::Cancel() noexcept {
 void SelectionOverlay::CancelCurrent() noexcept {
     if (busy_ || pending_ || closing_) return;
     if (drag_ != Drag::None) { AbortDrag(); return; }
+    if (magnifier_ && !textEdit_ && !cropping_) { PressButton(ToolbarButton::Magnifier); return; }
     if (paletteOpen_) { paletteOpen_ = false; LayoutPanel(); return; }
     if (textEdit_) { if (!composingText_) FinishText(false); return; }
     if (toolbarHidden_) { toolbarHidden_ = false; LayoutPanel(); return; }
@@ -183,6 +185,9 @@ void SelectionOverlay::Close() noexcept {
     beforeReselect_ = {};
     toolbarHidden_ = menuActive_ = false;
     closing_ = true;
+    magnifier_ = false;
+    lens_ = {};
+    colorCopy_ = nullptr;
     drag_ = Drag::None;
     toolbar_.Close();
     if (window_) {
@@ -215,6 +220,7 @@ void SelectionOverlay::Close() noexcept {
 
 void SelectionOverlay::Suspend() noexcept {
     suspended_ = true;
+    HideLens();
     if (drag_ != Drag::None) AbortDrag();
     pending_ = false;
     toolbar_.Hide();
@@ -240,6 +246,7 @@ HRESULT SelectionOverlay::MapHistory(const SeedPlacement& placement, const Deskt
 }
 
 void SelectionOverlay::BeginOutput() noexcept {
+    HideLens();
     busy_ = true;
     paletteOpen_ = false;
     toolbar_.Hide();
@@ -279,6 +286,23 @@ bool SelectionOverlay::HandleKey(const MSG& message) noexcept {
         if (const auto shortcut = MatchLocalShortcut(shortcuts_, {mods, static_cast<UINT>(message.wParam)})) {
             if (!repeat && (drag_ == Drag::None || *shortcut == Shortcut::Cancel)) Command(*shortcut);
             return true;
+        }
+        if (down && !cropping_ && drag_ == Drag::None &&
+            CanUseToolbarHotkey(shortcuts_, {mods, static_cast<UINT>(message.wParam)})) {
+            if (Hotkey{mods, static_cast<UINT>(message.wParam)} == kMagnifierHotkey) {
+                if (!repeat) PressButton(ToolbarButton::Magnifier);
+                return true;
+            }
+            if (magnifier_ && !(mods & ~MOD_SHIFT) && message.wParam == 'C') {
+                if (repeat) return true;
+                if (IsRectEmpty(&lens_)) { Status(L"请将鼠标移到图像上取色。"); return true; }
+                const bool rgb = (mods & MOD_SHIFT) != 0;
+                const auto value = PixelColorText(history_.PixelAt(*frame_, samplePixel_), rgb);
+                const auto copied = (colorCopy_ ? colorCopy_ : CopyColorText)(window_, value.data());
+                Status(copied != S_OK ? L"无法写入剪贴板，请按原键重试。" :
+                       rgb ? L"已复制 RGB 色值" : L"已复制 HEX 色值");
+                return true;
+            }
         }
         if (down && !editorMode_ && drag_ == Drag::None) {
             const Hotkey key{mods, static_cast<UINT>(message.wParam)};
@@ -509,12 +533,21 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
             }
         }
         return 0;
+    case WM_MOUSELEAVE:
+        HideLens();
+        return 0;
     case WM_MOUSEMOVE:
         if (drag_ != Drag::None) UpdateDrag(MessagePoint());
         else if (!editorMode_ && !busy_ && !pending_) HoverWindow(MessagePoint());
+        if (magnifier_) {
+            TRACKMOUSEEVENT leave{sizeof(TRACKMOUSEEVENT), TME_LEAVE, window_, 0};
+            TrackMouseEvent(&leave);
+            UpdateLens(ClientCursor());
+        }
         return 0;
     case WM_LBUTTONUP:
         if (drag_ != Drag::None) EndDrag(MessagePoint());
+        if (magnifier_) UpdateLens(ClientCursor());
         return 0;
     case WM_CAPTURECHANGED:
     case WM_CANCELMODE:
@@ -595,6 +628,15 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
     using Button = ToolbarButton;
     if (button == Button::Cancel) {
         CancelCurrent();
+        return;
+    }
+    if (button == Button::Magnifier) {
+        if (cropping_ || !FinishText(true)) return;
+        magnifier_ = !magnifier_;
+        paletteOpen_ = false;
+        SetFocus(window_);
+        Status(magnifier_ ? L"移动鼠标取色，M 关闭" : nullptr);
+        UpdateLens(ClientCursor());
         return;
     }
     // 修改样式时保留正在输入的文字。切换工具或输出时才提交草稿。
@@ -716,6 +758,44 @@ void SelectionOverlay::SetLastArea(RECT area) noexcept {
     RECT clipped{};
     lastArea_ = frame_ && IntersectRect(&clipped, &area, &frame_->bounds) && EqualRect(&clipped, &area) ? area : RECT{};
     LayoutPanel();
+}
+
+void SelectionOverlay::HideLens() noexcept {
+    if (window_ && !IsRectEmpty(&lens_)) InvalidateRect(window_, &lens_, FALSE);
+    lens_ = {};
+}
+
+void SelectionOverlay::UpdateLens(POINT client) noexcept {
+    HideLens();
+    if (!magnifier_ || !window_ || !frame_ || busy_ || pending_ || closing_ || suspended_ ||
+        textEdit_ || cropping_ || toolbar_.Contains(client) ||
+        (drag_ != Drag::None && drag_ != Drag::Create && drag_ != Drag::Resize)) return;
+    lensCursor_ = client;
+    RECT work{};
+    if (editorMode_) {
+        work = viewport_.canvas;
+        samplePixel_ = viewport_.ToImage(client);
+        if (!PtInRect(&selection_, samplePixel_)) return;
+        lensDpi_ = dpi_;
+    } else {
+        const auto& bounds = frame_->bounds;
+        samplePixel_ = {client.x + bounds.left, client.y + bounds.top};
+        const HMONITOR monitor = MonitorFromPoint(samplePixel_, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(monitor, &info) || !IntersectRect(&work, &bounds, &info.rcMonitor)) work = bounds;
+        work = ToClient(work);
+        lensDpi_ = ScreenDpi(monitor, window_);
+    }
+    if (!PtInRect(&work, client) || !PtInRect(&frame_->bounds, samplePixel_)) return;
+    const auto obstacles = toolbar_.Obstacles();
+    lens_ = PlaceMagnifier(client, work, obstacles, lensDpi_);
+    if (!IsRectEmpty(&lens_)) InvalidateRect(window_, &lens_, FALSE);
+}
+
+void SelectionOverlay::PaintLens(HDC dc) const noexcept {
+    if (magnifier_ && !IsRectEmpty(&lens_) && RectVisible(dc, &lens_))
+        DrawMagnifier(dc, lens_, lensDpi_, *frame_, history_, samplePixel_, editorMode_ ? &selection_ : nullptr);
 }
 
 void SelectionOverlay::HoverWindow(POINT point) noexcept {
@@ -881,6 +961,7 @@ Annotation SelectionOverlay::MakeMark(POINT point) const noexcept {
 }
 
 void SelectionOverlay::BeginDrag(POINT point) noexcept {
+    HideLens();
     start_ = point;
     original_ = selection_;
     if (!editorMode_ && toolbar_.IsGrip({point.x - frame_->bounds.left, point.y - frame_->bounds.top})) {
@@ -1236,7 +1317,12 @@ ToolbarArea SelectionOverlay::DimensionScreen() const noexcept {
 void SelectionOverlay::LayoutPanel() noexcept {
     if (editorMode_) { LayoutEditor(); return; }
     if (closing_ || busy_ || (drag_ != Drag::None && drag_ != Drag::Toolbar) || !window_) return;
-    if (toolbarHidden_) { toolbar_.Hide(); LayoutText(); return; }
+    if (toolbarHidden_) {
+        toolbar_.Hide();
+        LayoutText();
+        if (!IsRectEmpty(&lens_)) UpdateLens(lensCursor_);
+        return;
+    }
     const bool selected = !IsRectEmpty(&selection_);
     const HMONITOR monitor = selected ? MonitorFromRect(&selection_, MONITOR_DEFAULTTONEAREST)
                                       : MonitorFromPoint(anchor_, MONITOR_DEFAULTTONEAREST);
@@ -1247,10 +1333,12 @@ void SelectionOverlay::LayoutPanel() noexcept {
     dpi_ = ScreenDpi(monitor, window_);
     toolbar_.HistoryTips(history_.UndoLabel(), history_.RedoLabel());
     ToolbarView view{VisibleTool(), style_, history_.can_undo(), history_.can_redo() && !textEdit_, paletteOpen_};
+    view.magnifier = magnifier_;
     view.snapWindow = snapWindow_;
     view.reuseArea = !IsRectEmpty(&lastArea_);
     const ToolbarArea area{ToClient(work), dpi_};
     toolbar_.Layout(area, selected ? DimensionScreen() : area, ToClient(selection_), view, status_);
+    if (!IsRectEmpty(&lens_)) UpdateLens(lensCursor_);
     LayoutText();
 }
 
@@ -1366,6 +1454,7 @@ void SelectionOverlay::PaintSelection(HDC dc) const noexcept {
         }
     }
     toolbar_.Paint(dc);
+    PaintLens(dc);
 }
 
 }  // namespace picolet

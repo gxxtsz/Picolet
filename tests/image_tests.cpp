@@ -4,8 +4,10 @@
 #include <picolet/desktop/export.h>
 #include <picolet/desktop/hotkeys.h>
 #include "hdr_color.h"
+#include "magnifier.h"
 #include "pin_shadow.h"
 #include "pin_reader.h"
+#include "pixel_color.h"
 #include "precision.h"
 #include <picolet/win32.h>
 
@@ -14,6 +16,8 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -150,6 +154,117 @@ void TestPrecisionSelection() {
           precision::IsShellClass(L"Shell_TrayWnd") && precision::IsShellClass(L"Shell_SecondaryTrayWnd") &&
           !precision::IsShellClass(L"CabinetWClass") && !precision::IsShellClass(L"STATIC"),
           "未排除桌面外壳或错误过滤了资源管理器和模拟窗口");
+}
+
+void TestPixelColor() {
+    Check(!lstrcmpW(PixelColorText(0x000c2238u, false).data(), L"#0C2238") &&
+          !lstrcmpW(PixelColorText(0x550c2238u, true).data(), L"rgb(12, 34, 56)") &&
+          !lstrcmpW(PixelColorText(0xff000000u, false).data(), L"#000000") &&
+          !lstrcmpW(PixelColorText(0x00ffffffu, true).data(), L"rgb(255, 255, 255)") &&
+          !lstrcmpW(PixelColorText(0x80abcdefu, false).data(), L"#ABCDEF"),
+          "取色文字的通道顺序、透明度、大小写或前导零错误");
+
+    DesktopFrame frame;
+    frame.bounds = {-270, -12, 50, 12};
+    Check(frame.image.Resize(320, 24) == S_OK, "创建取色底图失败");
+    std::ranges::fill(frame.image.pixels(), 0xff112233u);
+    AnnotationHistory history;
+    const POINT sample{-14, 0};  // 位于横向第 256 像素，检查跨块绘制和负坐标偏移。
+    Annotation fill;
+    fill.tool = EditTool::Rectangle; fill.clip = frame.bounds; fill.filled = true;
+    fill.first = {-15, -10}; fill.last = {0, 10}; fill.color = RGB(171, 3, 79);
+    Check(history.PixelAt(frame, sample) == 0xff112233u && history.Commit(frame, std::move(fill)) == S_OK &&
+          !lstrcmpW(PixelColorText(history.PixelAt(frame, sample), false).data(), L"#AB034F"),
+          "取色没有使用标注后的颜色");
+    Annotation mosaic;
+    // 正好一块 12×12 的马赛克，一半是原底色，另一半是刚画好的实心矩形。
+    mosaic.tool = EditTool::Mosaic; mosaic.clip = frame.bounds; mosaic.first = {-21, -3}; mosaic.last = {-10, 8};
+    Check(history.Commit(frame, std::move(mosaic)) == S_OK, "创建取色用马赛克失败");
+    const RECT crop{-28, -7, 9, 10};
+    Image result;
+    Check(history.Render(frame, crop, result) == S_OK, "生成取色对照图失败");
+    for (LONG y = crop.top; y < crop.bottom; ++y) for (LONG x = crop.left; x < crop.right; ++x) {
+        const auto index = static_cast<std::size_t>(y - crop.top) * result.width() + x - crop.left;
+        Check(history.PixelAt(frame, {x, y}) == result.pixels()[index], "取色器与最终导出画面不同");
+    }
+    Check(!lstrcmpW(PixelColorText(history.PixelAt(frame, sample), true).data(), L"rgb(94, 18, 65)") &&
+          history.Undo(frame) == S_OK && history.PixelAt(frame, sample) == 0xffab034fu &&
+          history.Redo(frame) == S_OK && history.PixelAt(frame, sample) == 0xff5e1241u,
+          "打码、撤销或重做后取到了旧颜色");
+}
+
+void TestColorClipboard() {
+    // 仅操作测试自己分配的全局内存。用本地回调模拟系统接管、排他占用和写入失败。
+    const auto run = [](const wchar_t* text, int busy, HRESULT publishResult, int opens, DWORD delay, HRESULT expected) {
+        int attempts = 0, publications = 0, closes = 0;
+        DWORD waited = 0;
+        UINT format = 0;
+        GlobalMemory received;
+        const auto status = picolet::detail::PublishColorText(text,
+            [&]() noexcept {
+                if (++attempts > busy) return true;
+                SetLastError(ERROR_BUSY);
+                return false;
+            },
+            [&](DWORD ms) noexcept { waited += ms; },
+            [&](UINT type, HGLOBAL memory) noexcept {
+                ++publications;
+                format = type;
+                if (publishResult == S_OK) received.reset(memory);
+                return publishResult;
+            },
+            [&]() noexcept { ++closes; });
+        const bool opened = opens > busy;
+        Check(status == expected && attempts == opens && waited == delay && publications == (opened ? 1 : 0) &&
+              closes == publications && (!opened || format == CF_UNICODETEXT) && bool(received) == (expected == S_OK),
+              "取色复制重试次数、关闭动作或内存接管错误");
+        if (received) {
+            const auto bytes = (std::wcslen(text) + 1) * sizeof(wchar_t);
+            const auto* actual = GlobalLock(received.get());
+            const bool equal = actual && GlobalSize(received.get()) >= bytes && !std::memcmp(actual, text, bytes);
+            if (actual) GlobalUnlock(received.get());
+            Check(equal, "模拟接收方未读到完整的 Unicode 颜色值和终止符");
+        }
+    };
+    run(PixelColorText(0xffabcdefu, false).data(), 0, S_OK, 1, 0, S_OK);
+    run(PixelColorText(0xff0c2238u, true).data(), 2, S_OK, 3, 45, S_OK);
+    run(L"#ABCDEF", 4, S_OK, 4, 90, HRESULT_FROM_WIN32(ERROR_BUSY));
+    run(L"#ABCDEF", 1, E_ACCESSDENIED, 2, 15, E_ACCESSDENIED);
+    run(nullptr, 0, S_OK, 0, 0, E_INVALIDARG);
+    run(L"", 0, S_OK, 0, 0, E_INVALIDARG);
+}
+
+void TestMagnifierPosition() {
+    for (const auto dpi : {96u, 192u}) {
+        const RECT work{-Dip(840, dpi), -Dip(230, dpi), -Dip(40, dpi), Dip(370, dpi)};
+        const POINT center{(work.left + work.right) / 2, (work.top + work.bottom) / 2};
+        const auto check = [&](POINT point, std::span<const RECT> avoid) {
+            const auto placement = PlaceMagnifier(point, work, avoid, dpi);
+            RECT overlap{};
+            const auto gap = Dip(16, dpi);
+            const RECT reserved{point.x - gap, point.y - gap, point.x + gap, point.y + gap};
+            Check(placement.right - placement.left == Dip(236, dpi) && placement.bottom - placement.top == Dip(240, dpi) &&
+                  placement.left >= work.left && placement.right <= work.right && placement.top >= work.top &&
+                  placement.bottom <= work.bottom && !IntersectRect(&overlap, &placement, &reserved),
+                  "放大镜未按 DPI 显示完整尺寸、压住指针或超出负坐标工作区");
+            for (const auto& blocked : avoid)
+                Check(!IntersectRect(&overlap, &placement, &blocked), "放大镜遮挡了工具栏或状态提示");
+            return placement;
+        };
+        for (const LONG x : {work.left, work.right - 1})
+            for (const LONG y : {work.top, work.bottom - 1}) check({x, y}, {});
+        const std::array avoid{RECT{}, check(center, {})};
+        check(center, avoid);
+        const std::array blocked{work};
+        const auto covered = PlaceMagnifier(center, work, blocked, dpi);
+        RECT narrow = work, shortArea = work;
+        narrow.right = narrow.left + Dip(236, dpi) - 1;
+        shortArea.bottom = shortArea.top + Dip(240, dpi) - 1;
+        const auto tooNarrow = PlaceMagnifier({work.left, work.top}, narrow, {}, dpi);
+        const auto tooShort = PlaceMagnifier({work.left, work.top}, shortArea, {}, dpi);
+        Check(IsRectEmpty(&covered) && IsRectEmpty(&tooNarrow) && IsRectEmpty(&tooShort),
+              "工作区过小或全被占用时仍显示了残缺的放大镜");
+    }
 }
 
 // 桌面左侧的小屏和混合缩放不应改变原图坐标。滚动和缩放只读图，不改变窗口宽高。
@@ -1215,6 +1330,9 @@ int main() {
         TestCaptureDisplay();
         TestSelectionAdjustments();
         TestPrecisionSelection();
+        TestPixelColor();
+        TestColorClipboard();
+        TestMagnifierPosition();
         TestPinShadow();
         TestPinReader();
         TestAnnotations();

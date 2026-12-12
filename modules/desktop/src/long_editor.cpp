@@ -155,8 +155,9 @@ void SelectionOverlay::LayoutEditor() noexcept {
         headerBottom = 0;
     } else {
         toolbar_.HistoryTips(history_.UndoLabel(), history_.RedoLabel());
-        const ToolbarView view{VisibleTool(), style_, history_.can_undo(), history_.can_redo() && !textEdit_, paletteOpen_, true,
+        ToolbarView view{VisibleTool(), style_, history_.can_undo(), history_.can_redo() && !textEdit_, paletteOpen_, true,
                                viewport_.image};
+        view.magnifier = magnifier_;
         toolbar_.Layout(area, area, {0, 0, 1, 1}, view, status_);
         headerBottom = toolbar_.Bottom();
     }
@@ -178,6 +179,7 @@ void SelectionOverlay::LayoutEditor() noexcept {
     if (overview_.right - overview_.left != oldOverview.right - oldOverview.left ||
         overview_.bottom - overview_.top != oldOverview.bottom - oldOverview.top) overviewImage_ = {};
     LayoutText();
+    if (!IsRectEmpty(&lens_)) UpdateLens(lensCursor_);
     UpdateScrollbars();
     if (!EqualRect(&oldCanvas, &viewport_.canvas) || !EqualRect(&oldOverview, &overview_))
         InvalidateRect(window_, nullptr, FALSE);
@@ -397,6 +399,7 @@ RECT SelectionOverlay::ZoomLabel() const noexcept {
 void SelectionOverlay::RefreshEditorView(const ImageViewport& before) noexcept {
     if (before.scrollX == viewport_.scrollX && before.scrollY == viewport_.scrollY && before.zoom == viewport_.zoom) return;
     UpdateScrollbars();
+    if (!IsRectEmpty(&lens_)) UpdateLens(lensCursor_);
     InvalidateRect(window_, &viewport_.canvas, FALSE);
     const auto previous = OverviewPosition(before), current = OverviewPosition(viewport_);
     // 分别提交新旧矩形，保留不相交区域的系统裁剪，不把两者之间的静态区域也标记为脏。
@@ -495,6 +498,7 @@ void SelectionOverlay::PaintEditor(HDC dc) noexcept {
     DrawTextW(dc, label, -1, &text, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
     if (oldFont) SelectObject(dc, oldFont);
     toolbar_.Paint(dc);
+    PaintLens(dc);
 }
 
 }  // namespace picolet

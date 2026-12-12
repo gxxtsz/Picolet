@@ -100,6 +100,13 @@ private:
     void SelectFullscreen() noexcept;
     // 悬停命中只绘制候选边框。坐标与冻结画面一样使用虚拟桌面像素，拖动后立即取消候选。
     void HoverWindow(POINT point) noexcept;
+    // 以客户区位置重新定位放大镜。普通遮罩偏移至虚拟屏幕坐标，长图按滚动和缩放逆变换，
+    // 两者都只取最终合成的图像像素，不读取屏幕上的工具栏、选区边框和暗色遮罩。
+    void UpdateLens(POINT client) noexcept;
+    // 清除显示范围并使旧位置失效，保留用户在本次会话选择的开关状态。
+    void HideLens() noexcept;
+    // 在本次重绘的区域内绘制放大镜，图片本身、标注历史和导出结果均不受影响。
+    void PaintLens(HDC dc) const noexcept;
     // 按方向键移动整个选区，resize 时只移动右边或下边。fast 对应每次十个物理像素。
     void NudgeSelection(UINT key, bool resize, bool fast) noexcept;
     // 应用已经校验的选区，保留现有标注位置。主动重选时统一交给重选历史处理。
@@ -229,6 +236,12 @@ private:
     RECT selection_{};
     RECT hoverWindow_{}, clickWindow_{}, lastArea_{};
     bool snapWindow_ = true;
+    bool magnifier_ = false;
+    RECT lens_{};
+    UINT lensDpi_ = 96;
+    POINT lensCursor_{}, samplePixel_{};
+    // 非空时由调用方同步接收当前色值，用于隔离测试。正常路径仅在按下复制键时写系统剪贴板。
+    HRESULT (*colorCopy_)(HWND, const wchar_t*) noexcept = nullptr;
     RECT original_{};
     RECT beforeReselect_{};  // 非空表示等待新选区，保留原标注直到提交成功。
     POINT anchor_{};

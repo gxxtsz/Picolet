@@ -14,6 +14,7 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1468,6 +1469,174 @@ struct PaintTestAccess {
               "关闭识别后单击仍自动选中了窗口");
     }
 
+    // 使用单像素色样与实际提交的实心标注区分原图、合成图和经过缩放的屏幕像素。
+    // 复制入口只接收当前测试线程的内存记录器。失败重试、按键重复都不触碰系统剪贴板。
+    static void TestMagnifier(HINSTANCE instance) {
+        using Button = ToolbarButton;
+        const UniqueHandle<HWND, DestroyWindow> owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"取色测试",
+            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
+        Check(bool(owner), "无法创建放大镜测试窗口");
+        struct ColorSink {
+            HWND owner{};
+            wchar_t text[48]{};
+            unsigned calls{};
+            HRESULT result = S_OK;
+        };
+        static thread_local ColorSink sink;
+        for (const bool document : {false, true}) {
+            DesktopFrame frame;
+            frame.bounds = {0, 0, 1200, document ? 3200 : 850};
+            Check(frame.image.Resize(frame.bounds.right, frame.bounds.bottom) == S_OK, "无法创建放大镜测试图片");
+            std::ranges::fill(frame.image.pixels(), 0xffd8e6f0u);
+            const LONG row = document ? 1600 : 360;
+            const POINT sample{524, row}, marked{600, row};
+            for (LONG y = row - 134; y < row + 135; ++y) {
+                auto* pixels = frame.image.pixels().data() + y * 1200;
+                std::fill_n(pixels + 320, 560, y % 44 < 2 ? 0xffcedbeau : 0xfffcfdffu);
+                if (y >= row - 24 && y <= row + 24) std::fill_n(pixels + 500, 49, 0xff4b88acu);
+            }
+            frame.image.pixels()[row * 1200 + sample.x] = 0xff0c2238u;
+            SelectionOverlay editor;
+            struct CloseEditor {
+                SelectionOverlay& overlay;
+                ~CloseEditor() { overlay.Close(); }
+            } cleanup{editor};
+            const RECT area{160, 112, 1020, 565};
+            const auto opened = document
+                ? editor.OpenEditor(instance, owner.get(), frame, area, DefaultShortcuts(), AnnotationHistory{})
+                : editor.Open(instance, owner.get(), frame, sample, DefaultShortcuts(), false);
+            Check(opened == S_OK, "无法打开放大镜测试遮罩");
+            sink = {};
+            editor.colorCopy_ = [](HWND window, const wchar_t* text) noexcept -> HRESULT {
+                ++sink.calls;
+                sink.owner = window;
+                if (!text || std::wcslen(text) >= std::size(sink.text)) return E_INVALIDARG;
+                std::copy_n(text, std::wcslen(text) + 1, sink.text);
+                return sink.result;
+            };
+            if (document) editor.CenterDocumentRow(row);
+            else {
+                editor.BeginDrag({area.left, area.top});
+                editor.EndDrag({area.right - 1, area.bottom - 1});
+            }
+            editor.PressButton(Button::Rectangle);
+            editor.PressButton(Button::Solid);
+            editor.PressButton(Button::Red);
+            editor.BeginDrag({588, row - 24});
+            editor.EndDrag({720, row + 24});
+            editor.PressButton(Button::Select);
+            Image baseline;
+            Check(editor.Render(baseline) == S_OK && editor.HasAnnotations(), "未生成标注合成参考图");
+            const auto key = [&](UINT code, bool shift = false, bool repeat = false) {
+                Check(editor.colorCopy_ != nullptr, "取色测试缺少隔离复制入口");
+                BYTE state[256]{};
+                if (shift) state[VK_SHIFT] = 0x80;
+                MSG msg{};
+                msg.hwnd = editor.window_;
+                msg.message = WM_KEYDOWN;
+                msg.wParam = code;
+                msg.lParam = repeat ? MAKELPARAM(1, KF_REPEAT) : 1;
+                Check(SetKeyboardState(state) && editor.HandleKey(msg), "取色按键没有经过编辑器处理");
+                state[VK_SHIFT] = 0;
+                SetKeyboardState(state);
+            };
+            const auto copy = [&](const wchar_t* expected, bool shift = false) {
+                const auto before = sink.calls;
+                key('C', shift);
+                Check(sink.calls == before + 1 && sink.owner == editor.window_ && !lstrcmpW(sink.text, expected) &&
+                      !editor.pending_ && !editor.invalidated(), "取色格式、通道顺序或复制次数不正确");
+                key('C', shift, true);
+                Check(sink.calls == before + 1, "按住取色键时发生重复复制");
+            };
+            const auto pointAt = [&](POINT source) {
+                if (!document) return source;
+                const auto pixel = editor.viewport_.ToClient({source.x, source.y, source.x + 1, source.y + 1});
+                return POINT{pixel.left, pixel.top};
+            };
+            MONITORINFO monitor{};
+            monitor.cbSize = sizeof(monitor);
+            RECT visible{};
+            Check(GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor) &&
+                  IntersectRect(&visible, &frame.bounds, &monitor.rcMonitor), "无法读取放大镜测试屏幕范围");
+            const auto inspect = [&](POINT source, const wchar_t* file, std::uint32_t color) {
+                RECT client{}, clipped{};
+                const auto point = pointAt(source);
+                editor.UpdateLens(point);
+                const auto lens = editor.lens_;
+                const auto work = document ? editor.viewport_.canvas : visible;
+                Check(GetClientRect(editor.window_, &client) && IntersectRect(&clipped, &work, &lens) &&
+                      EqualRect(&clipped, &lens) && !PtInRect(&lens, point) &&
+                      editor.samplePixel_.x == source.x && editor.samplePixel_.y == source.y,
+                      "放大镜越过客户区、挡住取样点或选错原图像素");
+                if (!file) return;
+                Surface screen(client.right, client.bottom);
+                if (document) editor.PaintEditor(screen.dc());
+                else editor.PaintSelection(screen.dc());
+                // 网格中心在完整面板 236 × 240 逻辑像素的 (118, 84)，按实际面板尺寸换算。
+                const LONG x = lens.left + (lens.right - lens.left) / 2;
+                const LONG y = lens.top + MulDiv(lens.bottom - lens.top, 84, 240);
+                GdiFlush();
+                Check(screen.Pixel(x, y) == color, "放大镜中心像素与实际合成颜色不一致");
+                screen.SaveEvidence(editor.window_, file);
+            };
+            key('M');
+            Check(editor.magnifier_, "M 未开启放大镜");
+            if (!document) {
+                // 四角都位于选区外。此处肉眼可见的是暗色遮罩，复制和中心格仍需使用冻结帧颜色。
+                for (const POINT edge : {POINT{0, 0}, POINT{visible.right - 1, 0}, POINT{0, visible.bottom - 1}})
+                    inspect(edge, nullptr, 0);
+                inspect({visible.right - 1, visible.bottom - 1}, L"17-普通-右下角.png", 0xd8e6f0u);
+                copy(L"#D8E6F0");
+            }
+            const auto zoom = [&](double scale) {
+                auto& view = editor.viewport_;
+                const auto before = view;
+                view.zoom = scale;
+                view.scrollX = marked.x * scale - (view.canvas.right - view.canvas.left) / 2.0;
+                view.scrollY = row * scale - (view.canvas.bottom - view.canvas.top) / 2.0;
+                view.Clamp();
+                editor.RefreshEditorView(before);
+                Check(view.scrollY > 0 && view.zoom == scale, "长图未进入缩放和滚动后的测试视口");
+            };
+            if (document) zoom(0.5);
+            inspect(sample, document ? L"17-长图-缩小取单像素.png" : L"17-普通-单像素取色.png", 0x0c2238u);
+            copy(L"#0C2238");
+            copy(L"rgb(12, 34, 56)", true);
+            if (document) zoom(2.0);
+            inspect(marked, document ? L"17-长图-放大取标注.png" : L"17-普通-标注取色.png", 0xef4444u);
+            sink.result = E_FAIL;
+            copy(L"#EF4444");
+            Check(editor.status_ && std::wcsstr(editor.status_, L"重试"), "复制失败未保留重试入口");
+            sink.result = S_OK;
+            copy(L"#EF4444");
+            Image output;
+            Check(editor.Render(output) == S_OK && output.width() == baseline.width() && output.height() == baseline.height() &&
+                  std::ranges::equal(output.pixels(), baseline.pixels()), "放大镜或色值提示污染了导出结果");
+            editor.PressButton(Button::Magnifier);
+            Check(!editor.magnifier_ && IsRectEmpty(&editor.lens_), "工具栏关闭放大镜后还有残影范围");
+            editor.PressButton(Button::Magnifier);
+            inspect(marked, nullptr, 0);
+            // C 正在用于输入文字时必须交回原生控件。裁剪中的画布有另一套鼠标语义，也不能取色。
+            const auto calls = sink.calls;
+            if (document) editor.BeginCrop();
+            else {
+                editor.PressButton(Button::Text);
+                editor.BeginDrag(sample);
+            }
+            editor.UpdateLens(pointAt(sample));
+            MSG message{};
+            message.hwnd = document ? editor.window_ : editor.textEdit_;
+            message.message = WM_KEYDOWN;
+            message.wParam = 'C';
+            Check(message.hwnd && IsRectEmpty(&editor.lens_) && !editor.HandleKey(message) && sink.calls == calls,
+                  "输入文字或裁剪时仍显示放大镜或截获了 C 键");
+            if (document) editor.EndCrop(false);
+            else editor.FinishText(false);
+            key(VK_ESCAPE);
+            Check(!editor.magnifier_ && !editor.pending_ && !editor.invalidated(), "Esc 没有先退出取色模式");
+        }
+    }
+
     // Open 和 Resume 会尝试激活编辑窗口，在独立桌面运行这组用例，避免抢占用户焦点。
     // 创建失败时直接报错。测试线程退出后再关闭桌面，始终不切换用户的输入桌面。
     static void TestRecoveryOnPrivateDesktop(HINSTANCE instance) {
@@ -1487,6 +1656,7 @@ struct PaintTestAccess {
                 TestPartialEditor(instance);
                 TestObjectEditing(instance);
                 TestWindowSelection(instance);
+                TestMagnifier(instance);
             } catch (...) { failure = std::current_exception(); }
         });
         thread.join();
