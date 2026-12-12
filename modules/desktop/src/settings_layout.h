@@ -4,6 +4,7 @@
 #include <picolet/win32.h>
 
 #include <algorithm>
+#include <cstring>
 #include <vector>
 
 namespace picolet {
@@ -14,12 +15,23 @@ class SettingsLayout {
 public:
     // WM_INITDIALOG 完成初始内容设置后调用一次。读取系统按模板创建的真实控件矩形与字体，
     // 后续每次换屏都从这份基准换算，避免重复取整导致间距漂移。work 为桌面物理坐标。
-    bool Initialize(HWND dialog, RECT work) noexcept {
+    // paths 为 true 表示路径详情页：两框各自滚动，整窗缩放到工作区内，不再嵌套一条滚动条。
+    bool Initialize(HWND dialog, RECT work, bool paths = false) noexcept {
         RECT client{};
         if (dialog_ || !dialog || IsRectEmpty(&work) || !GetClientRect(dialog, &client) || IsRectEmpty(&client))
             return false;
         baseDpi_ = GetDpiForWindow(dialog);
         if (!baseDpi_) return false;
+        paths_ = paths;
+        // 两种窗口均使用模板的原始控件矩形手动适配，避免系统再次缩放子控件。
+        if (const auto procedure = GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetDialogDpiChangeBehavior")) {
+            using DisableAutomaticLayout = BOOL (WINAPI*)(HWND, DWORD, DWORD);
+            DisableAutomaticLayout disable{};
+            static_assert(sizeof(disable) == sizeof(procedure));
+            std::memcpy(&disable, &procedure, sizeof(disable));
+            constexpr DWORD disableAll = 1;
+            disable(dialog, disableAll, disableAll);
+        }
         baseSize_ = {client.right, client.bottom};
         const auto font = reinterpret_cast<HFONT>(SendMessageW(dialog, WM_GETFONT, 0, 0));
         if (font) GetObjectW(font, sizeof(baseFont_), &baseFont_);
@@ -30,15 +42,26 @@ public:
                 MapWindowPoints(nullptr, dialog, reinterpret_cast<POINT*>(&rect), 2);
                 const int id = GetDlgCtrlID(child);
                 if (id == IDC_SHORTCUT_STATUS) footerTop_ = rect.top;
-                const bool fixed = id == IDC_SHORTCUT_STATUS || id == IDC_SHORTCUT_RESTORE ||
-                                   id == IDOK || id == IDCANCEL || id == IDC_APP_VERSION;
+                const bool fixed = !paths_ && (id == IDC_SHORTCUT_STATUS || id == IDC_SHORTCUT_RESTORE ||
+                                               id == IDOK || id == IDCANCEL || id == IDC_APP_VERSION);
                 items_.push_back({child, rect, fixed});
             }
         } catch (...) { return false; }
-        if (footerTop_ <= 0 || footerTop_ >= baseSize_.cy) return false;
+        if (!paths_ && (footerTop_ <= 0 || footerTop_ >= baseSize_.cy)) return false;
         dialog_ = dialog;
+        if (!paths_) ShowWindow(GetDlgItem(dialog_, IDC_STARTUP_PATHS), details_ ? SW_SHOWNOACTIVATE : SW_HIDE);
         Fit(work, baseDpi_);
         return page_ > 0;
+    }
+
+    // 正常登记时让说明占用整行。需要核对新旧位置时才显示按钮，状态文字缩至其左侧。
+    // 可在首次初始化前调用，也可在保存失败、重新读取启动项后切换，保留当前滚动位置。
+    void StartupDetails(bool visible) noexcept {
+        if (details_ == visible) return;
+        details_ = visible;
+        if (!dialog_ || paths_) return;
+        ShowWindow(GetDlgItem(dialog_, IDC_STARTUP_PATHS), visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+        Place(false);
     }
 
     // 根据目标显示器的工作区与有效 DPI 重排。调用方已关闭系统对话框自动重排。
@@ -54,7 +77,7 @@ public:
         const LONG availableX = work.right - work.left, availableY = work.bottom - work.top;
         const LONG naturalWidth = MulDiv(baseSize_.cx, dpi, baseDpi_);
         const LONG naturalHeight = MulDiv(baseSize_.cy, dpi, baseDpi_);
-        const bool scroll = naturalHeight + borderY > availableY;
+        const bool scroll = !paths_ && naturalHeight + borderY > availableY;
         const LONG bar = scroll ? GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) : 0;
         const LONG width = std::min(availableX, naturalWidth + borderX + bar);
         const LONG height = std::min(availableY, naturalHeight + borderY);
@@ -64,13 +87,14 @@ public:
         RECT client{};
         GetClientRect(dialog_, &client);
         // 保证即便工作区高度极小，固定区上方仍能完整显示一行按键。
-        const LONG minHeight = baseSize_.cy - footerTop_ + Dip(60, baseDpi_);
+        const LONG minHeight = paths_ ? baseSize_.cy : baseSize_.cy - footerTop_ + Dip(60, baseDpi_);
         const LONG scale = std::max(1L, std::min<LONG>({static_cast<LONG>(dpi),
             MulDiv(client.right, baseDpi_, baseSize_.cx), MulDiv(client.bottom, baseDpi_, minHeight)}));
-        const auto y = [&](LONG value) { return MulDiv(value, scale, baseDpi_); };
+        const auto y = [&](LONG value) { return paths_ ? MulDiv(value, client.bottom, baseSize_.cy)
+                                                       : MulDiv(value, scale, baseDpi_); };
         const auto x = [&](LONG value) { return MulDiv(value, client.right, baseSize_.cx); };
         const LONG shift = client.bottom - y(baseSize_.cy);
-        const LONG content = y(footerTop_) - Dip(6, scale);
+        const LONG content = paths_ ? client.bottom : y(footerTop_) - Dip(6, scale);
         page_ = std::max(1L, content + shift);
         maximum_ = std::max(0L, content - page_);
         position_ = std::clamp<LONG>(MulDiv(position_, scale, dpi_), 0, maximum_);
@@ -78,6 +102,7 @@ public:
         for (auto& item : items_) {
             const RECT source = item.original;
             item.bounds = {x(source.left), y(source.top), x(source.right), y(source.bottom)};
+            if (GetDlgCtrlID(item.window) == IDC_STARTUP_PATHS) statusRight_ = item.bounds.right;
             if (item.fixed) OffsetRect(&item.bounds, 0, shift);
         }
         ChangeFont();
@@ -172,6 +197,8 @@ private:
         for (auto& item : items_) {
             if (item.fixed && !includeFooter) continue;
             RECT box = item.bounds;
+            if (!details_ && statusRight_ && GetDlgCtrlID(item.window) == IDC_STARTUP_STATUS)
+                box.right = statusRight_;
             if (!item.fixed) OffsetRect(&box, 0, -position_);
             const LONG width = box.right - box.left, height = box.bottom - box.top;
             // 完全不可见时同时将控件移出客户区，即使系统无法创建区域也不会截获底部操作。
@@ -197,9 +224,9 @@ private:
     LOGFONTW baseFont_{};
     FontHandle font_;
     UINT baseDpi_ = USER_DEFAULT_SCREEN_DPI, dpi_ = USER_DEFAULT_SCREEN_DPI, fontDpi_ = 0;
-    LONG footerTop_ = 0;
+    LONG footerTop_ = 0, statusRight_ = 0;
     int position_ = 0, page_ = 0, maximum_ = 0, wheel_ = 0;
-    bool fitting_ = false;
+    bool fitting_ = false, paths_ = false, details_ = false;
 };
 
 }  // namespace picolet

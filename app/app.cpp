@@ -14,6 +14,7 @@
 #include <picolet/desktop/shortcut_dialog.h>
 #include <picolet/desktop/startup.h>
 #include <picolet/resources/resources.h>
+#include <picolet/resources/picolet_version.h>
 #include <picolet/win32.h>
 
 #include <commctrl.h>
@@ -43,7 +44,7 @@ constexpr UINT kCaptureRequest = WM_APP + 4;
 constexpr UINT_PTR kGifRecordingTimer = 0x5047;
 constexpr UINT_PTR kInterruptedTimer = 0x5048;
 constexpr UINT kInterruptedLifetime = 5 * 60 * 1000;
-enum TrayCommand : UINT { TrayCapture = 2001, TraySettings, TrayExit, TrayRestartElevated, TrayRestore, TrayDiscard, TrayGuide };
+enum TrayCommand : UINT { TrayCapture = 2001, TraySettings, TrayExit, TrayRestartElevated, TrayRestore, TrayDiscard, TrayGuide, TrayDirectory };
 enum class Operation { Idle, PendingCapture, Selecting, Scrolling, RecordingGif, EditingLong, EditingSettings, Output, Restarting, Exiting };
 
 // 遮罩保存指向冻结帧的指针，原生窗口又保存指向遮罩的指针。挂起和恢复仅转移所有权，
@@ -59,6 +60,16 @@ struct CaptureSession {
     }
     ~CaptureSession() { if (overlay.window()) overlay.Close(); }
 };
+
+// 对照现有登记与本进程的完整路径，不在启动或打开托盘菜单时自动修改设置。
+// 旧登记无法读取时交给设置页报告原因，不把“没有读取权限”误报为“文件已删除”。
+bool StartupNeedsAttention() noexcept {
+    StartupValue value;
+    StartupLocation status;
+    std::wstring path;
+    return SUCCEEDED(StartupRegistration{}.Read(value)) && value.present &&
+           SUCCEEDED(CurrentExecutablePath(path)) && SUCCEEDED(InspectStartup(value, path, status)) && status.changed;
+}
 
 void ShowError(HWND owner, const wchar_t* message) noexcept {
     MessageBoxW(owner, message, kTitle, MB_OK | MB_ICONERROR);
@@ -122,6 +133,8 @@ private:
     void HandleTrayMessage(WPARAM wparam, LPARAM lparam) noexcept;
     void ShowTrayMenu(POINT anchor) noexcept;
     void ShowSettings() noexcept;
+    // 只定位当前进程所在文件夹。绝不打开启动登记中可能已过期或指向别处的路径。
+    void OpenProgramDirectory() noexcept;
     // 托盘就绪后显示引导。开机启动不弹前台窗口，手动打开引导不会重复写首次标记。
     void Guide(bool first) noexcept;
     // 每次从暂停恢复都检查系统是否接受了全局热键。相同错误只通知一次，恢复成功后重置。
@@ -171,7 +184,7 @@ private:
     bool elevated_ = false;
     bool hotkeysStarted_ = false;
     ShortcutResult hotkeyState_{};
-    bool hotkeyNotification_ = false;
+    bool settingsNotification_ = false;
     TrayStartupRetry trayRetry_;
     bool menuOpen_ = false;
     Operation operation_ = Operation::Idle;
@@ -340,8 +353,8 @@ bool App::AddTrayIcon() noexcept {
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = kTrayMessage;
     data.hIcon = icon_;
-    lstrcpynW(data.szTip, elevated_ ? L"Picolet 截图工具（管理员）" : L"Picolet 截图工具",
-              static_cast<int>(std::size(data.szTip)));
+    std::swprintf(data.szTip, std::size(data.szTip), L"Picolet %ls 截图工具%ls", PICOLET_VERSION_WTEXT,
+                  elevated_ ? L"（管理员）" : L"");
     trayAdded_ = Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
     if (trayAdded_) {
         trayRetry_.Stop();
@@ -355,13 +368,17 @@ bool App::AddTrayIcon() noexcept {
             if (!autostart_ && (first || hotkeyState_.error != ShortcutError::None)) {
                 if (!PostMessageW(window_, kGuideRequest, first, 0)) AlertHotkey();
             } else if (hotkeyState_.error != ShortcutError::None) AlertHotkey();
+            else if (!autostart_ && StartupNeedsAttention()) {
+                Notify(L"开机自启动登记与当前程序不一致。点击查看路径，保持勾选并保存即可更新。");
+                settingsNotification_ = true;
+            }
         }
     }
     return trayAdded_;
 }
 
 void App::Notify(const wchar_t* message) noexcept {
-    hotkeyNotification_ = false;
+    settingsNotification_ = false;
     if (!trayAdded_) return;
     auto data = TrayData();
     data.uFlags = NIF_INFO;
@@ -373,9 +390,9 @@ void App::Notify(const wchar_t* message) noexcept {
 
 void App::HandleTrayMessage(WPARAM wparam, LPARAM lparam) noexcept {
     const UINT event = trayVersion4_ ? LOWORD(lparam) : static_cast<UINT>(lparam);
-    if (event == NIN_BALLOONUSERCLICK && hotkeyNotification_ && !sessionLocked_ &&
+    if (event == NIN_BALLOONUSERCLICK && settingsNotification_ && !sessionLocked_ &&
         !menuOpen_ && operation_ == Operation::Idle) {
-        hotkeyNotification_ = false;
+        settingsNotification_ = false;
         ShowSettings();
         return;
     }
@@ -419,7 +436,8 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
     AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
     AppendGifOptions(menu.get(), ReadGifOptions());
     AppendMenuW(menu.get(), MF_STRING, TrayGuide, L"截图使用引导…");
-    AppendMenuW(menu.get(), MF_STRING, TraySettings, L"设置…");
+    AppendMenuW(menu.get(), MF_STRING, TraySettings, StartupNeedsAttention() ? L"设置…\t启动路径需更新" : L"设置…");
+    AppendMenuW(menu.get(), MF_STRING, TrayDirectory, L"打开程序目录\tPicolet " PICOLET_VERSION_WTEXT);
     if (!elevated_) AppendMenuW(menu.get(), MF_STRING, TrayRestartElevated, L"以管理员身份重新启动…");
     AppendMenuW(menu.get(), MF_STRING, TrayExit, L"退出");
 
@@ -458,6 +476,7 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
         break;
     case TrayGuide: Guide(false); break;
     case TraySettings: ShowSettings(); break;
+    case TrayDirectory: OpenProgramDirectory(); break;
     case TrayRestartElevated:
     case TrayExit:
         if (ConfirmClosingPins()) {
@@ -515,13 +534,13 @@ void App::AlertHotkey() noexcept {
     std::swprintf(message, std::size(message), L"截图快捷键 %ls %ls。左键点击托盘图标仍可截图，点击此通知打开设置。",
                   key, hotkeyState_.error == ShortcutError::Occupied ? L"已被占用" : L"未能注册");
     Notify(message);
-    hotkeyNotification_ = true;
+    settingsNotification_ = true;
 }
 
 void App::ResumeHotkeys() noexcept {
     const auto previous = hotkeyState_.error;
     hotkeyState_ = hotkeys_.Resume();
-    if (hotkeyState_.error == ShortcutError::None) hotkeyNotification_ = false;
+    if (hotkeyState_.error == ShortcutError::None) settingsNotification_ = false;
     else if (previous != hotkeyState_.error) AlertHotkey();
 }
 
@@ -535,6 +554,17 @@ void App::Guide(bool first) noexcept {
     if (!sessionLocked_ && choice == GuideAction::Capture) RequestCapture();
     else if (!sessionLocked_ && choice == GuideAction::Settings) ShowSettings();
     else ResumeHotkeys();
+}
+
+void App::OpenProgramDirectory() noexcept {
+    std::wstring path, directory;
+    const bool located = SUCCEEDED(CurrentExecutablePath(path)) && SUCCEEDED(ProgramDirectory(path, directory));
+    const DWORD attributes = located ? GetFileAttributesW(directory.c_str()) : INVALID_FILE_ATTRIBUTES;
+    // 只把已经确认是目录的本进程父路径交给资源管理器，不拼接命令行，也不依赖当前工作目录。
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        reinterpret_cast<INT_PTR>(ShellExecuteW(window_, L"open", directory.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+        Notify(L"无法打开当前程序目录，请确认文件夹仍然存在且可以访问。");
+    if (operation_ == Operation::Idle) ResumeHotkeys();
 }
 
 void App::ShowSettings() noexcept {

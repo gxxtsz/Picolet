@@ -10,6 +10,7 @@
 #include <sddl.h>
 
 #include <cstring>
+#include <cwchar>
 #include <exception>
 #include <functional>
 #include <iostream>
@@ -106,6 +107,70 @@ void TestCommand() {
     Check(CurrentExecutablePath(current) == S_OK && !current.empty(), "无法获取实际程序路径");
 }
 
+// 只生成不会创建的本地文件名，避免依赖测试工程所在盘符或触碰用户的文件。
+std::wstring MissingProgram() {
+    wchar_t root[MAX_PATH]{};
+    const auto length = GetWindowsDirectoryW(root, MAX_PATH);
+    Check(length >= 3 && length < MAX_PATH && root[1] == L':', "无法取得本地系统盘符");
+    return std::wstring(root, 3) + L"Picolet_旧版本_" + std::to_wstring(GetCurrentProcessId()) +
+           L"_" + std::to_wstring(GetTickCount64()) + L".exe";
+}
+
+void TestStartupLocation() {
+    const auto stored = [](const std::wstring& command, DWORD type = REG_SZ) {
+        StartupValue value{true, type, {}};
+        value.bytes.resize((command.size() + 1) * sizeof(wchar_t));
+        std::memcpy(value.bytes.data(), command.c_str(), value.bytes.size());
+        return value;
+    };
+    std::wstring current, standard, directory;
+    Check(CurrentExecutablePath(current) == S_OK && BuildStartupCommand(current, standard) == S_OK,
+          "无法生成当前程序的自启动命令");
+    StartupLocation location{true, true, L"过期诊断"};
+    const auto inspect = [&](const StartupValue& value, bool changed, std::wstring_view previous, bool missing) {
+        Check(InspectStartup(value, current, location) == S_OK && location.changed == changed &&
+              location.previous == previous && location.missing == missing, "自启动旧路径、变更或失效状态错误");
+    };
+    inspect({}, false, {}, false);
+    const auto old = MissingProgram();
+    inspect(stored(L"\"" + old + L"\" --autostart"), true, old, true);
+    inspect(stored(standard), false, {}, false);
+    inspect(stored(L"\"" + current + L"\""), true, current, false);
+    inspect(stored(standard, REG_EXPAND_SZ), true, current, false);
+    inspect(stored(L"\"" + current + L"\" --other \"C:\\秘密 参数\""), true, current, false);
+    Check(InspectStartup(stored(standard), old, location) == S_OK && location.changed &&
+          !location.missing && location.previous == current, "仍存在的旧程序被误报为失效");
+    inspect(stored(old + L" --old"), true, old, true);
+    const std::wstring remote = L"\\\\picolet.invalid\\共享\\旧 目录\\版本.exe";
+    inspect(stored(L"\"" + remote + L"\" --autostart"), true, remote, false);
+    const std::wstring longDir = L"\\\\?\\C:\\" + std::wstring(180, L'中') + L"\\" + std::wstring(150, L'x');
+    const std::wstring longExe = longDir + L"\\Picolet.exe";
+    inspect(stored(L"\"" + longExe + L"\""), true, longExe, false);
+    Check(InspectStartup(stored(standard), longExe, location) == S_OK && location.changed &&
+          location.previous == current, "当前路径超出登记限制时丢失了移动提示");
+    Check(ProgramDirectory(longExe, directory) == S_OK && directory == longDir &&
+          ProgramDirectory(remote, directory) == S_OK && directory == L"\\\\picolet.invalid\\共享\\旧 目录" &&
+          ProgramDirectory(L"\\\\?\\UNC\\服务器\\共享\\程序.exe", directory) == S_OK && directory == L"\\\\?\\UNC\\服务器\\共享" &&
+          ProgramDirectory(L"C:\\Picolet.exe", directory) == S_OK && directory == L"C:\\", "根目录、长路径或共享目录解析错误");
+    for (const auto* invalid : {L"", L"relative.exe", L"C:相对目录\\Picolet.exe", L"C:\\目录\\", L"\\\\服务器\\共享",
+                                L"\\\\.\\NUL", L"C:\\..\\错误.exe", L"C:\\a\"b.exe"}) {
+        Check(ProgramDirectory(invalid, directory) == E_INVALIDARG && directory == L"C:\\", "非法路径覆盖了已有目录");
+        inspect(stored(std::wstring(L"\"") + invalid + L"\" --autostart"), true, {}, false);
+    }
+    inspect(stored(standard, REG_BINARY), true, {}, false);
+    inspect(stored(L"\"%TEMP%\\旧版.exe\" --autostart", REG_EXPAND_SZ), true, {}, false);
+    inspect(stored(L"C:\\Program Files\\Picolet.exe --autostart"), true, {}, false);
+    inspect(stored(L"\"C:\\旧版.exe\"多余内容"), true, {}, false);
+    inspect(stored(std::wstring(L"\"C:\\") + wchar_t{0xd800} + L".exe\""), true, {}, false);
+    inspect(stored(standard + L'\0' + standard), true, {}, false);
+    inspect(stored(std::wstring(32768, L'a')), true, {}, false);
+    auto truncated = stored(standard);
+    truncated.bytes.pop_back();
+    inspect(truncated, true, {}, false);
+    truncated.bytes.pop_back();
+    inspect(truncated, true, {}, false);
+}
+
 void TestRegistration(HKEY root) {
     const StartupRegistration registration;
     Check(!ReadValue(registration).present, "新环境不应启用自启动");
@@ -131,6 +196,9 @@ void TestRegistration(HKEY root) {
     Check(registration.SetEnabled(true, L"D:\\新目录\\Picolet.exe", &before) == S_OK && before == enabled,
           "显式保存没有更新移动后的程序位置");
     Check(registration.Restore(before) == S_OK && ReadValue(registration) == enabled, "没有精确恢复旧路径");
+    StartupLocation location;
+    Check(InspectStartup(ReadValue(registration), L"C:\\中文 空格\\Picolet.exe", location) == S_OK &&
+          !location.changed && !location.missing && location.previous.empty(), "还原原登记后仍提示路径变化");
     Check(registration.SetEnabled(false, {}) == S_OK && !ReadValue(registration).present &&
           registration.SetEnabled(false, {}) == S_FALSE, "关闭启动项失败");
     DWORD queried = 0, size = sizeof(queried);
@@ -566,8 +634,39 @@ void TestDialogs(HKEY root) {
     reloaded.Start(owner);
     Check(reloaded.bindings() == saved, "快捷键提交只更新内存，没有保存到隔离注册表");
     reloaded.Stop();
-    Check(registration.SetEnabled(true, L"C:\\旧位置\\Picolet.exe") == S_OK, "无法准备程序移动测试");
+    const auto checkHint = [](HWND dialog, const wchar_t* hint) {
+        wchar_t status[240]{};
+        GetDlgItemTextW(dialog, IDC_STARTUP_STATUS, status, static_cast<int>(std::size(status)));
+        const HWND paths = GetDlgItem(dialog, IDC_STARTUP_PATHS);
+        Check(paths && bool(GetWindowLongPtrW(paths, GWL_STYLE) & WS_VISIBLE) == (hint != nullptr) &&
+              (!hint || (std::wcsstr(status, hint) && std::wcsstr(status, L"保存"))),
+              "自启动提示或查看路径入口与注册状态不符");
+    };
+    const StartupValue malformed{true, REG_BINARY, {0x31, 0x00, 0x72}};
+    Check(registration.Restore(malformed) == S_OK, "无法准备异常启动项");
     result = RunDialog(owner, hotkeys, [&](HWND dialog) {
+        checkHint(dialog, L"异常");
+        Click(dialog, IDCANCEL);
+    });
+    Check(result == IDCANCEL && ReadValue(registration) == malformed, "取消设置改写了异常登记");
+    Check(registration.SetEnabled(true, L"\\\\picolet.invalid\\共享\\旧位置\\Picolet.exe") == S_OK,
+          "无法准备网络路径登记");
+    const auto remote = ReadValue(registration);
+    result = RunDialog(owner, hotkeys, [&](HWND dialog) {
+        checkHint(dialog, L"变化");
+        Click(dialog, IDCANCEL);
+    });
+    Check(result == IDCANCEL && ReadValue(registration) == remote, "取消设置改写了旧路径");
+    Check(registration.SetEnabled(true, MissingProgram()) == S_OK, "无法准备程序移动测试");
+    const auto previous = ReadValue(registration);
+    result = RunDialog(owner, hotkeys, [&](HWND dialog) {
+        checkHint(dialog, L"失效");
+        Click(dialog, IDC_STARTUP_ENABLE);
+        Click(dialog, IDCANCEL);
+    });
+    Check(result == IDCANCEL && ReadValue(registration) == previous, "取消勾选后退出设置删除了原登记");
+    result = RunDialog(owner, hotkeys, [&](HWND dialog) {
+        checkHint(dialog, L"失效");
         Check(IsDlgButtonChecked(dialog, IDC_STARTUP_ENABLE) == BST_CHECKED, "移动前的登记未显示勾选");
         Check(IsDlgButtonChecked(dialog, IDC_PIN_RIGHT_CLOSE) == BST_CHECKED, "贴图右键行为没有从注册表恢复");
         Click(dialog, IDC_PIN_RIGHT_CLOSE);
@@ -581,6 +680,7 @@ void TestDialogs(HKEY root) {
           "保持勾选保存没有更新已移动的程序路径");
     result = RunDialog(owner, hotkeys, [&](HWND dialog) {
         Check(IsDlgButtonChecked(dialog, IDC_STARTUP_ENABLE) == BST_CHECKED, "重开没有读取实际启动项");
+        checkHint(dialog, nullptr);
         Click(dialog, IDOK);
     });
     Check(result == IDOK && hotkeys.bindings() == saved, "无变化的设置保存失败");
@@ -696,6 +796,7 @@ int RunStartupVerification(int argc, wchar_t** argv) {
             DestroyWindow(owner);
         } else {
             TestCommand();
+            TestStartupLocation();
             TestRegistration(sandbox.root());
             TestCommit(sandbox.root());
             TestPermissionFailures(sandbox.root());

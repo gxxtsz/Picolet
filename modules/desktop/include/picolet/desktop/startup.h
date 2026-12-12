@@ -20,6 +20,24 @@ struct StartupValue {
     bool operator==(const StartupValue&) const noexcept = default;
 };
 
+// 设置窗口使用的只读诊断。changed 表示存在登记，但其类型或原始字节与当前程序的标准命令不同。
+// previous 仅在登记变化且能可靠提取原程序的绝对路径时提供，不含引号或参数。
+// missing 仅在本机旧文件明确不存在时为真；网络路径、权限不足等未知状态均为假。
+struct StartupLocation {
+    bool changed = false;
+    bool missing = false;
+    std::wstring previous;
+};
+
+// 比较 Run 项快照与当前程序完整路径 current。不写注册表、不执行命令、不展开环境变量。
+// 未登记时清空诊断。损坏或超出登记长度限制的值仍可通过显式保存替换，检查本身返回 S_OK。
+// 分配失败返回 E_OUTOFMEMORY 且保留 out 原值。调用者不能把 previous 当作可执行命令。
+HRESULT InspectStartup(const StartupValue& value, std::wstring_view current, StartupLocation& out) noexcept;
+
+// 从当前程序绝对路径中提取所在目录。支持盘符、UNC 和扩展长度路径，盘符根目录保留分隔符。
+// 只做字符串处理，不访问文件系统。非法路径或分配失败时返回错误并保持 directory 不变。
+HRESULT ProgramDirectory(std::wstring_view executable, std::wstring& directory) noexcept;
+
 // 读取当前进程的完整可执行文件路径，不依赖工作目录。成功才替换 path；不截断长路径。
 // 内存分配失败返回 E_OUTOFMEMORY，其余系统错误以 HRESULT_FROM_WIN32 保留。
 HRESULT CurrentExecutablePath(std::wstring& path) noexcept;

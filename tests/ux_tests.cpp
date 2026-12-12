@@ -889,6 +889,163 @@ void TestSettingsLayout(HINSTANCE instance, HWND owner) {
           "未打开设置窗口或取消后仍应用了快捷键草稿");
 }
 
+// 使用原生设置窗口的“查看路径”按钮进入第二层模态对话框。两层分别用本线程的窗口计时器
+// 驱动，不启动外部进程，不访问用户的启动项，也不发送真实按键或复制到系统剪贴板。
+struct StartupPathProbe {
+    static constexpr UINT_PTR settingsTimer = 0x5351, detailTimer = 0x5352;
+    std::wstring current, previous;
+    bool missing = false, inspected = false;
+    std::exception_ptr failure;
+
+    // 限制客户区所在的可用矩形来模拟小屏；实际物理位置始终在测试窗口所在显示器内。
+    static void Resize(HWND dialog, UINT dpi, LONG width, LONG height) {
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof(monitor);
+        Check(GetMonitorInfoW(MonitorFromWindow(dialog, MONITOR_DEFAULTTONEAREST), &monitor) != FALSE,
+              "无法读取启动路径测试的工作区");
+        auto work = monitor.rcWork;
+        work.right = std::min(work.right, work.left + width);
+        work.bottom = std::min(work.bottom, work.top + height);
+        SendMessageW(dialog, WM_DPICHANGED, MAKELONG(dpi, dpi), reinterpret_cast<LPARAM>(&work));
+        RECT bounds{};
+        Check(GetWindowRect(dialog, &bounds) && bounds.left >= work.left && bounds.top >= work.top &&
+              bounds.right <= work.right && bounds.bottom <= work.bottom, "启动路径窗口越出小屏可用区域");
+    }
+
+    static RECT Bounds(HWND dialog, int id) {
+        const HWND child = GetDlgItem(dialog, id);
+        RECT rect{}, client{}, clipped{};
+        Check(IsWindowVisible(child) && GetWindowRect(child, &rect) && GetClientRect(dialog, &client),
+              "启动路径界面缺少控件");
+        MapWindowPoints(nullptr, dialog, reinterpret_cast<POINT*>(&rect), 2);
+        Check(IntersectRect(&clipped, &client, &rect) && EqualRect(&clipped, &rect),
+              "启动路径控件被窗口边缘裁掉");
+        return rect;
+    }
+
+    void InspectSettings(HWND dialog) const {
+        const HWND paths = GetDlgItem(dialog, IDC_STARTUP_PATHS);
+        const auto status = WindowText(GetDlgItem(dialog, IDC_STARTUP_STATUS));
+        const auto* reason = previous.empty() ? L"命令异常" : missing ? L"旧路径已失效" : L"路径已变化";
+        Check(IsDlgButtonChecked(dialog, IDC_STARTUP_ENABLE) == BST_CHECKED &&
+              IsWindowEnabled(paths) && WindowText(paths).find(L"查看路径") != std::wstring::npos &&
+              status.find(reason) != std::wstring::npos && status.find(L"保持勾选") != std::wstring::npos &&
+              status.find(L"保存") != std::wstring::npos, "未解释旧登记状态或如何改用当前程序");
+        const auto inspect = [&](UINT dpi, LONG width, LONG height, const wchar_t* file) {
+            Resize(dialog, dpi, width, height);
+            SendMessageW(dialog, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(paths), TRUE);
+            const auto hint = Bounds(dialog, IDC_STARTUP_STATUS), view = Bounds(dialog, IDC_STARTUP_PATHS);
+            const auto footer = Bounds(dialog, IDC_SHORTCUT_STATUS);
+            Check(GetFocus() == paths && hint.right <= view.left && std::max(hint.bottom, view.bottom) <= footer.top,
+                  "路径提示遮住查看按钮、落入固定底栏或键盘无法访问");
+            SaveEvidence(file, PrintClient(dialog, false, footer.top));
+        };
+        if (previous.empty()) inspect(144, 1366, 728, L"20-异常登记提示.png");
+        else {
+            inspect(96, 1024, 600, L"20-启动路径变化.png");
+            inspect(192, 640, 600, L"20-小屏启动路径变化.png");
+        }
+    }
+
+    void InspectDetails(HWND dialog) const {
+        const HWND oldPath = GetDlgItem(dialog, IDC_STARTUP_PREVIOUS);
+        const HWND now = GetDlgItem(dialog, IDC_STARTUP_CURRENT);
+        const auto inspect = [&](UINT dpi, LONG width, LONG height, const wchar_t* file) {
+            Resize(dialog, dpi, width, height);
+            const auto oldRect = Bounds(dialog, IDC_STARTUP_PREVIOUS), newRect = Bounds(dialog, IDC_STARTUP_CURRENT);
+            const auto close = Bounds(dialog, IDOK);
+            Check(oldRect.bottom <= newRect.top && newRect.bottom <= close.top &&
+                  WindowText(oldPath) == (previous.empty() ? L"无法识别原登记路径" : previous) &&
+                  WindowText(now) == current && WindowText(GetDlgItem(dialog, IDOK)) == L"关闭",
+                  "原登记和当前路径混淆、被截断、夹带启动参数或关闭按钮被遮住");
+            // 带标题栏的原生对话框在 WM_PRINT 合成子窗口时还会计入非客户区偏移，造成底部
+            // “关闭”按钮的验收图被裁掉。详情页没有滚动分组，直接请求系统只输出客户区。
+            SaveEvidence(file, PrintClient(dialog, true));
+        };
+        if (previous.empty()) inspect(144, 1366, 728, L"20-异常登记详情.png");
+        else {
+            inspect(96, 1024, 600, L"20-核对原路径和当前路径.png");
+            inspect(192, 640, 600, L"20-小屏核对路径.png");
+        }
+        // 用 Ctrl+A 验证可选中完整原文。只读样式不应妨碍选取，不实际触发 Ctrl+C。
+        for (const HWND field : {oldPath, now}) {
+            const auto style = GetWindowLongPtrW(field, GWL_STYLE);
+            Check((style & ES_READONLY) && (style & ES_MULTILINE) && IsWindowEnabled(field),
+                  "路径不是可选取、能换行的只读字段");
+            SendMessageW(dialog, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(field), TRUE);
+            SendMessageW(field, EM_SETSEL, 0, 0);
+            BYTE state[256]{};
+            state[VK_CONTROL] = 0x80;
+            Check(SetKeyboardState(state) != FALSE, "无法模拟路径全选组合键");
+            SendMessageW(field, WM_KEYDOWN, 'A', 1);
+            state[VK_CONTROL] = 0;
+            SetKeyboardState(state);
+            DWORD from{}, to{};
+            SendMessageW(field, EM_GETSEL, reinterpret_cast<WPARAM>(&from), reinterpret_cast<LPARAM>(&to));
+            Check(GetFocus() == field && !from && to == static_cast<DWORD>(GetWindowTextLengthW(field)),
+                  "Ctrl+A 未选中完整路径");
+        }
+    }
+
+    static LRESULT CALLBACK Proc(HWND owner, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) noexcept {
+        if (msg != WM_TIMER || (wp != settingsTimer && wp != detailTimer)) return DefSubclassProc(owner, msg, wp, lp);
+        const bool detail = wp == detailTimer;
+        const HWND dialog = FindWindowW(L"#32770", detail ? L"自启动路径" : L"Picolet 设置");
+        if (!dialog || !IsWindowVisible(dialog) || GetWindowThreadProcessId(dialog, nullptr) != GetCurrentThreadId())
+            return 0;
+        KillTimer(owner, wp);
+        auto& self = *reinterpret_cast<StartupPathProbe*>(data);
+        try {
+            if (detail) {
+                self.InspectDetails(dialog);
+                self.inspected = true;
+            } else {
+                self.InspectSettings(dialog);
+                Check(SetTimer(owner, detailTimer, 40, nullptr) != 0, "无法监测自启动路径详情");
+                SendDlgItemMessageW(dialog, IDC_STARTUP_PATHS, BM_CLICK, 0, 0);
+                KillTimer(owner, detailTimer);
+                if (self.failure) std::rethrow_exception(self.failure);
+                Check(self.inspected && IsWindowEnabled(dialog), "关闭路径详情后没有回到原设置窗口");
+            }
+        } catch (...) { self.failure = std::current_exception(); }
+        const int button = detail ? IDOK : IDCANCEL;
+        PostMessageW(dialog, WM_COMMAND, button, reinterpret_cast<LPARAM>(GetDlgItem(dialog, button)));
+        return 0;
+    }
+};
+
+// HKCU 已在进程入口重定向到独占的临时键。这里再指定测试专用子键，连默认 Run 子键也不用。
+// 旧地址位于本次测试临时目录的不存在的子目录中，中文和空格都必须保留，不创建伪程序。
+void TestStartupPaths(HINSTANCE instance, HWND owner, const fs::path& temporary) {
+    const StartupRegistration registration(HKEY_CURRENT_USER, L"Software\\路径核对测试\\Run");
+    for (const bool malformed : {false, true}) {
+        StartupPathProbe probe;
+        Check(CurrentExecutablePath(probe.current) == S_OK, "无法读取当前启动路径");
+        if (malformed) {
+            Check(registration.Restore({true, REG_BINARY, {0x10, 0x00, 0x7f}}) == S_OK, "无法模拟异常登记");
+        } else {
+            probe.previous = (temporary / L"旧安装位置 2025" / L"Picolet.exe").wstring();
+            Check(registration.SetEnabled(true, probe.previous) == S_OK, "无法模拟已移动的程序路径");
+        }
+        StartupValue before, after;
+        StartupLocation location;
+        Check(registration.Read(before) == S_OK && before.present &&
+              InspectStartup(before, probe.current, location) == S_OK && location.changed &&
+              location.previous == probe.previous, "无法读取隔离的旧登记");
+        probe.missing = location.missing;
+        Hotkeys hotkeys;
+        Check(SetWindowSubclass(owner, StartupPathProbe::Proc, 1, reinterpret_cast<DWORD_PTR>(&probe)) != FALSE,
+              "无法监测启动路径设置窗口");
+        const auto timer = SetTimer(owner, StartupPathProbe::settingsTimer, 40, nullptr);
+        const auto result = timer ? ShowSettingsDialog(instance, owner, hotkeys, registration) : -1;
+        KillTimer(owner, StartupPathProbe::settingsTimer);
+        RemoveWindowSubclass(owner, StartupPathProbe::Proc, 1);
+        if (probe.failure) std::rethrow_exception(probe.failure);
+        Check(result == IDCANCEL && probe.inspected && registration.Read(after) == S_OK && before == after &&
+              !hotkeys.enabled(), "查看路径或取消设置改写了原登记或启用了全局快捷键");
+    }
+}
+
 }  // namespace
 
 namespace picolet {
@@ -1218,6 +1375,7 @@ void RunWindowTests(const fs::path& temporary) {
     TestPinReader(instance);
     TestCaptureGuide(owner.get());
     TestSettingsLayout(instance, owner.get());
+    TestStartupPaths(instance, owner.get(), temporary);
     LongCaptureTestAccess::Test(instance, owner.get());
     TestPngProgress(owner.get(), temporary);
 }

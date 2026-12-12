@@ -7,7 +7,6 @@
 #include <commctrl.h>
 #include "settings_layout.h"
 
-#include <cstring>
 #include <cwchar>
 
 namespace picolet {
@@ -17,7 +16,7 @@ constexpr wchar_t kPreferencesKey[] = L"Software\\Picolet\\Preferences\\v1";
 constexpr wchar_t kPinCloseValue[] = L"PinRightClickClose";
 
 constexpr wchar_t kHint[] = L"点击按键开始录制。清除后该操作仍可用鼠标执行。";
-constexpr wchar_t kStartupHint[] = L"登录当前用户后驻留托盘。若 Windows 已禁用此项，需在“启动应用”中重新启用。";
+constexpr wchar_t kStartupHint[] = L"勾选后，Picolet 将申请在登录时启动。请在 Windows 的“启动应用”中确认是否已允许。";
 constexpr UINT kModifierKeys[]{VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU,
                               VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN};
 
@@ -43,16 +42,7 @@ public:
             self->Refresh();
             self->LoadStartup();
             self->LoadPinPreference();
-            // 由模板重新计算布局。旧系统若不提供此接口，仍通过 WM_DPICHANGED 手动适配。
-            if (const auto procedure = GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetDialogDpiChangeBehavior")) {
-                using DisableAutomaticLayout = BOOL (WINAPI*)(HWND, DWORD, DWORD);
-                DisableAutomaticLayout disable{};
-                static_assert(sizeof(disable) == sizeof(procedure));
-                std::memcpy(&disable, &procedure, sizeof(disable));
-                constexpr DWORD disableAll = 1;
-                disable(dialog, disableAll, disableAll);
-            }
-            if (!self->layout_.Initialize(dialog, self->WorkArea())) {
+            if (!self->layout_.Initialize(dialog, WorkArea(dialog))) {
                 EndDialog(dialog, -1);
                 return TRUE;
             }
@@ -71,15 +61,29 @@ public:
 
 private:
     // 使用显示器工作区排除任务栏。跨屏移动时优先使用系统建议窗口所在的显示器。
-    RECT WorkArea(const RECT* suggested = nullptr) const noexcept {
+    static RECT WorkArea(HWND dialog, const RECT* suggested = nullptr) noexcept {
         const auto monitor = suggested ? MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST)
-                                       : MonitorFromWindow(dialog_, MONITOR_DEFAULTTONEAREST);
+                                       : MonitorFromWindow(dialog, MONITOR_DEFAULTTONEAREST);
         MONITORINFO info{};
         info.cbSize = sizeof(info);
         if (GetMonitorInfoW(monitor, &info)) return info.rcWork;
         RECT work{};
-        if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) GetWindowRect(dialog_, &work);
+        if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) GetWindowRect(dialog, &work);
         return work;
+    }
+
+    // 设置页和路径详情页共享跨屏约束，防止高缩放时按钮超出当前显示器。
+    static INT_PTR DpiChanged(HWND window, SettingsLayout& layout, WPARAM wp, LPARAM lp) noexcept {
+        const auto suggested = reinterpret_cast<const RECT*>(lp);
+        if (!suggested || !HIWORD(wp)) return FALSE;
+        const auto work = WorkArea(window, suggested);
+        if (IsRectEmpty(&work)) return FALSE;
+        const LONG width = std::clamp(suggested->right - suggested->left, 1L, work.right - work.left);
+        const LONG height = std::clamp(suggested->bottom - suggested->top, 1L, work.bottom - work.top);
+        const LONG left = std::clamp(suggested->left, work.left, work.right - width);
+        const LONG top = std::clamp(suggested->top, work.top, work.bottom - height);
+        layout.Fit({left, top, left + width, top + height}, HIWORD(wp));
+        return TRUE;
     }
 
     // 先让 Tab、Shift+Tab 沿用对话框默认顺序。焦点进入被裁掉的控件时再把该行滚入视窗。
@@ -137,9 +141,81 @@ private:
         SetDlgItemTextW(dialog_, IDC_STARTUP_STATUS, message);
     }
 
+    // 原生多行只读框负责折行、滚动与复制。补齐 Ctrl+A，避免长路径只能拖选当前可见部分。
+    static LRESULT CALLBACK PathEdit(HWND window, UINT msg, WPARAM wp, LPARAM lp,
+                                     UINT_PTR id, DWORD_PTR) noexcept {
+        if ((msg == WM_KEYDOWN && wp == 'A' && CurrentModifiers() == MOD_CONTROL) ||
+            (msg == WM_CHAR && wp == 1)) {
+            SendMessageW(window, EM_SETSEL, 0, -1);
+            return 0;
+        }
+        if (msg == WM_NCDESTROY) RemoveWindowSubclass(window, PathEdit, id);
+        return DefSubclassProc(window, msg, wp, lp);
+    }
+
+    // 详情窗口借用设置草稿，在同步调用返回前销毁。只展示已可靠解析的路径，不将原登记当作
+    // 命令执行，不向用户展示无关命令参数，也不触发父窗口的保存逻辑。
+    struct PathDetails {
+        const wchar_t* previous;
+        const wchar_t* current;
+        SettingsLayout layout;
+    };
+    static INT_PTR CALLBACK PathsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        if (msg == WM_INITDIALOG) {
+            auto* paths = reinterpret_cast<PathDetails*>(lp);
+            SetWindowLongPtrW(window, DWLP_USER, lp);
+            const auto field = [&](int id, const wchar_t* value) {
+                const auto edit = GetDlgItem(window, id);
+                return edit && SetWindowSubclass(edit, PathEdit, 1, 0) && SetWindowTextW(edit, value);
+            };
+            if (!field(IDC_STARTUP_PREVIOUS, paths->previous) || !field(IDC_STARTUP_CURRENT, paths->current) ||
+                !paths->layout.Initialize(window, WorkArea(window), true)) EndDialog(window, -1);
+            return TRUE;
+        }
+        auto* paths = reinterpret_cast<PathDetails*>(GetWindowLongPtrW(window, DWLP_USER));
+        if (!paths) return FALSE;
+        if (msg == WM_DPICHANGED) return DpiChanged(window, paths->layout, wp, lp);
+        if (msg == WM_DISPLAYCHANGE || (msg == WM_SETTINGCHANGE && wp == SPI_SETWORKAREA))
+            paths->layout.Fit(WorkArea(window), GetDpiForWindow(window));
+        if (msg == WM_CLOSE || (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL))) {
+            EndDialog(window, IDCANCEL);
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    void ShowPaths() noexcept {
+        if (!startupAvailable_ || !location_.changed) return;
+        PathDetails details{location_.previous.empty() ? L"无法识别原登记路径" : location_.previous.c_str(),
+                            executable_.c_str(), {}};
+        const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(dialog_, GWLP_HINSTANCE));
+        if (DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_STARTUP_PATHS), dialog_, PathsProc,
+                            reinterpret_cast<LPARAM>(&details)) == -1) Status(L"无法显示自启动路径，请稍后重试。");
+    }
+
+    // 只有待修复的登记显示查看入口。取消勾选时明确说明保存会移除登记，不再暗示会更新路径。
+    void StartupHint() const noexcept {
+        const wchar_t* hint = kStartupHint;
+        if (location_.changed) {
+            if (IsDlgButtonChecked(dialog_, IDC_STARTUP_ENABLE) != BST_CHECKED)
+                hint = L"保存后将移除自启动登记。取消设置可保留原登记。";
+            else if (location_.missing)
+                hint = L"自启动旧路径已失效。保持勾选并保存，即可改用当前程序。";
+            else if (location_.previous.empty())
+                hint = L"自启动命令异常。保持勾选并保存，即可改用当前程序。";
+            else if (location_.previous == executable_)
+                hint = L"自启动命令已变化。保持勾选并保存，即可更新登记。";
+            else
+                hint = L"自启动路径已变化。保持勾选并保存，即可改用当前程序。";
+        }
+        SetDlgItemTextW(dialog_, IDC_STARTUP_STATUS, hint);
+    }
+
     // 读取只影响草稿；无法读取时禁止修改启动项，快捷键区域仍保持可用。
     void LoadStartup() noexcept {
         startupAvailable_ = false;
+        location_ = {};
+        layout_.StartupDetails(false);
         StartupValue value;
         const HRESULT read = registration_.Read(value);
         if (FAILED(read)) {
@@ -154,18 +230,17 @@ private:
             StartupError(L"无法获取程序路径，仍可修改快捷键。", path);
             return;
         }
+        const auto inspected = InspectStartup(value, executable_, location_);
+        if (FAILED(inspected)) {
+            EnableWindow(GetDlgItem(dialog_, IDC_STARTUP_ENABLE), FALSE);
+            StartupError(L"无法核对自启动路径，仍可修改快捷键。", inspected);
+            return;
+        }
         startupAvailable_ = true;
         startupInitiallyEnabled_ = value.present;
-        startupPathChanged_ = false;
-        if (value.present) {
-            std::wstring expected;
-            const HRESULT built = BuildStartupCommand(executable_, expected);
-            const auto byteCount = (expected.size() + 1) * sizeof(wchar_t);
-            startupPathChanged_ = FAILED(built) || value.type != REG_SZ || value.bytes.size() != byteCount ||
-                std::memcmp(value.bytes.data(), expected.c_str(), byteCount) != 0;
-        }
         EnableWindow(GetDlgItem(dialog_, IDC_STARTUP_ENABLE), TRUE);
-        SetDlgItemTextW(dialog_, IDC_STARTUP_STATUS, kStartupHint);
+        layout_.StartupDetails(location_.changed);
+        StartupHint();
     }
 
     void ShowBinding(std::size_t index, Hotkey binding) const noexcept {
@@ -290,7 +365,7 @@ private:
         const bool selected = IsDlgButtonChecked(dialog_, IDC_STARTUP_ENABLE) == BST_CHECKED;
         // 没改开关且路径一致时不再访问启动项，避免它的后续读取故障阻碍独立保存快捷键。
         // 保持勾选但路径变化仍视为待保存，支持用户移动程序后显式更新登记位置。
-        const auto enabled = startupAvailable_ && (selected != startupInitiallyEnabled_ || (selected && startupPathChanged_))
+        const auto enabled = startupAvailable_ && (selected != startupInitiallyEnabled_ || (selected && location_.changed))
             ? std::optional<bool>(selected) : std::nullopt;
         const bool pinClose = IsDlgButtonChecked(dialog_, IDC_PIN_RIGHT_CLOSE) == BST_CHECKED;
         const auto committed = CommitSettings(registration_, enabled, executable_, hotkeys_.bindings(), draft_,
@@ -301,7 +376,10 @@ private:
             return;
         }
         if (FAILED(committed.startup)) {
-            StartupError(L"自启动保存失败，快捷键未更改，请重试。", committed.startup);
+            StartupError(committed.startup == HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE)
+                ? L"自启动路径过长，请将程序移至较短路径后重试。"
+                : L"自启动保存失败，快捷键未更改，请重试。", committed.startup);
+            layout_.Reveal(GetDlgItem(dialog_, IDC_STARTUP_STATUS));
             return;
         }
         if (FAILED(committed.rollback)) {
@@ -345,24 +423,11 @@ private:
         case WM_VSCROLL:
             layout_.Scroll(LOWORD(wparam));
             return TRUE;
-        case WM_DPICHANGED: {
-            const auto suggested = reinterpret_cast<const RECT*>(lparam);
-            if (!suggested || !HIWORD(wparam)) return FALSE;
-            const auto work = WorkArea(suggested);
-            // 跨屏时建议矩形可能只有很小一段落在目标屏内，平移而非按交集挤压按钮。
-            const LONG width = std::clamp(suggested->right - suggested->left, 1L, work.right - work.left);
-            const LONG height = std::clamp(suggested->bottom - suggested->top, 1L, work.bottom - work.top);
-            const LONG left = std::clamp(suggested->left, work.left, work.right - width);
-            const LONG top = std::clamp(suggested->top, work.top, work.bottom - height);
-            const RECT bounds{left, top, left + width, top + height};
-            layout_.Fit(bounds, HIWORD(wparam));
-            layout_.Reveal(GetFocus());
-            return TRUE;
-        }
+        case WM_DPICHANGED: return DpiChanged(dialog_, layout_, wparam, lparam);
         case WM_DISPLAYCHANGE:
         case WM_SETTINGCHANGE:
             if (msg == WM_DISPLAYCHANGE || wparam == SPI_SETWORKAREA) {
-                layout_.Fit(WorkArea(), GetDpiForWindow(dialog_));
+                layout_.Fit(WorkArea(dialog_), GetDpiForWindow(dialog_));
                 layout_.Reveal(GetFocus());
             }
             return FALSE;
@@ -396,7 +461,11 @@ private:
                 Status(L"已恢复快捷键默认值。点击保存后生效。");
             } else if (id == IDC_STARTUP_ENABLE) {
                 StopRecording(false);
+                if (startupAvailable_) StartupHint();
                 Status(L"已修改自启动选项。点击保存后生效。");
+            } else if (id == IDC_STARTUP_PATHS) {
+                StopRecording(false);
+                ShowPaths();
             } else if (id == IDC_PIN_RIGHT_CLOSE) {
                 StopRecording(false);
                 Status(IsDlgButtonChecked(dialog_, id) == BST_CHECKED
@@ -423,7 +492,7 @@ private:
     std::wstring executable_;
     bool startupAvailable_ = false;
     bool startupInitiallyEnabled_ = false;
-    bool startupPathChanged_ = false;
+    StartupLocation location_;
     bool pinCloseInitially_ = false;
     HWND dialog_ = nullptr;
     std::size_t recording_ = kShortcutCount;
