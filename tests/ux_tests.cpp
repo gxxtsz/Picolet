@@ -546,6 +546,68 @@ struct LongCaptureTestAccess {
         return sample;
     }
 
+    // 从已在自动滚动的状态开始，只验证暂停流程。target_ 始终为空，不安装输入钩子，
+    // 不调用真实的开始操作，也不读取或改动输入桌面的指针位置。
+    static void TestPause(LongCaptureSession& session) {
+        constexpr UINT pause = WM_APP + 21;
+        const HWND window = session.window();
+        const auto buttonHas = [&](const wchar_t* text) {
+            return WindowText(session.autoButton_).find(text) != std::wstring::npos;
+        };
+        const auto paused = [&] {
+            return !session.automatic_ && !session.pendingAuto_ && !session.pending_ && !session.finishing_;
+        };
+        const auto hint = [&] { return std::wstring_view(session.status_).find(L"空格") != std::wstring_view::npos; };
+        session.area_ = {280, 12, 920, 492};
+        session.automatic_ = session.pendingAuto_ = true;
+        MSLLHOOKSTRUCT move{};
+        move.pt = {400, 200};
+        MSG message{};
+        Check(!session.FilterMouse(WM_MOUSEMOVE, move, nullptr, 0) &&
+              !PeekMessageW(&message, window, pause, pause, PM_REMOVE), "选区内部移动误暂停了自动滚动");
+        move.pt = {120, 200};
+        Check(!session.FilterMouse(WM_MOUSEMOVE, move, nullptr, 0) &&
+              PeekMessageW(&message, window, pause, pause, PM_REMOVE), "移出选区未投递暂停消息");
+        DispatchMessageW(&message);
+        Check(paused() && buttonHas(L"保持暂停") && hint(), "移向按钮后没有先暂停或缺少空格恢复提示");
+        SaveEvidence(L"11-长截图-移出保持暂停.png", PrintClient(window));
+        // 用户向暂停按钮移动的过程中已经暂停。第一次单击应只确认暂停，不能把指针拉回选区。
+        const auto lastAuto = session.lastAuto_;
+        SendMessageW(session.autoButton_, BM_CLICK, 0, 0);
+        Check(paused() && session.lastAuto_ == lastAuto && buttonHas(L"继续滚动") && hint(),
+              "首次单击错误地重启自动滚动，或未说明空格恢复方式");
+        SaveEvidence(L"11-长截图-确认暂停.png", PrintClient(window));
+
+        // 手动滚动解除上次的暂停提示。模拟下一轮自动滚动时，上轮积压的移出消息应被忽略。
+        session.HandleManualWheel(-WHEEL_DELTA);
+        ++session.autoGeneration_;
+        session.automatic_ = session.pendingAuto_ = true;
+        DispatchMessageW(&message);
+        Check(session.automatic_ && session.pendingAuto_, "前一轮指针移出消息错误地暂停了新一轮自动滚动");
+
+        // 再模拟一次运行中按住空格的操作。只派发第一次按下所产生的消息，
+        // 重复按下即使误投递也不能执行，否则会真的走到重新启动分支。
+        const auto takePause = [&](MSG& event) {
+            return PeekMessageW(&event, window, pause, pause, PM_REMOVE) ||
+                   PeekMessageW(&event, window, WM_COMMAND, WM_COMMAND, PM_REMOVE);
+        };
+        Check(session.FilterKey(WM_KEYDOWN, {0, VK_SPACE}, true) &&
+              session.FilterKey(WM_KEYDOWN, {0, VK_SPACE}, true) && takePause(message) &&
+              (message.message == pause || LOWORD(message.wParam) == GetDlgCtrlID(session.autoButton_)),
+              "空格按下未被拦截或未发送暂停操作");
+        DispatchMessageW(&message);
+        Check(paused() && session.FilterKey(WM_KEYUP, {0, VK_SPACE}, true) && !session.held_[VK_SPACE] &&
+              !takePause(message) && buttonHas(L"继续滚动") && hint(), "按住空格重复触发，或抬起后未正确显示暂停状态");
+
+        // 空格已绑定为取消时，继续提示空格恢复会导致用户丢失长图。
+        session.cancelKey_ = {0, VK_SPACE};
+        session.automatic_ = true;
+        session.FilterMouse(WM_MOUSEMOVE, move, nullptr, 0);
+        Check(PeekMessageW(&message, window, pause, pause, PM_REMOVE) != FALSE, "自定义取消键后移出选区未暂停");
+        DispatchMessageW(&message);
+        Check(paused() && buttonHas(L"保持暂停") && !hint() && !buttonHas(L"空格"), "空格用作取消时仍提示空格恢复");
+    }
+
     static void Test(HINSTANCE instance, HWND owner) {
         constexpr int automatic = 6003, finish = 6004, cancel = 6005, keep = 6006, resume = 6007;
         const auto original = Sample();
@@ -555,6 +617,11 @@ struct LongCaptureTestAccess {
             ShowWindow(panel.window(), SW_SHOWNOACTIVATE);
             panel.ReviewSnapshot(original);
         };
+        {
+            LongCaptureSession running;
+            open(running);
+            TestPause(running);
+        }
         const auto checkWarning = [&](LongCaptureSession& panel, bool recoverable, const wchar_t* file) {
             const HWND window = panel.window();
             const auto button = [window](int id) { return GetDlgItem(window, id); };

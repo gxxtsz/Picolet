@@ -71,12 +71,19 @@ private:
     bool ForwardWheel(POINT point, SHORT delta) noexcept;
     // Chromium 在处理滚轮时重新命中屏幕坐标。同步派发期间只开放滚轮坐标处的一个像素，派发结束后恢复输入区。
     HRESULT DispatchChromiumWheel(POINT point, SHORT delta) noexcept;
-    void ToggleAutomatic() noexcept;
+    // 空格是明确的切换命令。鼠标移出选区触发安全暂停后，首次点击原暂停按钮只确认暂停，
+    // 防止光标移向面板的过程中按钮反转为启动命令。不会因此移动光标或发送滚轮。
+    void ToggleAutomatic(bool keyboard = false) noexcept;
+    // 用户把空格设置成取消时尊重该绑定，面板不再把它提示为启动键。
+    bool SpaceToggles() const noexcept { return cancelKey_ != Hotkey{0, VK_SPACE}; }
+    void PauseForPointer() noexcept;
     // 从手动滚轮与已确认画面中选取时间最近的方向，也支持只产生画面位移的触摸板。
     ScrollDirection RecentDirection() const noexcept;
     // 等待当前滚轮指令的采集反馈，初次方向未知且连续无位移时尝试向上，已确定方向后到边界即暂停。
     void CheckAutomaticResponse(ULONGLONG now) noexcept;
-    void Pause(const wchar_t* status) noexcept;
+    enum class PauseCause { Other, Manual, Pointer };
+    // 清除待发滚动和反馈等待状态。cause 决定下一次按钮动作，不依赖面板上的文字。
+    void Pause(const wchar_t* status, PauseCause cause = PauseCause::Other) noexcept;
     // 回车和普通完成只能提交完整结果。acceptPartial 仅由“仅保留已截部分”按钮传入 true。
     void PostAction(ScrollAction action, bool acceptPartial = false) noexcept;
     void PublishAction(ScrollAction action) noexcept;
@@ -115,6 +122,8 @@ private:
     std::uint64_t commandMotion_ = 0, commandProcessed_ = 0;
     int still_ = 0;
     bool automatic_ = false, pendingAuto_ = false, pending_ = false;
+    PauseCause pauseCause_ = PauseCause::Other;
+    LPARAM autoGeneration_ = 0;  // 异步暂停消息只对发出它的那轮自动滚动有效。
     bool blocked_ = false, excluded_ = false;
     bool finishing_ = false;
     bool reviewing_ = false, partial_ = false;

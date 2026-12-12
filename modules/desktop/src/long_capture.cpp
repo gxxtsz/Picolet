@@ -110,6 +110,7 @@ HRESULT LongCaptureSession::Open(HINSTANCE instance, HWND owner, RECT area, cons
     wchar_t targetClass[64]{};
     GetClassNameW(target_, targetClass, static_cast<int>(std::size(targetClass)));
     chromiumTarget_ = std::wstring_view(targetClass).starts_with(L"Chrome_WidgetWin_");
+    pauseCause_ = PauseCause::Other;
     automatic_ = pendingAuto_ = pending_ = blocked_ = finishing_ = false;
     wheelDirection_ = ScrollDirection::Unknown;
     lastWheelAt_ = 0;
@@ -187,7 +188,7 @@ HRESULT LongCaptureSession::CreatePanel(HINSTANCE instance, RECT bounds) noexcep
         if (control && font_) SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font_.get()), FALSE);
         return control;
     };
-    autoButton_ = button(L"自动滚动", Automatic);
+    autoButton_ = button(SpaceToggles() ? L"自动滚动（空格）" : L"自动滚动", Automatic);
     finishButton_ = button(L"完成", FinishCapture);
     cancelButton_ = button(L"取消", CancelCapture);
     keepButton_ = button(L"仅保留已截部分", KeepPartial);
@@ -336,7 +337,7 @@ LRESULT CALLBACK LongCaptureSession::KeyboardHook(int code, WPARAM message, LPAR
 bool LongCaptureSession::FilterMouse(WPARAM message, const MSLLHOOKSTRUCT& event, HWND hitWindow, UINT modifiers) noexcept {
     const bool inside = PtInRect(&area_, event.pt) != FALSE;
     if (message == WM_MOUSEMOVE) {
-        if (automatic_ && !inside) PostMessageW(panel_, kPause, 0, 0);
+        if (automatic_ && !inside) PostMessageW(panel_, kPause, 1, autoGeneration_);
         return false;
     }
     const bool overTarget = inside && hitWindow && (hitWindow == inputWindow_ || hitWindow == target_);
@@ -348,7 +349,7 @@ bool LongCaptureSession::FilterMouse(WPARAM message, const MSLLHOOKSTRUCT& event
                 PostMessageW(panel_, kControl, static_cast<WPARAM>(ScrollAction::Cancel), 0);
             return true;
         }
-        if (automatic_ && hitWindow != panel_) PostMessageW(panel_, kPause, 0, 0);
+        if (automatic_ && hitWindow != panel_) PostMessageW(panel_, kPause, 0, autoGeneration_);
         held_[button.key] = overTarget;
         return overTarget;
     }
@@ -384,7 +385,7 @@ bool LongCaptureSession::FilterKey(WPARAM message, Hotkey key, bool targetForegr
         held = true;
         return true;
     }
-    if (automatic_) PostMessageW(panel_, kPause, 0, 0);
+    if (automatic_) PostMessageW(panel_, kPause, 0, autoGeneration_);
     if (IsSystemKey(key)) return false;
     held = true;
     return true;
@@ -410,7 +411,10 @@ LRESULT LongCaptureSession::Handle(UINT message, WPARAM wparam, LPARAM lparam) n
     case WM_CLOSE: PostAction(ScrollAction::Cancel); return 0;
     case kControl: PostAction(static_cast<ScrollAction>(wparam)); return 0;
     case kPause:
-        if (!finishing_ && !reviewing_) Pause(L"自动滚动已暂停，可手动滚动或继续。");
+        if (!finishing_ && !reviewing_ && automatic_ && lparam == autoGeneration_) {
+            if (wparam) PauseForPointer();
+            else Pause(L"自动滚动已暂停，可手动滚动或继续。");
+        }
         return 0;
     case kInput: {
         const auto delta = static_cast<SHORT>(LOWORD(wparam));
@@ -422,7 +426,7 @@ LRESULT LongCaptureSession::Handle(UINT message, WPARAM wparam, LPARAM lparam) n
     case WM_COMMAND:
         if (pending_ || (finishing_ && LOWORD(wparam) != CancelCapture)) return 0;
         switch (LOWORD(wparam)) {
-        case Automatic: if (!reviewing_) ToggleAutomatic(); break;
+        case Automatic: if (!reviewing_) ToggleAutomatic(!lparam); break;
         case FinishCapture: PostAction(ScrollAction::Finish); break;
         case KeepPartial: PostAction(ScrollAction::Finish, true); break;
         case ContinueCaptureCommand: ContinueCapture(); break;
@@ -435,7 +439,7 @@ LRESULT LongCaptureSession::Handle(UINT message, WPARAM wparam, LPARAM lparam) n
 
 void LongCaptureSession::HandleManualWheel(SHORT delta) noexcept {
     if (pending_ || finishing_ || !delta) return;
-    if (automatic_) Pause(L"已切换为手动滚动。");
+    if (automatic_ || pauseCause_ != PauseCause::Other) Pause(L"已切换为手动滚动。");
     wheelDirection_ = delta > 0 ? ScrollDirection::Up : ScrollDirection::Down;
     lastWheelAt_ = GetTickCount64();
     pipeline_.SetDirection(wheelDirection_);
@@ -492,17 +496,28 @@ HRESULT LongCaptureSession::DispatchChromiumWheel(POINT point, SHORT delta) noex
     return result;
 }
 
-void LongCaptureSession::ToggleAutomatic() noexcept {
-    if (automatic_) { Pause(L"已暂停，可手动滚动或继续。"); return; }
+void LongCaptureSession::PauseForPointer() noexcept {
+    Pause(SpaceToggles() ? L"鼠标移出，已暂停。点击保持暂停，或按空格继续。"
+                         : L"鼠标移出，已暂停。点击保持暂停，再次点击可继续。", PauseCause::Pointer);
+}
+
+void LongCaptureSession::ToggleAutomatic(bool keyboard) noexcept {
+    if (automatic_ || (!keyboard && pauseCause_ == PauseCause::Pointer)) {
+        Pause(SpaceToggles() ? L"已暂停。手动滚动或按空格继续。" : L"已暂停，可手动滚动或点击继续。",
+              PauseCause::Manual);
+        return;
+    }
     if (blocked_) return;
     SetForegroundWindow(target_);
     if (!TargetForeground()) { Pause(L"请先激活原窗口，再开始自动滚动。"); return; }
     SetCursorPos((area_.left + area_.right) / 2, (area_.top + area_.bottom) / 2);
+    ++autoGeneration_;
+    pauseCause_ = PauseCause::Other;
     automatic_ = true;
     autoDirection_ = ScrollDirection::Unknown;
     still_ = 0;
     lastAuto_ = GetTickCount64();
-    SetWindowTextW(autoButton_, L"暂停滚动");
+    SetWindowTextW(autoButton_, SpaceToggles() ? L"暂停滚动（空格）" : L"暂停滚动");
     Status(L"正在自动滚动；鼠标移出选区即暂停。");
 }
 
@@ -538,10 +553,16 @@ void LongCaptureSession::CheckAutomaticResponse(ULONGLONG now) noexcept {
     }
 }
 
-void LongCaptureSession::Pause(const wchar_t* status) noexcept {
-    const bool wasAutomatic = automatic_;
+void LongCaptureSession::Pause(const wchar_t* status, PauseCause cause) noexcept {
+    const bool changed = automatic_ || pauseCause_ != cause;
     automatic_ = pendingAuto_ = false;
-    if (autoButton_ && wasAutomatic) SetWindowTextW(autoButton_, L"自动滚动");
+    pauseCause_ = cause;
+    if (autoButton_ && changed) {
+        const wchar_t* label = SpaceToggles() ? L"自动滚动（空格）" : L"自动滚动";
+        if (cause == PauseCause::Pointer) label = L"保持暂停";
+        if (cause == PauseCause::Manual) label = SpaceToggles() ? L"继续滚动（空格）" : L"继续滚动";
+        SetWindowTextW(autoButton_, label);
+    }
     Status(status);
 }
 
@@ -642,7 +663,8 @@ void LongCaptureSession::Tick() noexcept {
         return;
     }
     POINT cursor{}; GetCursorPos(&cursor);
-    if (automatic_ && !PtInRect(&area_, cursor)) Pause(L"鼠标已移出选区，自动滚动已暂停。");
+    if (automatic_ && !PtInRect(&area_, cursor)) PauseForPointer();
+    if (pauseCause_ != PauseCause::Other) return;
     if (snapshot_.stitchStatus == StitchStatus::Calibrating) Status(L"正在识别固定区域，请继续滚动。");
     else if (oldStitch == StitchStatus::Calibrating || snapshot_.stats.motion != oldMotion) {
         Status(automatic_ ? L"正在自动滚动并连续拼接，可随时暂停。" : L"已拼接，可继续快速向上或向下滚动。");
