@@ -120,6 +120,9 @@ public:
     // 以当前主栏位置加上客户区物理像素增量，下一次 Layout 将其限制在工作区内。
     // 临时隐藏或切换标注工具保留手动位置，Close 清除。文档工具栏始终固定在顶部。
     void MoveBy(POINT delta) noexcept;
+    // 拖动时将按钮和滑块并入父窗口的离屏画面，不单独移动原生子窗口。
+    // 仅在取得鼠标捕获后启用。松手或取消时关闭，并立即调用 Layout 恢复可交互控件。
+    void SetDragging(bool dragging) noexcept;
     // 检查客户区中的候选输入框是否盖住可操作的面板和提示，供文字编辑浮窗避让。
     bool Overlaps(const RECT& box) const noexcept;
 
@@ -161,7 +164,10 @@ private:
     static constexpr auto kCount = static_cast<std::size_t>(ToolbarButton::Count);
     static LRESULT CALLBACK ButtonProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
                                        UINT_PTR id, DWORD_PTR data) noexcept;
-    void InvalidateSurfaces() const noexcept;
+    // 使面板和圆角外沿失效。拖动时固定标签由布局方法单独更新，避免其扩大重绘范围。
+    void InvalidateSurfaces(bool barsOnly = false) const noexcept;
+    // 按当前布局绘制暂时隐藏的工具栏子控件。复用控件自身的绘制逻辑和滑块位置。
+    void PaintDragControls(HDC dc) const noexcept;
     // 同步“更多”菜单与系统悬停提示的动态文案。原生提示控件可能复制字符串，更新缓冲后
     // 还须通知它刷新。相同文本跳过通知，避免鼠标移动期间反复重启提示计时。
     void UpdateTip(ToolbarButton button, const wchar_t* text) noexcept;
@@ -194,7 +200,7 @@ private:
     wchar_t statusText_[128]{};
     int value_ = 4;
     int dimensionWidth_ = 0;
-    bool layoutValid_ = false;
+    bool layoutValid_ = false, dragging_ = false;
     ToolbarArea lastWork_{}, lastLabelScreen_{};
     RECT lastSelection_{};
     std::array<RECT, kCount> controlBounds_{};

@@ -87,17 +87,9 @@ public:
         GdiFlush();
     }
     std::uint32_t Pixel(int x, int y) const { return pixels_[static_cast<std::size_t>(y) * width_ + x] & 0xffffff; }
-    // 仅在显式指定验收目录时导出模拟画面。调用方先通过生产绘制入口画好客户区，
-    // 这里只补绘子控件，不从实际桌面取像素。GDI 不保证 Alpha 的值，输出统一补为不透明。
-    void SaveEvidence(HWND window, const wchar_t* name) const {
-        const DWORD length = GetEnvironmentVariableW(L"PICOLET_QA_DIR", nullptr, 0);
-        if (!length) return;
-        std::wstring directory(length, L'\0');
-        const DWORD read = GetEnvironmentVariableW(L"PICOLET_QA_DIR", directory.data(), length);
-        Check(read && read < length, "读取绘制验收目录失败");
-        directory.resize(read);
-        std::filesystem::create_directories(directory);
-        const auto path = std::filesystem::path(directory) / name;
+    // 只在子控件的当前位置绘制，不擦除它原先覆盖的内容。拖动测试会保留上一帧的位图，
+    // 因而旧位置如果没有收到父窗口的重绘，按钮、滑块或文本就会像在屏幕上一样留下来。
+    void DrawChildren(HWND window) const {
         // 父窗口采用 WS_CLIPCHILDREN，仅向它发送 PRF_CHILDREN 会漏掉编辑框和自绘按钮。
         // 按真实 Z 序从底到顶逐个打印子窗口，再将它们放回客户区内的实际位置。
         const HWND first = GetWindow(window, GW_CHILD);
@@ -135,6 +127,19 @@ public:
             Check(BitBlt(dc(), rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
                          control.dc(), 0, 0, SRCCOPY) != FALSE, "无法合成窗口子控件");
         }
+    }
+    // 仅在显式指定验收目录时导出模拟画面。传入空句柄表示调用方已经合成当前帧，
+    // 不要再补画子控件，以免把等待重绘时捕获的残影覆盖掉。整个过程不读取实际桌面。
+    void SaveEvidence(HWND window, const wchar_t* name) const {
+        const DWORD length = GetEnvironmentVariableW(L"PICOLET_QA_DIR", nullptr, 0);
+        if (!length) return;
+        std::wstring directory(length, L'\0');
+        const DWORD read = GetEnvironmentVariableW(L"PICOLET_QA_DIR", directory.data(), length);
+        Check(read && read < length, "读取绘制验收目录失败");
+        directory.resize(read);
+        std::filesystem::create_directories(directory);
+        const auto path = std::filesystem::path(directory) / name;
+        if (window) DrawChildren(window);
         Image image;
         Check(GdiFlush() && image.Resize(width_, height_) == S_OK, "无法生成编辑验收画面");
         std::transform(pixels_, pixels_ + image.pixels().size(), image.pixels().begin(),
@@ -1112,6 +1117,182 @@ struct PaintTestAccess {
         editor.shortcuts_[ShortcutIndex(Shortcut::Undo)] = {0, VK_F4};
         Check(editor.HandleKey(toggle) && visible(ToolbarButton::Copy) && editor.history_.can_redo(),
               "F4 覆盖了用户自定义的快捷键");
+    }
+
+    // 工具栏拖动中可能同步重绘。等 UpdateDrag 返回后才读更新区会漏掉已被 BeginPaint
+    // 消费的部分，因此在真实 WM_PAINT 之前记录更新区，将同一绘制入口提交到保留上一帧
+    // 内容的 DIB。这里不主动使任何区域失效，也不截断系统的窗口过程。
+    struct ToolbarPaintProbe {
+        SelectionOverlay& editor;
+        Surface& screen;
+        PaintBuffer buffer;
+        std::exception_ptr failure;
+
+        void Paint(HWND window) {
+            Region dirty(CreateRectRgn(0, 0, 0, 0));
+            Check(dirty && GetUpdateRgn(window, dirty.get(), FALSE) != ERROR, "无法取得工具栏实际更新区");
+            RECT box{};
+            if (GetRgnBox(dirty.get(), &box) == NULLREGION) return;
+            const auto dc = screen.dc();
+            const int saved = SaveDC(dc);
+            Check(saved && SelectClipRgn(dc, dirty.get()) != ERROR, "无法设置工具栏重绘裁剪区");
+            // BeginPaint 的目的 DC 会裁掉当前子控件，旧控件移开后留下的位置应由父窗补齐。
+            if (GetWindowLongPtrW(window, GWL_STYLE) & WS_CLIPCHILDREN) {
+                for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+                    RECT rect{};
+                    if (!IsWindowVisible(child) || !GetWindowRect(child, &rect)) continue;
+                    MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&rect), 2);
+                    ExcludeClipRect(dc, rect.left, rect.top, rect.right, rect.bottom);
+                }
+            }
+            {
+                BufferedPaint paint(buffer, dc, box);
+                editor.PaintSelection(paint.dc());
+            }
+            RestoreDC(dc, saved);
+        }
+
+        static LRESULT CALLBACK Proc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) noexcept {
+            auto& self = *reinterpret_cast<ToolbarPaintProbe*>(data);
+            if (msg == WM_PAINT && !self.failure) {
+                try { self.Paint(window); }
+                catch (...) { self.failure = std::current_exception(); }
+            }
+            if (msg == WM_NCDESTROY) RemoveWindowSubclass(window, Proc, id);
+            return DefSubclassProc(window, msg, wp, lp);
+        }
+    };
+
+    // 每次移动均在鼠标处理返回时和系统清空已有重绘请求后各核对一遍。第一遍捕获快速移动
+    // 中露出的旧底板，第二遍捕获松手仍未消失的边缘、按钮、调色板、数值和尺寸提示。
+    // 只把当前可见的原生子窗口绘制到新位置，旧位置一直保留，直至生产代码真正发起重绘。
+    static void TestToolbarDragPaint(HINSTANCE instance) {
+        const UniqueHandle<HWND, DestroyWindow> owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"拖影测试",
+            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
+        DesktopFrame frame;
+        frame.bounds = {0, 0, 1366, 728};
+        Check(owner && frame.image.Resize(1366, 728) == S_OK, "无法创建工具栏拖影测试场景");
+        for (int y = 0; y < 728; ++y) {
+            auto* row = frame.image.pixels().data() + y * 1366;
+            std::fill_n(row, 1366, y < 116 ? 0xff244f70u : y % 48 < 2 ? 0xffadc5d9u : 0xffe7eff6u);
+            if (y > 135 && y % 48 >= 18 && y % 48 < 29)
+                std::fill_n(row + 82, 320 + (y / 48) % 4 * 136, 0xff91adc5u);
+        }
+        enum class Scene { Palette, Selection, Hover };
+        bool immediateError = false, settledError = false;
+        for (const auto scene : {Scene::Palette, Scene::Selection, Scene::Hover}) {
+            SelectionOverlay editor;
+            Surface screen(1366, 728), reference(1366, 728), before(1366, 728);
+            ToolbarPaintProbe probe{editor, screen, {}, {}};
+            struct CloseEditor {
+                SelectionOverlay& overlay;
+                ~CloseEditor() { overlay.Close(); }
+            } cleanup{editor};
+            Check(editor.Open(instance, owner.get(), frame, {640, 312}, DefaultShortcuts()) == S_OK,
+                  "无法打开工具栏拖影测试窗口");
+            auto& bar = editor.toolbar_;
+            const bool palette = scene == Scene::Palette, hover = scene == Scene::Hover;
+            const RECT selection{180, 180, 1120, 460};
+            if (hover) editor.hoverWindow_ = {32, 8, 1310, 636};
+            else editor.ChooseArea(selection);
+            if (palette) {
+                editor.PressButton(ToolbarButton::Pen);
+                editor.PressButton(ToolbarButton::Color);
+                editor.Status(L"已复制 HEX 色值");
+                Check(!IsRectEmpty(&bar.palette_) && !IsRectEmpty(&bar.options_) && !IsRectEmpty(&bar.status_) &&
+                      !IsRectEmpty(&bar.sizeLabel_), "拖动测试缺少参数、色板、文字或状态标签");
+            }
+            const auto flush = [&] {
+                Check(RedrawWindow(editor.window_, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN) != FALSE,
+                      "无法处理工具栏已有重绘请求");
+            };
+            flush();
+            editor.PaintSelection(screen.dc());
+            screen.DrawChildren(editor.window_);
+            const auto controls = bar.controlBounds_;
+            if (palette) {
+                Check(BitBlt(before.dc(), 0, 0, 1366, 728, screen.dc(), 0, 0, SRCCOPY), "无法保存拖动前的按钮图标");
+                screen.SaveEvidence(nullptr, L"26-拖动前.png");
+            }
+            Check(SetWindowSubclass(editor.window_, ToolbarPaintProbe::Proc, 1, reinterpret_cast<DWORD_PTR>(&probe)),
+                  "无法监测工具栏拖动重绘");
+            const auto initial = bar.main_, label = bar.dimension_;
+            const POINT start{(bar.grip_.left + bar.grip_.right) / 2, (bar.grip_.top + bar.grip_.bottom) / 2};
+            const auto copy = bar.controls_[static_cast<std::size_t>(ToolbarButton::Copy)];
+            // 即使父窗重绘和完整参考都漏掉按钮，也不能把空底板判为正确。将新位置的关键
+            // 图标与拖动前真实子控件的非底色像素比较，允许系统文字抗锯齿在边缘略有变化。
+            const auto verifyIcons = [&] {
+                const auto surface = bar.colors_.surface;
+                const auto background = RGB(GetBValue(surface), GetGValue(surface), GetRValue(surface));
+                for (const auto button : {ToolbarButton::Cancel, ToolbarButton::Copy, ToolbarButton::Blue, ToolbarButton::Size}) {
+                    const auto index = static_cast<std::size_t>(button);
+                    const auto old = controls[index], now = bar.controlBounds_[index];
+                    Check(!IsRectEmpty(&old) && now.right - now.left == old.right - old.left &&
+                          now.bottom - now.top == old.bottom - old.top, "拖动时按钮或色板丢失");
+                    int ink = 0, matching = 0;
+                    for (LONG y = old.top; y < old.bottom; ++y) {
+                        for (LONG x = old.left; x < old.right; ++x) {
+                            const auto pixel = before.Pixel(x, y);
+                            if (pixel == background) continue;
+                            ++ink;
+                            if (screen.Pixel(now.left + x - old.left, now.top + y - old.top) == pixel) ++matching;
+                        }
+                    }
+                    Check(ink > 10 && matching * 2 >= ink, "拖动中的关闭图标、复制按钮、色块或笔宽滑块没有随栏显示");
+                }
+            };
+            const auto verify = [&](bool settled, const wchar_t* file) {
+                if (probe.failure) std::rethrow_exception(probe.failure);
+                screen.DrawChildren(editor.window_);
+                editor.PaintSelection(reference.dc());
+                reference.DrawChildren(editor.window_);
+                Check(GdiFlush() != FALSE, "无法同步工具栏拖动绘制");
+                if (file) screen.SaveEvidence(nullptr, file);
+                if (palette && settled) verifyIcons();
+                bool& failed = settled ? settledError : immediateError;
+                if (failed) return;
+                for (int y = 0; y < 728; ++y) {
+                    for (int x = 0; x < 1366; ++x) {
+                        if (screen.Pixel(x, y) == reference.Pixel(x, y)) continue;
+                        std::cerr << (settled ? "重绘后" : "拖动中") << "工具栏残影，场景 " << static_cast<int>(scene)
+                                  << "，首个差异像素 " << x << ',' << y << '\n';
+                        screen.SaveEvidence(nullptr, settled ? L"26-异常-重绘后残影.png" : L"26-异常-拖动残影.png");
+                        reference.SaveEvidence(nullptr, settled ? L"26-参考-重绘后.png" : L"26-参考-拖动中.png");
+                        failed = true;
+                        return;
+                    }
+                }
+            };
+            editor.BeginDrag(start);
+            Check(editor.drag_ == SelectionOverlay::Drag::Toolbar && GetCapture() == editor.window_,
+                  "未从真实工具栏拖柄开始拖动");
+            // 先跨越选区边缘，再以数个相邻位置擦过尺寸标签和抓手。既覆盖整体错位，
+            // 也覆盖相邻两帧高度重叠、只露出一两行旧像素的情形。
+            const auto move = [&](LONG x, LONG y, const wchar_t* file = nullptr) {
+                editor.UpdateDrag({start.x + x - initial.left, start.y + y - initial.top});
+                verify(false, file);
+                flush();
+                verify(true, nullptr);
+            };
+            move(108, 308, palette ? L"26-拖动中.png" : nullptr);
+            move(109, 309);
+            move(114, 314);
+            move(108, label.top);
+            if (!hover) {
+                Check(!EqualRect(&label, &bar.dimension_), "工具栏未经过尺寸标签，缺少避让测试");
+                move(108, selection.top - 3);
+            }
+            const POINT end{start.x + 126 - initial.left, start.y + 368 - initial.top};
+            editor.EndDrag(end);
+            Check(editor.drag_ == SelectionOverlay::Drag::None && GetCapture() != editor.window_ &&
+                  (hover || IsWindowVisible(copy)), "拖动结束后未释放捕获或未恢复真实按钮");
+            verify(false, nullptr);
+            flush();
+            verify(true, palette ? L"26-松开后.png" : hover ? L"26-悬停底图恢复.png" : L"26-选区抓手恢复.png");
+            RemoveWindowSubclass(editor.window_, ToolbarPaintProbe::Proc, 1);
+        }
+        Check(!settledError, "处理待绘制区域后仍有工具栏残影");
+        Check(!immediateError, "工具栏移动时旧位置未及时恢复");
     }
 
     // 只和本线程的原生“更多”弹出菜单交互。菜单循环内的异常不能越过窗口过程，
@@ -2277,6 +2458,7 @@ struct PaintTestAccess {
                 TestInterruptedSelection(instance);
                 TestTextAnchor(instance);
                 TestToolbarPlacement(instance);
+                TestToolbarDragPaint(instance);
                 TestSaveAndCopy(instance);
                 TestPartialEditor(instance);
                 TestSideCrop(instance);

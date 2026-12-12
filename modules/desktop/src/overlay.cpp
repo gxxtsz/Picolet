@@ -1064,6 +1064,10 @@ void SelectionOverlay::BeginDrag(POINT point) noexcept {
         barOrigin_ = toolbar_.Position();
         SetCapture(window_);
         if (GetCapture() != window_) drag_ = Drag::None;
+        else {
+            toolbar_.SetDragging(true);
+            UpdateWindow(window_);
+        }
         return;
     }
     if (!cropping_ && tool_ == EditTool::Select && BeginObject(point)) return;
@@ -1137,6 +1141,8 @@ void SelectionOverlay::UpdateDrag(POINT point, bool shift) noexcept {
         const auto current = toolbar_.Position();
         toolbar_.MoveBy({barOrigin_.x + delta.x - current.x, barOrigin_.y + delta.y - current.y});
         LayoutPanel();
+        // 连续鼠标消息可能长时间优先于 WM_PAINT，立即提交旧位置的底图和新位置的工具栏。
+        UpdateWindow(window_);
         return;
     }
     case Drag::CropTop:
@@ -1206,7 +1212,8 @@ void SelectionOverlay::EndDrag(POINT point, bool shift) noexcept {
     if (IsCropDrag()) { FinishCropDrag(true); return; }
     const auto finished = std::exchange(drag_, Drag::None);
     if (GetCapture() == window_) ReleaseCapture();
-    if (finished == Drag::Pan || finished == Drag::Toolbar) { LayoutPanel(); RefreshCursor(); return; }
+    if (finished == Drag::Toolbar) { FinishToolbarDrag(); return; }
+    if (finished == Drag::Pan) { LayoutPanel(); RefreshCursor(); return; }
     if (finished == Drag::Create) {
         if (!IsRectEmpty(&clickWindow_)) selection_ = std::exchange(clickWindow_, RECT{});
         CommitReselection();
@@ -1224,6 +1231,13 @@ void SelectionOverlay::EndDrag(POINT point, bool shift) noexcept {
     RefreshCursor();
 }
 
+void SelectionOverlay::FinishToolbarDrag() noexcept {
+    toolbar_.SetDragging(false);
+    LayoutPanel();
+    RedrawWindow(window_, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+    RefreshCursor();
+}
+
 void SelectionOverlay::AbortDrag() noexcept {
     if (ObjectDragging()) { EndObject(false); return; }
     if (IsCropDrag()) { FinishCropDrag(false); return; }
@@ -1233,8 +1247,7 @@ void SelectionOverlay::AbortDrag() noexcept {
         const auto current = toolbar_.Position();
         toolbar_.MoveBy({barOrigin_.x - current.x, barOrigin_.y - current.y});
         if (GetCapture() == window_) ReleaseCapture();
-        LayoutPanel();
-        RefreshCursor();
+        FinishToolbarDrag();
         return;
     }
     selection_ = original_;
@@ -1540,7 +1553,9 @@ void SelectionOverlay::Paint() noexcept {
 
 void SelectionOverlay::PaintSelection(HDC dc) const noexcept {
     const RECT canvas{0, 0, dark_.width(), dark_.height()};
-    const bool hovering = IsRectEmpty(&selection_) && !IsRectEmpty(&hoverWindow_) && drag_ == Drag::None;
+    // 拖动工具栏不会更改画布交互状态。局部重绘必须与拖动前保持相同的窗口高亮和选区抓手。
+    const bool stationary = drag_ == Drag::None || drag_ == Drag::Toolbar;
+    const bool hovering = IsRectEmpty(&selection_) && !IsRectEmpty(&hoverWindow_) && stationary;
     const RECT selected = ToClient(hovering ? hoverWindow_ : selection_);
     const bool hasSelection = !IsRectEmpty(&selected);
     if (const int saved = SaveDC(dc)) {
@@ -1563,7 +1578,7 @@ void SelectionOverlay::PaintSelection(HDC dc) const noexcept {
             RestoreDC(dc, saved);
         }
         Border(dc, selected, kAccent);
-        if (!hovering && tool_ == EditTool::Select && drag_ == Drag::None && !busy_) {
+        if (!hovering && tool_ == EditTool::Select && stationary && !busy_) {
             const int radius = Dip(3, dpi_);
             const LONG midX = selected.left + (selected.right - selected.left) / 2;
             const LONG midY = selected.top + (selected.bottom - selected.top) / 2;

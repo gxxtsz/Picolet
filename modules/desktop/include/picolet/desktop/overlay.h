@@ -130,6 +130,8 @@ private:
     void EndDrag(POINT point, bool shift = false) noexcept;
     // 在选区内部将直线端点吸附到 45 度倍角，或将形状约束为等宽高。跨屏负坐标也适用。
     POINT ConstrainMark(POINT first, POINT point, EditTool tool) const noexcept;
+    // 结束或取消工具栏拖动后，将预览切换回原生按钮，并同步更新最后一帧。
+    void FinishToolbarDrag() noexcept;
     void AbortDrag() noexcept;
     unsigned HitEdges(POINT point) const noexcept;
     // 按当前工具创建草稿，序号从历史中推算。取消草稿不会占用序号。

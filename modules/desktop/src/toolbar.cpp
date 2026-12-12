@@ -526,15 +526,33 @@ void CaptureToolbar::Close() noexcept {
     grip_ = {};
     manualPosition_.reset();
     overflow_.fill(false);
-    layoutValid_ = false;
+    layoutValid_ = dragging_ = false;
     dimensionWidth_ = 0;
     controlPaintBuffer_.Reset();
 }
 
-void CaptureToolbar::InvalidateSurfaces() const noexcept {
-    for (const auto& rect : {main_, options_, palette_, dimension_, status_}) {
-        if (!IsRectEmpty(&rect)) InvalidateRect(parent_, &rect, FALSE);
+void CaptureToolbar::InvalidateSurfaces(bool barsOnly) const noexcept {
+    for (auto rect : {main_, options_, palette_, barsOnly ? RECT{} : dimension_, barsOnly ? RECT{} : status_}) {
+        if (IsRectEmpty(&rect)) continue;
+        InflateRect(&rect, 2, 2);
+        InvalidateRect(parent_, &rect, FALSE);
     }
+}
+
+void CaptureToolbar::SetDragging(bool dragging) noexcept {
+    if (dragging_ == dragging) return;
+    dragging_ = dragging;
+    layoutValid_ = false;
+    if (!dragging) return;
+    SendMessageW(tooltip_, TTM_POP, 0, 0);
+    hovered_ = nullptr;
+    // 隐藏后原来的子窗口矩形不再被 WS_CLIPCHILDREN 排除。由父窗口一次补齐底图和图标。
+    for (const auto control : controls_) {
+        if (GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE)
+            SetWindowPos(control, nullptr, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE |
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+    }
+    InvalidateSurfaces(true);
 }
 
 void CaptureToolbar::Hide() noexcept {
@@ -614,9 +632,10 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
         lastLabelScreen_.dpi == labelScreen.dpi && EqualRect(&lastSelection_, &selection) &&
         !lstrcmpW(nextStatus, statusText_)) return;
     const bool viewChanged = !layoutValid_ || !sameView(view_, view) || dpi_ != workArea.dpi;
-    const bool documentChanged = !layoutValid_ || view_.document != view.document;
-    InvalidateSurfaces();
-    SendMessageW(tooltip_, TTM_POP, 0, 0);
+    const bool documentChanged = (!dragging_ && !layoutValid_) || view_.document != view.document;
+    const auto previousStatus = status_;
+    InvalidateSurfaces(dragging_ && !IsRectEmpty(&selection));
+    if (!dragging_) SendMessageW(tooltip_, TTM_POP, 0, 0);
     const UINT dpi = workArea.dpi;
     if (dpi_ != dpi || !font_) {
         dpi_ = dpi;
@@ -624,7 +643,9 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
         copyTextWidth_ = std::max<LONG>(Dip(26, dpi), TextWidth(parent_, font_.get(), L"复制"));
     }
     view_ = view;
-    main_ = options_ = palette_ = dimension_ = status_ = sizeLabel_ = valueLabel_ = {};
+    main_ = options_ = palette_ = status_ = sizeLabel_ = valueLabel_ = {};
+    // 选区不随工具栏移动，保留尺寸标签旧位置供 LayoutDimension 按需更新。
+    if (!dragging_ || IsRectEmpty(&selection)) dimension_ = {};
     separators_.fill({});
     lstrcpynW(statusText_, status ? status : L"", static_cast<int>(std::size(statusText_)));
 
@@ -854,6 +875,10 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
             controlBounds_[i] = {};
             continue;
         }
+        if (dragging_) {
+            controlBounds_[i] = box;
+            continue;
+        }
         const bool moved = !EqualRect(&controlBounds_[i], &box);
         const bool shown = (GetWindowLongPtrW(controls_[i], GWL_STYLE) & WS_VISIBLE) != 0;
         if (moved || !shown) SetWindowPos(controls_[i], nullptr, box.left, box.top, box.right - box.left, box.bottom - box.top,
@@ -861,7 +886,11 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
         controlBounds_[i] = box;
         if (moved || !shown || viewChanged) InvalidateRect(controls_[i], nullptr, FALSE);
     }
-    InvalidateSurfaces();
+    if (dragging_ && !EqualRect(&previousStatus, &status_)) {
+        if (!IsRectEmpty(&previousStatus)) InvalidateRect(parent_, &previousStatus, FALSE);
+        if (!IsRectEmpty(&status_)) InvalidateRect(parent_, &status_, FALSE);
+    }
+    InvalidateSurfaces(dragging_ && !IsRectEmpty(&selection));
     lastWork_ = workArea;
     lastLabelScreen_ = labelScreen;
     lastSelection_ = selection;
@@ -1020,6 +1049,36 @@ void CaptureToolbar::Paint(HDC dc) const noexcept {
     SetTextColor(dc, oldText);
     SetBkMode(dc, oldMode);
     if (previous) SelectObject(dc, previous);
+    if (dragging_) PaintDragControls(dc);
+}
+
+void CaptureToolbar::PaintDragControls(HDC dc) const noexcept {
+    for (std::size_t i = 0; i < controls_.size(); ++i) {
+        const auto& box = controlBounds_[i];
+        if (IsRectEmpty(&box) || !RectVisible(dc, &box)) continue;
+        const int saved = SaveDC(dc);
+        if (!saved) continue;
+        // 与原生按钮收到的 DC 一样，以控件左上角为原点，同时保留父窗口的局部更新偏移。
+        OffsetViewportOrgEx(dc, box.left, box.top, nullptr);
+        if (i == Index(Button::Size)) {
+            NMCUSTOMDRAW draw{};
+            draw.hdr.hwndFrom = controls_[i];
+            draw.hdr.code = NM_CUSTOMDRAW;
+            draw.dwDrawStage = CDDS_PREPAINT;
+            draw.hdc = dc;
+            DrawSlider(draw.hdr);
+        } else {
+            DRAWITEMSTRUCT draw{};
+            draw.CtlType = ODT_BUTTON;
+            draw.CtlID = kControlBase + static_cast<UINT>(i);
+            draw.hwndItem = controls_[i];
+            draw.itemState = IsWindowEnabled(controls_[i]) ? 0 : ODS_DISABLED;
+            draw.hDC = dc;
+            draw.rcItem = {0, 0, box.right - box.left, box.bottom - box.top};
+            DrawButton(draw);
+        }
+        RestoreDC(dc, saved);
+    }
 }
 
 bool CaptureToolbar::DrawButton(const DRAWITEMSTRUCT& item) const noexcept {
