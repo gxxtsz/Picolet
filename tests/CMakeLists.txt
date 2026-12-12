@@ -51,6 +51,16 @@ target_link_libraries(picolet_paint_tests PRIVATE
 )
 add_test(NAME picolet.paint COMMAND picolet_paint_tests)
 
+# 在同一窗口站的独立桌面验证实际窗口与合成像素。仅显式指定 PICOLET_QA_DIR 时输出验收图片。
+add_executable(picolet_ux_tests ux_tests.cpp)
+picolet_configure_target(picolet_ux_tests)
+picolet_add_resources(picolet_ux_tests)
+target_link_libraries(picolet_ux_tests PRIVATE
+    Picolet::desktop Picolet::capture Picolet::win32 advapi32 comctl32 gdiplus ole32
+)
+add_test(NAME picolet.ux COMMAND picolet_ux_tests)
+set_tests_properties(picolet.ux PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+
 add_executable(picolet_scroll_fixture WIN32 scroll_fixture.cpp)
 picolet_configure_target(picolet_scroll_fixture)
 picolet_use_unicode_entry(picolet_scroll_fixture)

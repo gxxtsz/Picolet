@@ -51,6 +51,12 @@ public:
     // 合成已应用选区内的原始像素和标注。长图裁剪预览中的临时范围不影响结果。
     HRESULT Render(Image& result) const noexcept;
 
+    // 录制前只考察已提交且尚未撤销的标注。即使没有可转换的矩形，
+    // 文字、箭头等也会触发确认和录后预览，避免误认为标注自动进入动图。
+    bool HasAnnotations() const noexcept { return !history_.empty(); }
+    // 取得与当前选区相交的遮挡候选，坐标相对录制区域左上角。提取失败必须终止录制。
+    HRESULT GifMasks(std::vector<RECT>& masks) const noexcept { return history_.GifMasks(selection_, masks); }
+
     bool invalidated() const noexcept { return invalidated_; }
     HWND window() const noexcept { return window_; }
     const RECT& selection() const noexcept { return selection_; }

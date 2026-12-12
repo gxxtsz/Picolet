@@ -4,6 +4,7 @@
 #include <shlwapi.h>
 #include <wincodec.h>
 
+#include <algorithm>
 #include <limits>
 #include <new>
 
@@ -45,6 +46,22 @@ HRESULT StreamSize(IStream& stream, std::uint64_t& size) noexcept {
 }
 
 }  // namespace
+
+HRESULT ApplyGifMasks(Image& image, std::span<const RECT> masks) noexcept {
+    if (image.empty()) return E_INVALIDARG;
+    // 完整验证后再写入，避免某一处坐标错误时留下仅部分遮挡的帧。
+    for (const auto& rect : masks) {
+        if (IsRectEmpty(&rect) || rect.left < 0 || rect.top < 0 ||
+            rect.right > image.width() || rect.bottom > image.height()) return E_INVALIDARG;
+    }
+    for (const auto& rect : masks) {
+        for (LONG y = rect.top; y < rect.bottom; ++y) {
+            auto* row = image.pixels().data() + static_cast<std::size_t>(y) * image.width();
+            std::fill(row + rect.left, row + rect.right, 0xff000000u);
+        }
+    }
+    return S_OK;
+}
 
 struct GifEncoder::State {
     HRESULT WriteFrame(const Image& image, WORD delay) noexcept;

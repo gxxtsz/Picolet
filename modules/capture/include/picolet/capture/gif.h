@@ -3,8 +3,14 @@
 #include <picolet/capture/image.h>
 
 #include <memory>
+#include <span>
 
 namespace picolet {
+
+// 在录制帧中原位写入完全不透明的黑色遮挡。masks 为相对图像左上角的半开像素矩形，
+// 固定在画面坐标上，不跟随窗口内容移动。每次采集成功后、比较帧或生成调色板前调用。
+// 空列表不改变有效图像。空图、空矩形或越界返回 E_INVALIDARG，整帧保持原样，此帧不得编码。
+HRESULT ApplyGifMasks(Image& image, std::span<const RECT> masks) noexcept;
 
 // 逐帧生成无限循环的 GIF。Open、AppendFrame、Finish 与析构必须在同一个已初始化 COM 的线程执行。
 // 编码器拥有自己的输出流，仅在一次 AppendFrame 调用期间读取传入图像，不接管帧缓冲区。

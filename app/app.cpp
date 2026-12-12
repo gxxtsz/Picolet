@@ -21,6 +21,7 @@
 #include <windowsx.h>
 
 #include <cwchar>
+#include <vector>
 
 namespace picolet {
 namespace {
@@ -38,6 +39,34 @@ enum class Operation { Idle, PendingCapture, Selecting, Scrolling, RecordingGif,
 
 void ShowError(HWND owner, const wchar_t* message) noexcept {
     MessageBoxW(owner, message, kTitle, MB_OK | MB_ICONERROR);
+}
+
+// 只在带标注的截图进入录制前调用。关闭、回车、弹窗失败都回到编辑器。
+// 有可转换区域时必须主动选择是否应用，绝不默默丢弃遮挡。
+bool ConfirmGif(HWND owner, std::vector<RECT>& masks) noexcept {
+    constexpr int protect = 110, unprotected = 111;
+    const TASKDIALOG_BUTTON actions[]{
+        {IDCANCEL, L"返回检查标注"},
+        {protect, L"把马赛克和实心矩形转为固定黑色遮挡并录制"},
+        {unprotected, L"录制原始桌面，不保留遮挡"}
+    };
+    TASKDIALOGCONFIG dialog{};
+    dialog.cbSize = sizeof(dialog);
+    dialog.hwndParent = owner;
+    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_USE_COMMAND_LINKS | TDF_POSITION_RELATIVE_TO_WINDOW;
+    dialog.pszWindowTitle = L"Picolet · 录制 GIF";
+    dialog.pszMainInstruction = L"录制实时桌面，截图标注不会自动保留";
+    dialog.pszContent = masks.empty()
+        ? L"请确认没有敏感内容。需要保护的区域可先用马赛克或实心矩形框出。录制结束后会先预览。"
+        : L"固定遮挡不会跟随滚动或移动的内容。文字、箭头等其他标注不会录入。录制结束后请在预览中检查。";
+    const TASKDIALOG_BUTTON plain[]{actions[0], actions[2]};
+    dialog.pButtons = masks.empty() ? plain : actions;
+    dialog.cButtons = masks.empty() ? 2 : 3;
+    dialog.nDefaultButton = IDCANCEL;
+    int choice = IDCANCEL;
+    if (FAILED(TaskDialogIndirect(&dialog, &choice, nullptr, nullptr))) return false;
+    if (choice == unprotected) masks.clear();
+    return choice == protect || choice == unprotected;
 }
 
 // 查询当前进程正在使用的令牌，区分管理员账户的普通进程和已获得管理员权限的进程。
@@ -486,11 +515,25 @@ void App::StartGifRecording() noexcept {
         return;
     }
     const auto seed = *display;
+    const bool preview = overlay_.HasAnnotations();
+    std::vector<RECT> masks;
+    if (preview) {
+        // 此时主窗口暂时失焦，不应把它当作用户放弃截图。
+        overlay_.BeginOutput();
+        const HRESULT prepared = overlay_.GifMasks(masks);
+        const bool accepted = SUCCEEDED(prepared) && ConfirmGif(overlay_.window(), masks);
+        if (operation_ == Operation::Exiting) return;
+        if (overlay_.invalidated()) { EndCapture(); return; }
+        if (!accepted) {
+            overlay_.Retry(FAILED(prepared) ? L"无法建立遮挡，已停止录制。" : nullptr);
+            return;
+        }
+    }
     operation_ = Operation::RecordingGif;
     overlay_.Suspend();
     const HRESULT flushed = DwmFlush();
     if (operation_ != Operation::RecordingGif) return;
-    const HRESULT opened = FAILED(flushed) ? flushed : gifRecording_.Open(instance_, window_, area, seed);
+    const HRESULT opened = FAILED(flushed) ? flushed : gifRecording_.Open(instance_, window_, area, seed, preview, masks);
     if (operation_ != Operation::RecordingGif) {
         gifRecording_.Close();
         return;

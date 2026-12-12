@@ -360,6 +360,32 @@ HRESULT AnnotationHistory::Render(const DesktopFrame& frame, const RECT& selecti
     return S_OK;
 }
 
+HRESULT AnnotationHistory::GifMasks(const RECT& selection, std::vector<RECT>& masks) const noexcept {
+    // 先用宽类型验证尺寸，保证下方任意交集坐标减去左上角都能用 LONG 表示。
+    if (IsRectEmpty(&selection) ||
+        static_cast<std::int64_t>(selection.right) - selection.left > (std::numeric_limits<LONG>::max)() ||
+        static_cast<std::int64_t>(selection.bottom) - selection.top > (std::numeric_limits<LONG>::max)())
+        return E_INVALIDARG;
+    try {
+        std::vector<RECT> regions;
+        for (std::size_t i = 0; i < applied_; ++i) {
+            const auto& mark = marks_[i];
+            if (mark.tool != EditTool::Mosaic && !(mark.tool == EditTool::Rectangle && mark.filled)) continue;
+            // 两种矩形的墨迹范围均包含反向拖动的末端像素，并受创建时的选区约束。
+            const RECT ink = InkBounds(mark);
+            RECT visible{};
+            if (IntersectRect(&visible, &ink, &selection)) {
+                regions.push_back({visible.left - selection.left, visible.top - selection.top,
+                                   visible.right - selection.left, visible.bottom - selection.top});
+            }
+        }
+        masks.swap(regions);
+        return S_OK;
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
+}
+
 HRESULT AnnotationHistory::RenderMosaicDraft(const DesktopFrame& frame, const RECT& area, Image& result) const noexcept {
     RECT crop{};
     if (!IntersectRect(&crop, &area, &frame.bounds)) return S_FALSE;

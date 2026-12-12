@@ -451,31 +451,12 @@ bool HasGifShort(IWICMetadataQueryReader& reader, const wchar_t* path, USHORT ex
     return match;
 }
 
-void TestGif() {
-    constexpr int width = 3, height = 2;
-    constexpr std::array colors{
-        std::array{0xffff0000u, 0xff00ff00u, 0xff0000ffu, 0xff00ff00u, 0xff0000ffu, 0xffff0000u},
-        std::array{0xff0000ffu, 0xffffff00u, 0xff0000ffu, 0xffffff00u, 0xff0000ffu, 0xffffff00u},
-        std::array{0xff00ff00u, 0xff00ff00u, 0xff00ff00u, 0xff00ff00u, 0xff00ff00u, 0xff00ff00u}
-    };
-    constexpr std::array<USHORT, colors.size()> delays{10, 27, 1};
-    GifEncoder encoder;
-    Image image;
-    std::vector<std::uint8_t> bytes{0x55};
-    Check(encoder.Open(65536, height) == E_INVALIDARG, "GIF 接受了超出 16 位范围的画布");
-    Check(SUCCEEDED(encoder.Open(width, height)), "无法创建 GIF 编码器");
-    Check(FAILED(encoder.Finish(bytes)) && bytes.size() == 1 && bytes.front() == 0x55,
-          "无帧 GIF 覆盖了已有输出");
-    Check(encoder.AppendFrame(image, 10) == E_INVALIDARG, "GIF 接受了空帧");
-    Check(SUCCEEDED(image.Resize(width, height)), "无法分配 GIF 测试帧");
-    Check(encoder.AppendFrame(image, 0) == E_INVALIDARG, "GIF 接受了无效帧时长");
-    for (std::size_t index = 0; index < colors.size(); ++index) {
-        std::ranges::copy(colors[index], image.pixels().begin());
-        const auto before = encoder.encoded_size();
-        Check(SUCCEEDED(encoder.AppendFrame(image, delays[index])) && encoder.encoded_size() > before,
-              "提交 GIF 帧后未增长输出流");
-    }
-    Check(SUCCEEDED(encoder.Finish(bytes)) && bytes.back() == 0x3b, "GIF 未写入结束标记");
+// 用系统解码器逐帧对照预期像素，覆盖首帧、普通帧和结束时提交的最后一帧。
+// image 提供预期宽高和可复用的 BGRA 解码缓冲。
+void CheckGifFrames(std::vector<std::uint8_t>& bytes, Image& image, const auto& colors, std::span<const USHORT> delays) {
+    const auto width = static_cast<USHORT>(image.width());
+    const auto height = static_cast<USHORT>(image.height());
+    Check(colors.size() == delays.size(), "GIF 测试样本缺少对应的帧时长");
 
     ComPtr<IWICImagingFactory> factory;
     ComPtr<IWICStream> stream;
@@ -527,6 +508,101 @@ void TestGif() {
     }
 }
 
+void TestGif() {
+    constexpr int width = 3, height = 2;
+    constexpr std::array colors{
+        std::array{0xffff0000u, 0xff00ff00u, 0xff0000ffu, 0xff00ff00u, 0xff0000ffu, 0xffff0000u},
+        std::array{0xff0000ffu, 0xffffff00u, 0xff0000ffu, 0xffffff00u, 0xff0000ffu, 0xffffff00u},
+        std::array{0xff00ff00u, 0xff00ff00u, 0xff00ff00u, 0xff00ff00u, 0xff00ff00u, 0xff00ff00u}
+    };
+    constexpr std::array<USHORT, colors.size()> delays{10, 27, 1};
+    GifEncoder encoder;
+    Image image;
+    std::vector<std::uint8_t> bytes{0x55};
+    Check(encoder.Open(65536, height) == E_INVALIDARG, "GIF 接受了超出 16 位范围的画布");
+    Check(SUCCEEDED(encoder.Open(width, height)), "无法创建 GIF 编码器");
+    Check(FAILED(encoder.Finish(bytes)) && bytes.size() == 1 && bytes.front() == 0x55,
+          "无帧 GIF 覆盖了已有输出");
+    Check(encoder.AppendFrame(image, 10) == E_INVALIDARG, "GIF 接受了空帧");
+    Check(SUCCEEDED(image.Resize(width, height)), "无法分配 GIF 测试帧");
+    Check(encoder.AppendFrame(image, 0) == E_INVALIDARG, "GIF 接受了无效帧时长");
+    for (std::size_t index = 0; index < colors.size(); ++index) {
+        std::ranges::copy(colors[index], image.pixels().begin());
+        const auto before = encoder.encoded_size();
+        Check(SUCCEEDED(encoder.AppendFrame(image, delays[index])) && encoder.encoded_size() > before,
+              "提交 GIF 帧后未增长输出流");
+    }
+    Check(SUCCEEDED(encoder.Finish(bytes)) && bytes.back() == 0x3b, "GIF 未写入结束标记");
+    CheckGifFrames(bytes, image, colors, delays);
+}
+
+void TestGifMasks() {
+    DesktopFrame frame;
+    frame.bounds = {-12, -8, 8, 8};
+    Check(frame.image.Resize(20, 16) == S_OK, "创建遮挡测试底图失败");
+    std::ranges::fill(frame.image.pixels(), 0xffffffffu);
+    AnnotationHistory history;
+    const auto add = [&](EditTool tool, bool filled, POINT first, POINT last, RECT clip) {
+        Annotation mark;
+        mark.tool = tool;
+        mark.filled = filled;
+        mark.first = first;
+        mark.last = last;
+        mark.clip = clip;
+        Check(history.Commit(frame, std::move(mark)) == S_OK, "添加录制遮挡测试标注失败");
+    };
+    const RECT selection{-6, -4, 2, 2};
+    std::vector<RECT> masks{{0, 0, 1, 1}};
+    add(EditTool::Ellipse, true, {-6, -4}, {1, 1}, frame.bounds);
+    add(EditTool::Rectangle, false, {-6, -4}, {1, 1}, frame.bounds);
+    add(EditTool::Mosaic, false, {2, 2}, {6, 6}, frame.bounds);
+    Check(history.GifMasks(selection, masks) == S_OK && masks.empty(), "错误地引入了椭圆、描边或选区外的遮挡");
+    add(EditTool::Mosaic, false, {-2, -2}, {-10, -7}, {-12, -8, -3, 8});
+    add(EditTool::Rectangle, true, {-2, -1}, {4, 5}, frame.bounds);
+    const RECT first{0, 0, 3, 3}, second{4, 3, 8, 6};
+    Check(history.Undo(frame) == S_OK && history.GifMasks(selection, masks) == S_OK &&
+          masks.size() == 1 && EqualRect(&masks[0], &first), "撤销或反向拖动的遮挡范围错误");
+    Check(history.Redo(frame) == S_OK && history.GifMasks(selection, masks) == S_OK &&
+          masks.size() == 2 && EqualRect(&masks[0], &first) && EqualRect(&masks[1], &second),
+          "重做后的遮挡未正确裁剪或转换负坐标");
+    Check(history.GifMasks({}, masks) == E_INVALIDARG && masks.size() == 2, "空选区破坏了遮挡列表");
+
+    constexpr int width = 8, height = 6;
+    Image image;
+    Check(ApplyGifMasks(image, masks) == E_INVALIDARG && image.Resize(width, height) == S_OK,
+          "空帧检查或遮挡帧分配失败");
+    std::ranges::fill(image.pixels(), 0xffffffffu);
+    Check(ApplyGifMasks(image, {}) == S_OK, "无标注帧的遮挡处理失败");
+    for (const RECT bad : {RECT{}, RECT{-1, 0, 1, 1}, RECT{0, 0, 9, 6}, RECT{0, 0, 8, 7}}) {
+        const std::array invalid{first, bad};
+        Check(ApplyGifMasks(image, invalid) == E_INVALIDARG &&
+              std::ranges::all_of(image.pixels(), [](auto p) { return p == 0xffffffffu; }),
+              "非法遮挡未被拒绝或留下了部分写入");
+    }
+
+    // 两套素材仅保护区域的图案不同，两次编码都应逐帧解码为同一组预期像素。
+    constexpr std::array backgrounds{0xffff0000u, 0xff00ff00u, 0xff0000ffu};
+    constexpr std::array<USHORT, 3> delays{10, 13, 1};
+    std::array<std::array<std::uint32_t, width * height>, 3> expected{};
+    for (const auto secret : {0xff123456u, 0xffabcdefu}) {
+        GifEncoder encoder;
+        Check(encoder.Open(width, height) == S_OK, "创建遮挡测试 GIF 失败");
+        for (std::size_t i = 0; i < backgrounds.size(); ++i) {
+            for (std::size_t p = 0; p < image.pixels().size(); ++p) {
+                const bool hidden = (p % width < 3 && p / width < 3) || (p % width >= 4 && p / width >= 3);
+                expected[i][p] = hidden ? 0xff000000u : backgrounds[i];
+                image.pixels()[p] = hidden ? secret + static_cast<std::uint32_t>(i + p) : backgrounds[i];
+            }
+            Check(ApplyGifMasks(image, masks) == S_OK && std::ranges::equal(image.pixels(), expected[i]),
+                  "帧遮挡未完全覆盖或误改范围外的像素");
+            Check(encoder.AppendFrame(image, delays[i]) == S_OK, "提交遮挡测试帧失败");
+        }
+        std::vector<std::uint8_t> bytes;
+        Check(encoder.Finish(bytes) == S_OK, "完成遮挡测试 GIF 失败");
+        CheckGifFrames(bytes, image, expected, delays);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -548,6 +624,7 @@ int main() {
         TestShortcuts();
         TestPng();
         TestGif();
+        TestGifMasks();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         status = 1;

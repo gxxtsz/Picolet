@@ -73,6 +73,12 @@ public:
     // 从冻结帧及同一块合成像素提取原尺寸图片。成功才替换 result，不含任何界面元素。
     HRESULT Render(const DesktopFrame& frame, const RECT& selection, Image& result) const noexcept;
 
+    // 从已应用的马赛克和实心矩形中提取 GIF 固定遮挡范围。selection 为当前录制区域的
+    // 桌面物理坐标，允许负坐标。先按绘制时的裁剪区和当前选区取交集，再转换为相对
+    // 录制区域左上角的半开像素矩形。只返回几何范围，不携带底图像素或标注颜色。
+    // 成功返回 S_OK 并替换 masks，没有有效遮挡时结果为空。失败保留原结果，调用方须停止录制准备。
+    HRESULT GifMasks(const RECT& selection, std::vector<RECT>& masks) const noexcept;
+
     // 从已合成画面裁出物理坐标 area，按提交时的分块规则生成马赛克草稿。
     // area 由调用方限制在笔画的选区内，本方法再裁到冻结帧边缘。
     // 只有返回 S_OK 时才替换 result。无交集时返回 S_FALSE，调用不会修改标注历史。
