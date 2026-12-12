@@ -721,7 +721,8 @@ void App::HandleScrollAction(ScrollAction action) noexcept {
     hr = active_->overlay.MapHistory(placement, document, history);
     if (FAILED(hr)) { scrolling_.Retry(L"无法迁移标注，已截内容已保留，请重试。"); return; }
     longFrame_ = std::move(document);
-    hr = longEditor_.OpenEditor(instance_, window_, longFrame_, longAnchor_, hotkeys_.bindings(), std::move(history));
+    hr = longEditor_.OpenEditor(instance_, window_, longFrame_, longAnchor_, hotkeys_.bindings(),
+                                std::move(history), scrolling_.partial());
     if (FAILED(hr)) {
         longEditor_.Close();
         longFrame_ = {};

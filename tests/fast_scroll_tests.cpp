@@ -199,7 +199,8 @@ void TestSparseRepaint() {
 
 struct ScriptControl {
     std::atomic<DWORD> opened{0}, read{0}, closed{0};
-    std::atomic<bool> paused{false}, blocked{false}, idle{false};
+    std::atomic<bool> paused{false}, blocked{false}, idle{false}, jump{false};
+    std::atomic<HRESULT> failure{S_OK};
     std::atomic<int> calls{0}, allowed{0}, idleReads{0};
 };
 
@@ -210,13 +211,14 @@ public:
     HRESULT Open(std::uint64_t, HANDLE) noexcept override { control_->opened = GetCurrentThreadId(); return S_OK; }
     HRESULT Read(Image& image, CaptureSourceState& state) noexcept override {
         control_->read = GetCurrentThreadId();
+        if (const auto error = control_->failure.load(); FAILED(error)) return error;
         if (control_->blocked) { state = CaptureSourceState::Blocked; return S_FALSE; }
         if (control_->paused) { state = CaptureSourceState::Paused; return S_FALSE; }
         if (control_->idle) { state = CaptureSourceState::Ready; ++control_->idleReads; return S_FALSE; }
         try {
             const int index = control_->calls.fetch_add(1);
             const int position = positions_.empty() ? index * 100000 : positions_[std::min<std::size_t>(index, positions_.size() - 1)];
-            FillFrame(image, position, width_, height_);
+            FillFrame(image, control_->jump ? 5000 : position, width_, height_);
             state = CaptureSourceState::Ready; return S_OK;
         } catch (...) { return E_OUTOFMEMORY; }
     }
@@ -270,6 +272,9 @@ void TestPipeline() {
         WaitFor(pipeline, [](const auto& value) { return value.source == CaptureSourceState::Paused; });
         if (iteration % 2) {
             next->blocked = true;
+            const auto review = WaitFor(pipeline, [](const auto& value) { return value.finishNeedsReview || value.finished; });
+            Check(!review.finished && review.source == CaptureSourceState::Blocked, "来源受限时自动交付了部分结果");
+            pipeline.RequestFinish(true);
             WaitFor(pipeline, [](const auto& value) { return value.finished; });
         }
         pipeline.Cancel();
@@ -287,6 +292,7 @@ void TestBacklog() {
     const auto snapshot = WaitFor(pipeline, [](const auto& value) { return value.stats.samplingGaps > 0; }, 8000);
     Check(snapshot.stats.peakQueued <= 1, "队列超出帧数上限或覆盖旧帧");
     pipeline.StopCapture();
+    pipeline.RequestFinish(true);
     WaitFor(pipeline, [](const auto& value) { return value.finished; }, 8000);
     Image result; SeedPlacement placement;
     Check(pipeline.Result(result, placement) == S_OK && std::ranges::equal(seed.pixels(), result.pixels()), "积压缺口被错误拼入");
@@ -302,7 +308,7 @@ void TestFinishAfterIdleFrames() {
           "启动静止帧测试失败");
     WaitFor(pipeline, [&](const auto&) { return control->idleReads >= 2; });
     const auto beforeFinish = control->idleReads.load();
-    pipeline.RequestFinish();
+    pipeline.RequestFinish(false);
     // WGC 在画面静止时不一定送帧，稍后到达的惯性滚动仍应被拼入最终结果。
     const auto idle = WaitFor(pipeline, [&](const auto& snapshot) {
         return snapshot.finished || control->idleReads >= beforeFinish + 3;
@@ -316,6 +322,62 @@ void TestFinishAfterIdleFrames() {
     Verify(result, 0, 128 + 410);
 }
 
+void TestTailReview() {
+    Image seed; FillFrame(seed, 0);
+    ScrollCapturePipeline pipeline;
+    for (const bool recover : {true, false}) {
+        const auto control = std::make_shared<ScriptControl>();
+        control->idle = control->jump = true;
+        Check(pipeline.Start(seed, Image{}, std::make_unique<ScriptSource>(control, std::vector<int>{80}), {120, 200}) == S_OK,
+              "启动末帧缺口测试失败");
+        WaitFor(pipeline, [&](const auto&) { return control->idleReads >= 2; });
+        // 用户点击时尚无缺口，随后才到达一帧远超已有内容的画面。
+        pipeline.RequestFinish(false);
+        control->idle = false;
+        const auto review = WaitFor(pipeline, [](const auto& value) { return value.finishNeedsReview || value.finished; });
+        Image result; SeedPlacement placement;
+        Check(!review.finished && !control->closed && pipeline.Result(result, placement) == E_PENDING &&
+              (review.tracking == ScrollTrackingState::Recovering || review.tracking == ScrollTrackingState::Gap),
+              "末帧缺口被当作完整结果或过早关闭了来源");
+        if (recover) {
+            WaitFor(pipeline, [](const auto& value) { return value.tracking == ScrollTrackingState::Gap; });
+            control->jump = false;
+            WaitFor(pipeline, [&](const auto& value) {
+                return value.tracking == ScrollTrackingState::Capturing && value.height == seed.height() + 80;
+            });
+        }
+        // 反向补截成功可以按普通流程完成。仍有缺口时仅允许用户确认后输出可靠部分。
+        pipeline.RequestFinish(!recover);
+        const auto end = WaitFor(pipeline, [](const auto& value) { return value.finished || value.finishNeedsReview; });
+        Check(end.finished && !end.finishNeedsReview && pipeline.Result(result, placement) == S_OK, "复核后的完成请求失败");
+        Verify(result, 0, (recover ? 80 : 0) + 410);
+        pipeline.Cancel();
+    }
+}
+
+void TestTailFailure() {
+    Image seed; FillFrame(seed, 0);
+    ScrollCapturePipeline pipeline;
+    for (const auto error : {E_OUTOFMEMORY, E_FAIL}) {
+        const auto control = std::make_shared<ScriptControl>();
+        control->idle = true;
+        Check(pipeline.Start(seed, Image{}, std::make_unique<ScriptSource>(control, std::vector<int>{0}), {120, 200}) == S_OK,
+              "启动末帧采集失败测试失败");
+        WaitFor(pipeline, [&](const auto&) { return control->idleReads >= 1; });
+        pipeline.RequestFinish(false);
+        control->failure = error;
+        const auto review = WaitFor(pipeline, [](const auto& value) { return value.finishNeedsReview || value.finished; });
+        Image result; SeedPlacement placement;
+        Check(!review.finished && review.error == error && pipeline.Result(result, placement) == E_PENDING,
+              "采集或资源错误未阻止普通完成");
+        pipeline.RequestFinish(true);
+        WaitFor(pipeline, [](const auto& value) { return value.finished; });
+        Check(pipeline.Result(result, placement) == S_OK && std::ranges::equal(seed.pixels(), result.pixels()),
+              "采集失败后无法保留可靠像素");
+        pipeline.Cancel();
+    }
+}
+
 void TestPipelineLimit() {
     Image seed; FillFrame(seed, 0);
     ScrollCapturePipeline pipeline;
@@ -323,10 +385,15 @@ void TestPipelineLimit() {
     CapturePipelineLimits limits; limits.image.maxHeight = seed.height() + 20;
     Check(pipeline.Start(seed, Image{}, std::make_unique<ScriptSource>(control, std::vector<int>{80, 0, 0}), {120, 200}, limits) == S_OK,
           "启动上限管线失败");
-    const auto snapshot = WaitFor(pipeline, [](const auto& value) { return value.finished; });
-    Check(snapshot.tracking == ScrollTrackingState::Limit && control->opened == control->closed,
+    const auto snapshot = WaitFor(pipeline, [](const auto& value) { return value.finishNeedsReview || value.finished; });
+    Check(!snapshot.finished && snapshot.tracking == ScrollTrackingState::Limit && control->opened == control->closed,
           "队列中的后续重复帧覆盖了大小上限状态");
     Image result; SeedPlacement placement;
+    pipeline.RequestFinish(false);
+    const auto review = WaitFor(pipeline, [](const auto& value) { return value.finishNeedsReview || value.finished; });
+    Check(!review.finished && pipeline.Result(result, placement) == E_PENDING, "达到大小上限后普通完成绕过了确认");
+    pipeline.RequestFinish(true);
+    WaitFor(pipeline, [](const auto& value) { return value.finished; });
     Check(pipeline.Result(result, placement) == S_OK && std::ranges::equal(seed.pixels(), result.pixels()), "达到上限后可靠像素改变");
     pipeline.Cancel();
 }
@@ -358,6 +425,7 @@ int main(int argc, char** argv) {
         else {
             TestContinuousMotion(); TestBadFramesAndRecovery(); TestLowOverlapAndVersions(); TestRepeatedTextMotion();
             TestSparseRepaint(); TestPipeline(); TestFinishAfterIdleFrames(); TestBacklog(); TestPipelineLimit();
+            TestTailReview(); TestTailFailure();
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return 0;

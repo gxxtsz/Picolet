@@ -27,8 +27,10 @@ public:
 
     // 在普通可调整窗口中编辑完整长图。frame 由应用持有，history 成功打开后才转移到本对象。
     // anchor 为原桌面选区，仅用于选择窗口所在显示器和贴图位置；图片坐标从 (0,0) 开始。
+    // partial 为 true 表示用户主动只保留了可靠片段，窗口标题与初始提示会标明结果不完整。
+    // 此状态只供界面使用，导出时不向图像写入提示内容。
     HRESULT OpenEditor(HINSTANCE instance, HWND owner, const DesktopFrame& frame, RECT anchor,
-                       const ShortcutBindings& shortcuts, AnnotationHistory&& history) noexcept;
+                       const ShortcutBindings& shortcuts, AnnotationHistory&& history, bool partial = false) noexcept;
 
     // 挂起普通遮罩，保留选区及历史。恢复时清除待处理标记，显示指定的中文状态。
     void Suspend() noexcept;

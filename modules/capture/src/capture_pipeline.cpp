@@ -8,6 +8,11 @@ namespace {
 std::atomic<std::uint64_t> nextSession{0};
 constexpr ULONGLONG kDisplayCheckIntervalMs = 250;
 
+bool NeedsReview(const CapturePipelineSnapshot& snapshot) noexcept {
+    return snapshot.tracking != ScrollTrackingState::Capturing || snapshot.source != CaptureSourceState::Ready ||
+           FAILED(snapshot.error);
+}
+
 class NativeScrollSource final : public ScrollCaptureSource {
 public:
     explicit NativeScrollSource(NativeScrollCaptureOptions options) noexcept
@@ -119,7 +124,7 @@ HRESULT ScrollCapturePipeline::Start(const Image& seed, Image&& annotated, std::
     snapshot_ = {}; snapshot_.session = session_; snapshot_.width = seed.width(); snapshot_.height = seed.height();
     snapshot_.viewport = tracker_.image().viewport();
     queuedBytes_ = lastPreview_ = 0;
-    producerDone_ = materialize_ = false;
+    producerDone_ = processing_ = materialize_ = acceptPartial_ = false;
     cancel_ = finish_ = stopCapture_ = false;
     direction_ = ScrollDirection::Unknown; directionTime_ = 0;
     resultError_ = E_PENDING;
@@ -131,23 +136,31 @@ HRESULT ScrollCapturePipeline::Start(const Image& seed, Image&& annotated, std::
     } catch (...) { Cancel(); return E_OUTOFMEMORY; }
 }
 
-void ScrollCapturePipeline::RequestFinish() noexcept {
-    finish_ = true;
+void ScrollCapturePipeline::RequestFinish(bool acceptPartial) noexcept {
     {
         std::lock_guard lock(mutex_);
-        if (producerDone_) { materialize_ = true; snapshot_.finished = false; }
+        acceptPartial_ = acceptPartial;
+        snapshot_.finishNeedsReview = snapshot_.finished = false;
+        finish_ = materialize_ = true;
+        ++snapshot_.revision;
     }
     finalizeReady_.notify_all();
 }
 
 void ScrollCapturePipeline::StopCapture() noexcept {
-    stopCapture_ = true;
+    {
+        std::lock_guard lock(mutex_);
+        stopCapture_ = true;
+    }
     if (stopEvent_) SetEvent(stopEvent_.get());
     buffersReady_.notify_all();
 }
 
 void ScrollCapturePipeline::Cancel() noexcept {
-    cancel_ = true;
+    {
+        std::lock_guard lock(mutex_);
+        cancel_ = true;
+    }
     if (stopEvent_) SetEvent(stopEvent_.get());
     framesReady_.notify_all(); buffersReady_.notify_all(); finalizeReady_.notify_all();
     if (captureThread_.joinable()) captureThread_.join();
@@ -193,6 +206,20 @@ void ScrollCapturePipeline::Recycle(Image&& image) noexcept {
     buffersReady_.notify_one();
 }
 
+bool ScrollCapturePipeline::CheckTail(bool dropped) noexcept {
+    std::unique_lock lock(mutex_);
+    if (acceptPartial_) return true;
+    // 队列为空仍可能有一帧刚被取走。必须等定位和状态发布都结束，才能决定是否关闭来源。
+    buffersReady_.wait(lock, [this] { return cancel_ || stopCapture_ || (queue_.empty() && !processing_); });
+    if (cancel_ || stopCapture_ || acceptPartial_ || (!dropped && !NeedsReview(snapshot_))) return true;
+    // 末帧因积压未能入队且没有后续帧可供验证，界面同样需要提供补截或保留部分结果的选择。
+    if (dropped && snapshot_.tracking == ScrollTrackingState::Capturing) snapshot_.tracking = ScrollTrackingState::Gap;
+    finish_ = false;
+    snapshot_.finishNeedsReview = true;
+    ++snapshot_.revision;
+    return false;
+}
+
 void ScrollCapturePipeline::CaptureLoop() noexcept {
     HRESULT error = S_OK;
     try {
@@ -222,9 +249,16 @@ void ScrollCapturePipeline::CaptureLoop() noexcept {
             due.QuadPart = -std::max<LONGLONG>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(next - std::chrono::steady_clock::now()).count() / 100);
             if (!SetWaitableTimerEx(timer.get(), &due, 0, nullptr, nullptr, nullptr, 0)) { error = LastErrorResult(); break; }
             const HANDLE events[]{stopEvent_.get(), timer.get()};
-            if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) break;
+            const auto wait = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+            if (wait != WAIT_OBJECT_0 + 1) {
+                if (wait == WAIT_FAILED) error = LastErrorResult();
+                break;
+            }
             if (finish_ && !finishAt) finishAt = Now();
-            if (finishAt && Now() - finishAt > 500) break;
+            if (finishAt && Now() - finishAt > 500) {
+                if (CheckTail(gap)) break;
+                finishAt = 0;
+            }
             CapturedScrollFrame frame;
             frame.session = session_; frame.sequence = ++sequence;
             {
@@ -251,7 +285,11 @@ void ScrollCapturePipeline::CaptureLoop() noexcept {
                 Recycle(std::move(frame.image));
                 error = S_OK;
                 // WGC 在静止时可以没有新帧。完成阶段仍等待剩余窗口，以便接收滚动惯性的末尾画面。
-                if (state == CaptureSourceState::Blocked || (state == CaptureSourceState::Paused && finish_)) break;
+                if (state == CaptureSourceState::Blocked) break;
+                if (state == CaptureSourceState::Paused && finish_) {
+                    if (CheckTail(gap)) break;
+                    finishAt = 0;
+                }
                 continue;
             }
             if (FAILED(error)) { Recycle(std::move(frame.image)); break; }
@@ -277,7 +315,10 @@ void ScrollCapturePipeline::CaptureLoop() noexcept {
             }
             if (queued) { gap = false; framesReady_.notify_one(); }
             else { gap = true; Recycle(std::move(frame.image)); }
-            if (finishAt && Now() - finishAt >= 180 && still >= 1) break;
+            if (finishAt && Now() - finishAt >= 180 && still >= 1 && queued) {
+                if (CheckTail(false)) break;
+                finishAt = 0;
+            }
         }
     } catch (...) { error = E_OUTOFMEMORY; }
     source_->Close();  // 与 Open/Read 同线程释放 GDI 或 HDR 采集资源。
@@ -337,6 +378,24 @@ void ScrollCapturePipeline::Materialize() noexcept {
     ++snapshot_.revision;
 }
 
+void ScrollCapturePipeline::FinalizeLoop() noexcept {
+    std::unique_lock lock(mutex_);
+    while (!cancel_) {
+        materialize_ = false;
+        // 即使来源在按下完成前已经停止，也要等待用户确认，不能把可靠前缀当成完整长图。
+        if (!acceptPartial_ && (stopCapture_ || NeedsReview(snapshot_))) {
+            snapshot_.finishNeedsReview = true;
+            ++snapshot_.revision;
+        } else {
+            lock.unlock();
+            Materialize();
+            lock.lock();
+        }
+        // 用户确认保留部分结果或生成失败后重试时唤醒，不重新打开来源或重新拼接。
+        finalizeReady_.wait(lock, [this] { return cancel_ || materialize_; });
+    }
+}
+
 void ScrollCapturePipeline::ProcessLoop() noexcept {
     ScrollTrackingUpdate update;
     std::uint64_t lastFullSearch = 0;
@@ -349,9 +408,12 @@ void ScrollCapturePipeline::ProcessLoop() noexcept {
             CapturedScrollFrame frame;
             {
                 std::unique_lock lock(mutex_);
+                processing_ = false;
+                if (queue_.empty()) buffersReady_.notify_all();
                 framesReady_.wait(lock, [this] { return cancel_ || producerDone_ || !queue_.empty(); });
                 if (cancel_) return;
                 if (queue_.empty() && producerDone_) break;
+                processing_ = true;
                 frame = std::move(queue_.front()); queue_.pop_front();
                 queuedBytes_ -= frame.image.byte_size(); snapshot_.stats.queued = queue_.size();
             }
@@ -381,28 +443,12 @@ void ScrollCapturePipeline::ProcessLoop() noexcept {
         retired.clear();
         if (FAILED(hr)) { std::lock_guard lock(mutex_); snapshot_.error = hr; }
         Publish(update, true);
-        Materialize();
-        // 保留模型支持分配失败后的完成重试，等待时不占用 CPU；取消会唤醒并退出。
-        while (!cancel_) {
-            std::unique_lock lock(mutex_);
-            finalizeReady_.wait(lock, [this] { return cancel_ || materialize_; });
-            if (cancel_) return;
-            materialize_ = false; lock.unlock();
-            Materialize();
-        }
     } catch (...) {
         StopCapture();
-        {
-            std::lock_guard lock(mutex_); snapshot_.error = E_OUTOFMEMORY;
-        }
-        Materialize();
-        while (!cancel_) {
-            std::unique_lock lock(mutex_);
-            finalizeReady_.wait(lock, [this] { return cancel_ || materialize_; });
-            if (cancel_) return;
-            materialize_ = false; lock.unlock(); Materialize();
-        }
+        std::lock_guard lock(mutex_);
+        snapshot_.error = E_OUTOFMEMORY;
     }
+    FinalizeLoop();
 }
 
 }  // namespace picolet

@@ -1013,6 +1013,34 @@ struct PaintTestAccess {
         }
     }
 
+    // 主动结束有缺口的采集后，状态与窗口标题都应说明范围。继续编辑清除提示后，标题仍保留。
+    // 对照模拟画面的所有像素，确保这些警示永远不会进入用户保存的截图。
+    static void TestPartialEditor(HINSTANCE instance) {
+        DesktopFrame frame;
+        frame.bounds = {0, 0, 480, 1600};
+        Check(frame.image.Resize(480, 1600) == S_OK, "无法准备部分长图");
+        for (int y = 0; y < 1600; ++y)
+            std::fill_n(frame.image.pixels().data() + 480 * y, 480, (y / 90) % 2 ? 0xfff7f9fbu : 0xffe4edf6u);
+        SelectionOverlay editor;
+        Check(editor.OpenEditor(instance, nullptr, frame, {0, 0, 480, 600},
+                                DefaultShortcuts(), AnnotationHistory{}, true) == S_OK, "无法打开部分结果");
+        RECT client{};
+        GetClientRect(editor.window_, &client);
+        Surface screen(client.right, client.bottom);
+        editor.PaintEditor(screen.dc());
+        screen.SaveEvidence(editor.window_, L"10-部分长图编辑.png");
+        Check(editor.status_ && std::wstring_view(editor.status_).find(L"仅保留已截部分") != std::wstring_view::npos,
+              "部分结果未显示提示");
+        editor.PressButton(ToolbarButton::Arrow);
+        wchar_t caption[80]{};
+        GetWindowTextW(editor.window_, caption, 80);
+        Image output;
+        Check(std::wstring_view(caption).find(L"仅保留已截部分") != std::wstring_view::npos &&
+              editor.Render(output) == S_OK && std::ranges::equal(output.pixels(), frame.image.pixels()),
+              "部分结果的标题或导出像素错误");
+        editor.Close();
+    }
+
     // Open 和 Resume 会尝试激活编辑窗口，在独立桌面运行这组用例，避免抢占用户焦点。
     // 创建失败时直接报错。测试线程退出后再关闭桌面，始终不切换用户的输入桌面。
     static void TestRecoveryOnPrivateDesktop(HINSTANCE instance) {
@@ -1028,6 +1056,7 @@ struct PaintTestAccess {
                 TestTextAnchor(instance);
                 TestToolbarPlacement(instance);
                 TestSaveAndCopy(instance);
+                TestPartialEditor(instance);
             } catch (...) { failure = std::current_exception(); }
         });
         thread.join();

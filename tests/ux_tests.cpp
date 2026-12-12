@@ -4,6 +4,7 @@
 #include <picolet/capture/gif.h>
 #include <picolet/capture/png_export.h>
 #include <picolet/desktop/gif_recording.h>
+#include <picolet/desktop/long_capture.h>
 #include <picolet/desktop/pins.h>
 #include <picolet/desktop/settings.h>
 #include <picolet/desktop/shortcut_dialog.h>
@@ -18,8 +19,10 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -513,11 +516,143 @@ void TestSettingsLayout(HINSTANCE instance, HWND owner) {
           "未打开设置窗口或取消后仍应用了快捷键草稿");
 }
 
+}  // namespace
+
+namespace picolet {
+
+// 只创建生产长截图面板，跳过 Open 中的系统输入钩子、定时器、原窗口取帧和滚动。
+// 向面板注入确认过的固定缩略图，按钮仍走实际的 WM_COMMAND 分发和完成请求。
+struct LongCaptureTestAccess {
+    static CapturePipelineSnapshot Sample() {
+        CapturePipelineSnapshot sample;
+        sample.width = 960;
+        sample.height = 1600;
+        sample.viewport = {0, 960, 960, 1600};
+        auto image = std::make_shared<Image>();
+        Check(image->Resize(192, 320) == S_OK, "创建长截图模拟预览失败");
+        // 用重复间隔的图片区和短行模拟列表，末段定位框压在同一份缩略图上便于前后比较。
+        for (int y = 0; y < image->height(); ++y) {
+            for (int x = 0; x < image->width(); ++x) {
+                const int line = y % 40;
+                auto color = 0xfff7f9fbu;
+                if (line >= 6 && line < 34 && x >= 8 && x < 42)
+                    color = (y / 40) % 2 ? 0xff87b6b0u : 0xff83a2c7u;
+                if (x >= 50 && x < 181 && (line == 19 || line == 25)) color = 0xffbecbd5u;
+                if (x >= 50 && x < 123 && line >= 8 && line < 12) color = 0xff526777u;
+                image->pixels()[static_cast<std::size_t>(y * image->width() + x)] = color;
+            }
+        }
+        sample.preview = std::move(image);
+        return sample;
+    }
+
+    static void Test(HINSTANCE instance, HWND owner) {
+        constexpr int automatic = 6003, finish = 6004, cancel = 6005, keep = 6006, resume = 6007;
+        const auto original = Sample();
+        const auto open = [&](LongCaptureSession& panel) {
+            panel.owner_ = owner;
+            Check(SUCCEEDED(panel.CreatePanel(instance, {12, 12, 250, 602})), "无法创建长截图审阅面板");
+            ShowWindow(panel.window(), SW_SHOWNOACTIVATE);
+            panel.ReviewSnapshot(original);
+        };
+        const auto checkWarning = [&](LongCaptureSession& panel, bool recoverable, const wchar_t* file) {
+            const HWND window = panel.window();
+            const auto button = [window](int id) { return GetDlgItem(window, id); };
+            Check(WindowText(button(keep)) == L"仅保留已截部分" && IsWindowEnabled(button(keep)) &&
+                  WindowText(button(cancel)) == L"取消" && !IsWindowVisible(button(finish)) &&
+                  !IsWindowVisible(button(automatic)), "未截全时仍允许普通完成或没有明确的保留选项");
+            Check(recoverable ? WindowText(button(resume)) == L"继续补截" && IsWindowEnabled(button(resume))
+                              : !IsWindowVisible(button(resume)), "继续补截入口与实际可恢复状态不符");
+            Check(panel.snapshot_.preview == original.preview && panel.snapshot_.height == original.height,
+                  "缺口出现后改变了已确认的缩略图或长度");
+            const auto picture = PrintClient(window);
+            SaveEvidence(file, picture);
+            const auto position = panel.PreviewPosition(panel.snapshot_);
+            const auto marker = static_cast<std::size_t>(position.top) * picture.width() +
+                                (position.left + position.right) / 2;
+            Check(WindowText(window).find(L"未截全") != std::wstring::npos && marker < picture.pixels().size() &&
+                  picture.pixels()[marker] == 0xffe45b04u, "未截全时未突出标记最后确认的视口");
+            // 调用与键盘钩子相同的过滤入口，不向系统发送按键。按下、抬起必须成对吞掉，
+            // 且不得留下完成消息。再检查缺口出现前排队的旧命令也无法提交部分结果。
+            constexpr UINT panelControl = WM_APP + 22;
+            MSG message{};
+            Check(panel.FilterKey(WM_KEYDOWN, {0, VK_RETURN}, true) &&
+                  panel.FilterKey(WM_KEYUP, {0, VK_RETURN}, true) &&
+                  !PeekMessageW(&message, window, panelControl, panelControl, PM_REMOVE),
+                  "缺口审阅时回车被传给原窗口或投递了完成命令");
+            panel.PostAction(ScrollAction::Finish);
+            SendMessageW(window, WM_COMMAND, finish, 0);
+            Check(!panel.finishing_ && !panel.pending_ && !panel.partial(), "未确认便结束或输出了不完整长图");
+        };
+        LongCaptureSession session;
+        open(session);
+        auto next = original;
+        next.tracking = ScrollTrackingState::Recovering;
+        next.stitchStatus = StitchStatus::Unmatched;
+        next.failure = StitchFailure::NoOverlap;
+        session.ReviewSnapshot(next);
+        Check(std::wstring_view(session.status_).find(L"恢复定位") != std::wstring_view::npos, "未提示正在恢复定位");
+        checkWarning(session, true, L"10-长截图-尝试恢复.png");
+        next.tracking = ScrollTrackingState::Gap;
+        session.ReviewSnapshot(next);
+        const std::wstring_view warning(session.status_);
+        Check(warning.find(L"缺口") != std::wstring_view::npos && warning.find(L"反向") != std::wstring_view::npos,
+              "缺口没有解释风险和补截方向");
+        checkWarning(session, true, L"10-长截图-缺口.png");
+        SendDlgItemMessageW(session.window(), resume, BM_CLICK, 0, 0);
+        Check(!session.pending_ && !session.finishing_ && !session.partial() &&
+              std::wstring_view(session.status_).find(L"缓慢反向") != std::wstring_view::npos,
+              "继续补截提前结束会话或没有说明滚回方向");
+        SaveEvidence(L"10-长截图-继续补截.png", PrintClient(session.window()));
+        session.ReviewSnapshot(original);
+        Check(WindowText(GetDlgItem(session.window(), finish)) == L"完成" &&
+              !IsWindowVisible(GetDlgItem(session.window(), keep)) && !IsWindowVisible(GetDlgItem(session.window(), resume)),
+              "重新接上原图后没有恢复正常完成操作");
+        SaveEvidence(L"10-长截图-恢复拼接.png", PrintClient(session.window()));
+
+        // 正常按完成后，最后一次取帧仍可能暴露缺口。先退回审阅，再由用户明确接受已有部分。
+        SendDlgItemMessageW(session.window(), finish, BM_CLICK, 0, 0);
+        Check(session.finishing_ && !session.partial(), "正常完成未等待尾帧确认");
+        next.finishNeedsReview = true;
+        session.ReviewSnapshot(next);
+        checkWarning(session, true, L"10-长截图-尾帧缺口.png");
+        SendDlgItemMessageW(session.window(), keep, BM_CLICK, 0, 0);
+        Check(session.finishing_ && session.partial(), "明确选择保留已截部分后没有发出部分完成请求");
+        next.finishNeedsReview = false;
+        next.finished = true;
+        session.ReviewSnapshot(next);
+        MSG command{};
+        Check(session.partial() && PeekMessageW(&command, owner, kScrollAction, kScrollAction, PM_REMOVE) &&
+              command.wParam == static_cast<WPARAM>(ScrollAction::Finish) &&
+              command.lParam == reinterpret_cast<LPARAM>(session.window()), "部分完成后未正确通知编辑入口");
+        session.Close();
+
+        // 无法继续采样的状态使用各自独立的会话，避免前一条错误留下的停止标记掩盖后续错误。
+        const auto checkStopped = [&](const CapturePipelineSnapshot& failed, const wchar_t* file) {
+            LongCaptureSession stopped;
+            open(stopped);
+            stopped.ReviewSnapshot(failed);
+            checkWarning(stopped, false, file);
+        };
+        auto failed = original;
+        failed.tracking = ScrollTrackingState::Limit;
+        checkStopped(failed, L"10-长截图-长度上限.png");
+        failed = original;
+        failed.source = CaptureSourceState::Blocked;
+        checkStopped(failed, L"10-长截图-原窗口改变.png");
+        failed = original;
+        failed.error = E_OUTOFMEMORY;
+        checkStopped(failed, L"10-长截图-采集错误.png");
+    }
+};
+}  // namespace picolet
+
+namespace {
 void RunWindowTests(const fs::path& temporary) {
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
     Check(InitCommonControlsEx(&controls) && GifRecordingSession::Register(instance, nullptr) &&
-          PinWindows::Register(instance, nullptr),
+          PinWindows::Register(instance, nullptr) && LongCaptureSession::Register(instance, nullptr),
           "注册原生窗口失败");
     const Window owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"界面验证", WS_POPUP,
                                       0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
@@ -526,6 +661,7 @@ void RunWindowTests(const fs::path& temporary) {
     TestPinMenu(instance);
     TestCaptureGuide(owner.get());
     TestSettingsLayout(instance, owner.get());
+    LongCaptureTestAccess::Test(instance, owner.get());
 }
 
 // 在新线程创建任何窗口或 COM 对象之前绑定桌面。所有窗口和 COM 资源均在本线程内销毁，

@@ -31,12 +31,19 @@ public:
     // 显示配置发生变化时停止取帧，保留原结果供完成或取消。
     void StopForDisplayChange() noexcept;
     HWND window() const noexcept { return panel_; }
+    // 仅当用户明确选择“仅保留已截部分”时返回 true。应用在 Close 前读取，用于在编辑窗口
+    // 持续提示结果可能不完整。暂时定位失败在恢复后正常完成，不会留下部分结果标记。
+    bool partial() const noexcept { return partial_; }
     // 返回只读诊断快照，便于交互夹具检查采样速率、积压和定位失败原因，不改变会话。
     CapturePipelineSnapshot Snapshot() const noexcept { return pipeline_.Snapshot(); }
 
 private:
     // 绘制回归测试使用固定快照验证脏区域，不启动采集线程或输入钩子。
     friend struct PaintTestAccess;
+    // 使用预设快照验证原生按钮、回车及尾帧复核流程，不触碰用户桌面或安装全局输入钩子。
+    friend struct LongCaptureTestAccess;
+    // bounds 为浮窗在屏幕中的物理矩形。只创建面板和按钮，不显示窗口，也不启动采集。
+    HRESULT CreatePanel(HINSTANCE instance, RECT bounds) noexcept;
     static LRESULT CALLBACK PanelProc(HWND, UINT, WPARAM, LPARAM) noexcept;
     static LRESULT CALLBACK MaskProc(HWND, UINT, WPARAM, LPARAM) noexcept;
     static LRESULT CALLBACK InputProc(HWND, UINT, WPARAM, LPARAM) noexcept;
@@ -47,6 +54,15 @@ private:
     bool FilterKey(WPARAM message, Hotkey key, bool targetForeground) noexcept;
     LRESULT Handle(UINT, WPARAM, LPARAM) noexcept;
     void Tick() noexcept;
+    // 先刷新最后可靠的视口，再检查来源与拼接状态。尾帧未通过复核时退回交互界面，
+    // 处理后续快照时以当前定位结果判断是否恢复，不能把旧的复核通知误当作新的缺口。
+    void ReviewSnapshot(const CapturePipelineSnapshot& next) noexcept;
+    // 终止来源但保留可靠图像。与仍能滚回原位置的临时缺口不同，此时不提供补截入口。
+    void BlockCapture(const wchar_t* reason) noexcept;
+    // 切换明确的部分保留动作与普通完成动作，两者使用不同按钮，避免按下时状态改变导致误触。
+    void SetReview(bool review) noexcept;
+    // 将原窗口带到前台，引导用户手动回滚。只有管线重新确认连接，才解除未截全提示。
+    void ContinueCapture() noexcept;
     // 手动滚轮输入会接管自动滚动，并在新画面尚未确认时提供最新方向。
     void HandleManualWheel(SHORT delta) noexcept;
     // 输入窗口可见时放在浮窗下方，让覆盖选区的浮窗按钮也能被点击。
@@ -61,7 +77,8 @@ private:
     // 等待当前滚轮指令的采集反馈，初次方向未知且连续无位移时尝试向上，已确定方向后到边界即暂停。
     void CheckAutomaticResponse(ULONGLONG now) noexcept;
     void Pause(const wchar_t* status) noexcept;
-    void PostAction(ScrollAction action) noexcept;
+    // 回车和普通完成只能提交完整结果。acceptPartial 仅由“仅保留已截部分”按钮传入 true。
+    void PostAction(ScrollAction action, bool acceptPartial = false) noexcept;
     void PublishAction(ScrollAction action) noexcept;
     void Layout() noexcept;
     void Paint() noexcept;
@@ -80,6 +97,7 @@ private:
     inline static LongCaptureSession* active_ = nullptr;
     HWND owner_ = nullptr, panel_ = nullptr, mask_ = nullptr, inputWindow_ = nullptr, target_ = nullptr;
     HWND autoButton_ = nullptr, finishButton_ = nullptr, cancelButton_ = nullptr;
+    HWND keepButton_ = nullptr, continueButton_ = nullptr;
     HHOOK mouseHook_ = nullptr, keyboardHook_ = nullptr;
     FontHandle font_;
     PaintBuffer paintBuffer_;
@@ -99,6 +117,7 @@ private:
     bool automatic_ = false, pendingAuto_ = false, pending_ = false;
     bool blocked_ = false, excluded_ = false;
     bool finishing_ = false;
+    bool reviewing_ = false, partial_ = false;
     bool chromiumTarget_ = false;
     // 记住已拦截的按下事件，鼠标移出或前台切换后仍成对拦截同一次按压的抬起事件。
     bool held_[256]{};

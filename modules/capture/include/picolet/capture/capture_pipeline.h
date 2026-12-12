@@ -76,6 +76,9 @@ struct CapturePipelineSnapshot {
     int width = 0, height = 0;
     RECT viewport{};
     bool finished = false;
+    // 最后画面无法确认、来源失效或达到上限时置位。此时 finished 为 false，Result 返回 E_PENDING。
+    // 标志保留到下一次 RequestFinish，避免界面轮询漏掉提示。能否继续补截由最新来源和跟踪状态决定。
+    bool finishNeedsReview = false;
     std::shared_ptr<const Image> preview;
     CapturePipelineStats stats;
 };
@@ -88,8 +91,10 @@ public:
     // 复制首帧后启动两个线程；source 所有权转移给管线，失败后可再次 Start。
     HRESULT Start(const Image& seed, Image&& annotatedSeed, std::unique_ptr<ScrollCaptureSource> source,
                   SIZE previewSize, CapturePipelineLimits limits = {}) noexcept;
-    // 完成请求使采集线程补取最终画面并停止，拼接线程排空队列后生成可重复读取的结果。
-    void RequestFinish() noexcept;
+    // 补取末尾画面并排空队列。界面正常完成传 false，末帧暴露缺口时保留来源并继续采样，
+    // 让用户反向补截。无法继续时仍保留可靠部分，界面检查 finishNeedsReview 并请用户确认。
+    // 明确接受已截部分后传 true，仅输出已确认的像素。默认 true 兼容原有无交互调用者。
+    void RequestFinish(bool acceptPartial = true) noexcept;
     // 因窗口或显示变化停止来源，保留已采集队列，允许完成已有结果。
     void StopCapture() noexcept;
     // 取消会话并唤醒所有等待，等待线程释放采集资源后再释放像素及来源对象，可重复调用。
@@ -109,6 +114,10 @@ private:
     void ProcessLoop() noexcept;
     void Recycle(Image&& image) noexcept;
     void Publish(const ScrollTrackingUpdate& update, bool forcePreview) noexcept;
+    // 停止取帧前等待末帧定位。可补截的缺口只中止本次完成请求，不关闭采集来源。
+    bool CheckTail(bool dropped) noexcept;
+    // 来源关闭后按最后确认的状态交付结果，或等待用户接受部分结果。取消可唤醒等待。
+    void FinalizeLoop() noexcept;
     void Materialize() noexcept;
     static std::uint64_t Now() noexcept;
 
@@ -132,7 +141,7 @@ private:
     std::atomic<std::uint64_t> directionTime_{0};
     std::uint64_t session_ = 0, lastPreview_ = 0, queuedBytes_ = 0;
     std::size_t capacity_ = 1;
-    bool producerDone_ = false, materialize_ = false;
+    bool producerDone_ = false, processing_ = false, materialize_ = false, acceptPartial_ = false;
     HRESULT resultError_ = E_PENDING;
 };
 

@@ -30,7 +30,7 @@ void PlaceEditorControl(HWND control, RECT bounds) noexcept {
 }
 
 HRESULT SelectionOverlay::OpenEditor(HINSTANCE instance, HWND owner, const DesktopFrame& frame, RECT anchor,
-    const ShortcutBindings& shortcuts, AnnotationHistory&& history) noexcept {
+    const ShortcutBindings& shortcuts, AnnotationHistory&& history, bool partial) noexcept {
     if (frame.image.empty() || frame.bounds.left || frame.bounds.top ||
         frame.bounds.right != frame.image.width() || frame.bounds.bottom != frame.image.height()) return E_INVALIDARG;
     editorMode_ = true;
@@ -42,7 +42,7 @@ HRESULT SelectionOverlay::OpenEditor(HINSTANCE instance, HWND owner, const Deskt
     tool_ = EditTool::Select;
     drag_ = Drag::None;
     activated_ = invalidated_ = pending_ = busy_ = closing_ = composingText_ = paletteOpen_ = false;
-    status_ = nullptr;
+    status_ = partial ? L"仅保留已截部分，请检查内容是否完整" : nullptr;
     cropping_ = false;
     cropPreview_ = {};
     MONITORINFO monitor{};
@@ -52,7 +52,8 @@ HRESULT SelectionOverlay::OpenEditor(HINSTANCE instance, HWND owner, const Deskt
     dpi_ = USER_DEFAULT_SCREEN_DPI;
     const int width = std::min<LONG>(work.right - work.left, 1200);
     const int height = std::min<LONG>(work.bottom - work.top, 850);
-    const HWND window = CreateWindowExW(WS_EX_APPWINDOW, L"Picolet.SelectionOverlay", L"Picolet 长图编辑",
+    const HWND window = CreateWindowExW(WS_EX_APPWINDOW, L"Picolet.SelectionOverlay",
+        partial ? L"Picolet 长图编辑 · 仅保留已截部分" : L"Picolet 长图编辑",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_HSCROLL | WS_VSCROLL,
         work.left + (work.right - work.left - width) / 2, work.top + (work.bottom - work.top - height) / 2,
         width, height, owner, nullptr, instance, this);

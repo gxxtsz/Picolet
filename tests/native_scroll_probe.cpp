@@ -69,6 +69,7 @@ int main(int argc, char**) {
                       << " 预览微秒=" << snapshot.stats.previewMicroseconds << '\n';
         }
         pipeline.StopCapture();
+        pipeline.RequestFinish(true);  // 诊断探针只导出已获得的可靠画面，明确允许部分结果。
         while (!pipeline.Snapshot().finished) std::this_thread::sleep_for(std::chrono::milliseconds(10));
         Image result; SeedPlacement placement; pipeline.Result(result, placement);
         SavePngFile((directory / L"pipe-result.png").c_str(), result, true);

@@ -192,7 +192,7 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             std::swprintf(status, std::size(status), L"最近完成：%d × %d 像素，固定顶部 %d，底部 %d。", document.image.width(),
                           document.image.height(), placement.fixedTop, placement.fixedBottom);
             documentMode = true;
-            hr = editor.OpenEditor(instance, window, document, anchor, DefaultShortcuts(), AnnotationHistory{});
+            hr = editor.OpenEditor(instance, window, document, anchor, DefaultShortcuts(), AnnotationHistory{}, capture.partial());
             if (SUCCEEDED(hr)) { capture.Close(); ObserveEditor(); } else capture.Retry(L"无法打开测试编辑器，请重试。");
             return 0;
         }

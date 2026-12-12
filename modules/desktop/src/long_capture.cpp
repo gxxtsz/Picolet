@@ -18,7 +18,7 @@ constexpr UINT kPause = WM_APP + 21;
 constexpr UINT kControl = WM_APP + 22;
 constexpr UINT kPrepareCapture = WM_APP + 23;
 constexpr UINT kRestoreCapture = WM_APP + 24;
-enum Controls { Automatic = 6003, FinishCapture, CancelCapture };
+enum Controls { Automatic = 6003, FinishCapture, CancelCapture, KeepPartial, ContinueCaptureCommand };
 
 // 钩子在截图线程执行，从系统异步状态读取原窗口前台时已经按住的修饰键。
 UINT InputModifiers() noexcept {
@@ -146,22 +146,8 @@ HRESULT LongCaptureSession::Open(HINSTANCE instance, HWND owner, RECT area, cons
         kInputClass, L"Picolet 长截图选区", WS_POPUP, area_.left, area_.top,
         area_.right - area_.left, area_.bottom - area_.top, owner, nullptr, instance, this);
     if (!inputWindow_) { Close(); return E_FAIL; }
-    panel_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, kPanelClass,
-        L"Picolet 长截图", WS_POPUP | WS_BORDER | WS_CLIPCHILDREN, left, top, width, height,
-        owner, nullptr, instance, this);
-    if (!panel_) { Close(); return E_FAIL; }
-    font_.reset(CreateUiFont(dpi_));
-    const auto button = [&](const wchar_t* label, int id) {
-        const HWND control = CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            0, 0, 1, 1, panel_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
-        if (control && font_) SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font_.get()), FALSE);
-        return control;
-    };
-    autoButton_ = button(L"自动滚动", Automatic);
-    finishButton_ = button(L"完成", FinishCapture);
-    cancelButton_ = button(L"取消", CancelCapture);
-    if (!autoButton_ || !finishButton_ || !cancelButton_) { Close(); return E_FAIL; }
-    Layout();
+    const auto created = CreatePanel(instance, {left, top, left + width, top + height});
+    if (FAILED(created)) { Close(); return created; }
     excluded_ = SetWindowDisplayAffinity(panel_, 0x00000011) != FALSE;
     active_ = this;
     mouseHook_ = SetWindowsHookExW(WH_MOUSE_LL, MouseHook, instance, 0);
@@ -189,6 +175,28 @@ HRESULT LongCaptureSession::Open(HINSTANCE instance, HWND owner, RECT area, cons
     return S_OK;
 }
 
+HRESULT LongCaptureSession::CreatePanel(HINSTANCE instance, RECT bounds) noexcept {
+    panel_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, kPanelClass,
+        L"Picolet 长截图", WS_POPUP | WS_BORDER | WS_CLIPCHILDREN, bounds.left, bounds.top,
+        bounds.right - bounds.left, bounds.bottom - bounds.top, owner_, nullptr, instance, this);
+    if (!panel_) return LastErrorResult();
+    font_.reset(CreateUiFont(dpi_));
+    const auto button = [&](const wchar_t* label, int id) {
+        const HWND control = CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+            0, 0, 1, 1, panel_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
+        if (control && font_) SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font_.get()), FALSE);
+        return control;
+    };
+    autoButton_ = button(L"自动滚动", Automatic);
+    finishButton_ = button(L"完成", FinishCapture);
+    cancelButton_ = button(L"取消", CancelCapture);
+    keepButton_ = button(L"仅保留已截部分", KeepPartial);
+    continueButton_ = button(L"继续补截", ContinueCaptureCommand);
+    if (!autoButton_ || !finishButton_ || !cancelButton_ || !keepButton_ || !continueButton_) return E_FAIL;
+    Layout();
+    return S_OK;
+}
+
 void LongCaptureSession::Close() noexcept {
     if (active_ == this) active_ = nullptr;
     if (mouseHook_) UnhookWindowsHookEx(std::exchange(mouseHook_, nullptr));
@@ -202,7 +210,8 @@ void LongCaptureSession::Close() noexcept {
     if (inputWindow_) DestroyWindow(std::exchange(inputWindow_, nullptr));
     if (mask_) DestroyWindow(std::exchange(mask_, nullptr));
     target_ = owner_ = nullptr;
-    autoButton_ = finishButton_ = cancelButton_ = nullptr;
+    autoButton_ = finishButton_ = cancelButton_ = keepButton_ = continueButton_ = nullptr;
+    reviewing_ = partial_ = blocked_ = pending_ = finishing_ = false;
     font_.reset();
     snapshot_ = {};
     paintBuffer_.Reset();
@@ -214,14 +223,12 @@ HRESULT LongCaptureSession::Finish(Image& image, SeedPlacement& placement) const
 
 void LongCaptureSession::Retry(const wchar_t* message) noexcept {
     pending_ = false;
-    Pause(message);
+    if (partial_) BlockCapture(message);
+    else Pause(message);
 }
 
 void LongCaptureSession::StopForDisplayChange() noexcept {
-    blocked_ = true;
-    pipeline_.StopCapture();
-    Pause(L"显示配置已变化，请完成当前长图或取消后重新框选。");
-    ShowInputWindow(false);
+    BlockCapture(L"显示配置已变化，无法继续补截。可保留已截部分或取消后重新框选。");
     if (mask_) ShowWindow(mask_, SW_HIDE);
     RECT rect{};
     MONITORINFO monitor{};
@@ -370,8 +377,9 @@ bool LongCaptureSession::FilterKey(WPARAM message, Hotkey key, bool targetForegr
     const bool toggle = !key.modifiers && key.key == VK_SPACE;
     if (cancel || finish || toggle) {
         if (!pending_) {
-            if (toggle && !cancel) PostMessageW(panel_, WM_COMMAND, Automatic, 0);
-            else PostMessageW(panel_, kControl, static_cast<WPARAM>(cancel ? ScrollAction::Cancel : ScrollAction::Finish), 0);
+            if (cancel) PostMessageW(panel_, kControl, static_cast<WPARAM>(ScrollAction::Cancel), 0);
+            else if (toggle) PostMessageW(panel_, WM_COMMAND, Automatic, 0);
+            else if (!reviewing_) PostMessageW(panel_, kControl, static_cast<WPARAM>(ScrollAction::Finish), 0);
         }
         held = true;
         return true;
@@ -387,6 +395,7 @@ LRESULT LongCaptureSession::Handle(UINT message, WPARAM wparam, LPARAM lparam) n
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: Paint(); return 0;
+    case WM_PRINTCLIENT: PaintContents(reinterpret_cast<HDC>(wparam)); return 0;
     case kPrepareCapture:
         if (static_cast<std::uint64_t>(wparam) == pipeline_.session()) {
             if (!pending_ && !blocked_) { ShowWindow(panel_, SW_HIDE); DwmFlush(); }
@@ -401,7 +410,7 @@ LRESULT LongCaptureSession::Handle(UINT message, WPARAM wparam, LPARAM lparam) n
     case WM_CLOSE: PostAction(ScrollAction::Cancel); return 0;
     case kControl: PostAction(static_cast<ScrollAction>(wparam)); return 0;
     case kPause:
-        if (!finishing_) Pause(L"自动滚动已暂停，可手动滚动或继续。");
+        if (!finishing_ && !reviewing_) Pause(L"自动滚动已暂停，可手动滚动或继续。");
         return 0;
     case kInput: {
         const auto delta = static_cast<SHORT>(LOWORD(wparam));
@@ -413,8 +422,10 @@ LRESULT LongCaptureSession::Handle(UINT message, WPARAM wparam, LPARAM lparam) n
     case WM_COMMAND:
         if (pending_ || (finishing_ && LOWORD(wparam) != CancelCapture)) return 0;
         switch (LOWORD(wparam)) {
-        case Automatic: ToggleAutomatic(); break;
+        case Automatic: if (!reviewing_) ToggleAutomatic(); break;
         case FinishCapture: PostAction(ScrollAction::Finish); break;
+        case KeepPartial: PostAction(ScrollAction::Finish, true); break;
+        case ContinueCaptureCommand: ContinueCapture(); break;
         case CancelCapture: PostAction(ScrollAction::Cancel); break;
         }
         return 0;
@@ -534,6 +545,80 @@ void LongCaptureSession::Pause(const wchar_t* status) noexcept {
     Status(status);
 }
 
+void LongCaptureSession::SetReview(bool review) noexcept {
+    if (reviewing_ == review) return;
+    reviewing_ = review;
+    if (panel_) {
+        SetWindowTextW(panel_, review ? L"Picolet 长截图 · 未截全" : L"Picolet 长截图");
+        Layout();
+    }
+}
+
+void LongCaptureSession::BlockCapture(const wchar_t* reason) noexcept {
+    blocked_ = true;
+    if (!partial_) finishing_ = false;
+    pipeline_.StopCapture();
+    ShowInputWindow(false);
+    Pause(reason);
+    SetReview(true);
+    if (continueButton_) ShowWindow(continueButton_, SW_HIDE);
+}
+
+void LongCaptureSession::ContinueCapture() noexcept {
+    if (!reviewing_ || blocked_) return;
+    if (target_ && !TargetForeground()) {
+        SetForegroundWindow(target_);
+        if (!TargetForeground()) {
+            Status(L"请先切回原窗口，再缓慢反向滚动到与橙框内容重叠的位置。");
+            return;
+        }
+    }
+    ShowInputWindow(true);
+    Status(L"在选区内缓慢反向滚动，与橙框内容重叠后再沿原方向补截。");
+}
+
+void LongCaptureSession::ReviewSnapshot(const CapturePipelineSnapshot& next) noexcept {
+    const auto oldTracking = snapshot_.tracking;
+    const auto oldSource = snapshot_.source;
+    const bool newFrame = snapshot_.stats.processed != next.stats.processed;
+    UpdateSnapshot(next);
+    const bool rejected = finishing_ && next.finishNeedsReview;
+    if (finishing_ && !rejected) {
+        if (next.finished) PublishAction(ScrollAction::Finish);
+        return;
+    }
+    if (rejected) finishing_ = false;
+    if (blocked_) return;
+    if (next.source == CaptureSourceState::Blocked)
+        return BlockCapture(L"原窗口或显示配置已变化，无法继续补截。可保留已截部分或取消后重新框选。");
+    if (FAILED(next.error))
+        return BlockCapture(L"采集遇到资源或图像错误，无法继续补截。可保留已截部分或取消。");
+    if (next.tracking == ScrollTrackingState::Limit)
+        return BlockCapture(L"已达到长图大小上限，无法继续补截。可保留已截部分或取消。");
+
+    const bool changed = oldTracking != next.tracking || oldSource != next.source;
+    if (next.source == CaptureSourceState::Paused || next.tracking != ScrollTrackingState::Capturing) {
+        if (!reviewing_ || changed || rejected) {
+            if (next.source == CaptureSourceState::Paused)
+                Pause(L"原窗口失去焦点，采集已暂停。请切回原窗口检查是否需要补截。");
+            else if (next.tracking == ScrollTrackingState::Recovering)
+                Pause(L"正在恢复定位。请稍候，若仍未接上，请缓慢反向滚动。");
+            else Pause(L"出现拼接缺口，请缓慢反向滚动至与橙框内容重叠，再继续补截。");
+            SetReview(true);
+        }
+        return;
+    }
+    // 队列满时最后一帧可能未送达，旧视口仍处于正常跟踪状态。至少等到下一次真实定位，
+    // 避免定时器反复读到同一份旧快照就自动解除警告。
+    if (rejected) {
+        Pause(L"最后画面尚未确认，请检查橙框位置，缓慢滚动继续补截。");
+        SetReview(true);
+    } else if (reviewing_ && (newFrame || changed)) {
+        SetReview(false);
+        Status(L"已重新接上，可继续滚动或完成。");
+    }
+}
+
 void LongCaptureSession::Tick() noexcept {
     const bool targetForeground = TargetForeground();
     ShowInputWindow(targetForeground && !blocked_);
@@ -541,42 +626,25 @@ void LongCaptureSession::Tick() noexcept {
     const auto fresh = pipeline_.Snapshot();
     if (!fresh.session || fresh.session != pipeline_.session()) return;
     const auto oldMotion = snapshot_.stats.motion;
-    const auto oldTracking = snapshot_.tracking;
     const auto oldStitch = snapshot_.stitchStatus;
-    UpdateSnapshot(fresh);
-    if (finishing_) {
-        if (snapshot_.finished) PublishAction(ScrollAction::Finish);
-        return;
-    }
-    if (blocked_) return;
+    const bool wasReviewing = reviewing_;
+    ReviewSnapshot(fresh);
+    if (pending_ || finishing_ || blocked_) return;
     RECT rect{};
     if (!IsWindow(target_) || IsIconic(target_) || !GetWindowRect(target_, &rect) || !EqualRect(&rect, &targetRect_) ||
-        GetDpiForWindow(target_) != targetDpi_ || snapshot_.source == CaptureSourceState::Blocked) {
-        blocked_ = true; pipeline_.StopCapture();
-        Pause(L"原窗口或显示配置已变化，请完成当前长图或重新框选。");
+        GetDpiForWindow(target_) != targetDpi_) {
+        BlockCapture(L"原窗口已变化，无法继续补截。可保留已截部分或取消后重新框选。");
         return;
     }
-    if (FAILED(snapshot_.error)) {
-        blocked_ = true; pipeline_.StopCapture();
-        Pause(L"采集遇到资源或图像错误，已保留可靠结果，可完成或取消。");
-        return;
-    }
-    if (snapshot_.tracking == ScrollTrackingState::Limit) {
-        blocked_ = true; Pause(L"已达到长图大小上限，请点击完成。"); return;
-    }
+    if (reviewing_ || wasReviewing) return;
     if (!targetForeground) {
         if (automatic_) Pause(L"原窗口失去焦点，自动滚动已暂停。");
         return;
     }
     POINT cursor{}; GetCursorPos(&cursor);
     if (automatic_ && !PtInRect(&area_, cursor)) Pause(L"鼠标已移出选区，自动滚动已暂停。");
-    if (snapshot_.tracking == ScrollTrackingState::Gap) {
-        Pause(L"当前画面无法连接已截内容，请缓慢反向滚回重叠位置补截。");
-        return;
-    }
-    if (snapshot_.tracking == ScrollTrackingState::Recovering) Status(L"正在连续跟踪，尝试从中间帧恢复定位…");
-    else if (snapshot_.stitchStatus == StitchStatus::Calibrating) Status(L"正在识别固定区域，请继续滚动。");
-    else if (oldTracking != ScrollTrackingState::Capturing || oldStitch == StitchStatus::Calibrating || snapshot_.stats.motion != oldMotion) {
+    if (snapshot_.stitchStatus == StitchStatus::Calibrating) Status(L"正在识别固定区域，请继续滚动。");
+    else if (oldStitch == StitchStatus::Calibrating || snapshot_.stats.motion != oldMotion) {
         Status(automatic_ ? L"正在自动滚动并连续拼接，可随时暂停。" : L"已拼接，可继续快速向上或向下滚动。");
     }
     const auto now = GetTickCount64();
@@ -592,13 +660,14 @@ void LongCaptureSession::Tick() noexcept {
         commandMotion_ = snapshot_.stats.motion; commandProcessed_ = snapshot_.stats.processed;
     }
 }
-void LongCaptureSession::PostAction(ScrollAction action) noexcept {
+void LongCaptureSession::PostAction(ScrollAction action, bool acceptPartial) noexcept {
     if (pending_) return;
     if (action == ScrollAction::Finish) {
-        if (finishing_) return;
-        Pause(L"正在处理最后画面，请稍候…");
+        if (finishing_ || acceptPartial != reviewing_) return;
+        partial_ = acceptPartial;
+        Pause(acceptPartial ? L"正在保留已截部分，请稍候…" : L"正在处理最后画面，请稍候…");
         finishing_ = true;
-        pipeline_.RequestFinish();
+        pipeline_.RequestFinish(acceptPartial);
         return;
     }
     PublishAction(action);
@@ -627,13 +696,17 @@ void LongCaptureSession::Layout() noexcept {
     GetClientRect(panel_, &client);
     const int gap = Dip(12, dpi_), height = Dip(29, dpi_);
     const int bottom = client.bottom - gap;
-    const auto place = [&](HWND control, int x, int y, int width) {
-        SetWindowPos(control, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    const auto place = [&](HWND control, int x, int y, int width, bool visible) {
+        if (control) SetWindowPos(control, nullptr, x, y, width, height,
+            SWP_NOZORDER | SWP_NOACTIVATE | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     };
-    const int inner = client.right - gap * 2, half = (inner - gap) / 2;
-    place(finishButton_, gap, bottom - height, half);
-    place(cancelButton_, gap * 2 + half, bottom - height, half);
-    place(autoButton_, gap, bottom - height * 2 - gap, inner);
+    const int inner = client.right - gap * 2;
+    const int primary = reviewing_ ? inner - gap - Dip(64, dpi_) : (inner - gap) / 2;
+    place(finishButton_, gap, bottom - height, primary, !reviewing_);
+    place(keepButton_, gap, bottom - height, primary, reviewing_);
+    place(cancelButton_, gap * 2 + primary, bottom - height, inner - primary - gap, true);
+    place(autoButton_, gap, bottom - height * 2 - gap, inner, !reviewing_);
+    place(continueButton_, gap, bottom - height * 2 - gap, inner, reviewing_ && !blocked_);
     previewRect_ = {gap, Dip(58, dpi_), client.right - gap, bottom - height * 2 - gap * 2 - Dip(62, dpi_)};
     InvalidateRect(panel_, nullptr, FALSE);
 }
@@ -658,6 +731,7 @@ RECT LongCaptureSession::PreviewPosition(const CapturePipelineSnapshot& snapshot
     const auto view = snapshot.viewport;
     RECT position{fitted.left, fitted.top + MulDiv(view.top, fitted.bottom - fitted.top, snapshot.height),
                   fitted.right, fitted.top + MulDiv(view.bottom, fitted.bottom - fitted.top, snapshot.height)};
+    position.top = std::min(position.top, std::max(fitted.top, fitted.bottom - 2));
     position.bottom = std::min(fitted.bottom, std::max(position.top + 2, position.bottom));
     return position;
 }
@@ -669,12 +743,16 @@ void LongCaptureSession::UpdateSnapshot(const CapturePipelineSnapshot& next) noe
             InvalidateRect(panel_, &label, FALSE);
         }
         if (next.preview != snapshot_.preview) {
-            InvalidateRect(panel_, &previewRect_, FALSE);
+            if (reviewing_ && bool(next.preview) != bool(snapshot_.preview)) InvalidateRect(panel_, nullptr, FALSE);
+            else InvalidateRect(panel_, &previewRect_, FALSE);
         } else {
             const auto previous = PreviewPosition(snapshot_), current = PreviewPosition(next);
             if (!EqualRect(&previous, &current)) {
-                if (!IsRectEmpty(&previous)) InvalidateRect(panel_, &previous, FALSE);
-                if (!IsRectEmpty(&current)) InvalidateRect(panel_, &current, FALSE);
+                if (reviewing_) InvalidateRect(panel_, &previewRect_, FALSE);
+                else {
+                    if (!IsRectEmpty(&previous)) InvalidateRect(panel_, &previous, FALSE);
+                    if (!IsRectEmpty(&current)) InvalidateRect(panel_, &current, FALSE);
+                }
             }
         }
     }
@@ -696,23 +774,38 @@ void LongCaptureSession::PaintContents(HDC dc) const noexcept {
     Fill(dc, client, RGB(255, 255, 255));
     const auto old = font_ ? SelectObject(dc, font_.get()) : nullptr;
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB(24, 30, 40));
+    const COLORREF warning = RGB(161, 61, 5);
+    SetTextColor(dc, reviewing_ ? warning : RGB(24, 30, 40));
     RECT title{Dip(12, dpi_), Dip(9, dpi_), client.right - Dip(12, dpi_), Dip(30, dpi_)};
-    DrawTextW(dc, L"长截图", -1, &title, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    const bool preview = snapshot_.preview && !snapshot_.preview->empty() && snapshot_.height > 0;
+    const auto heading = !reviewing_ ? L"长截图" : preview ? L"未截全 · 橙框为最后接上位置" : L"长截图 · 未截全";
+    DrawTextW(dc, heading, -1, &title, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     wchar_t dimension[80]{};
-    std::swprintf(dimension, std::size(dimension), L"%d × %d 像素", snapshot_.width, snapshot_.height);
+    if (reviewing_)
+        std::swprintf(dimension, std::size(dimension), L"已截高度 %d 像素", snapshot_.height);
+    else std::swprintf(dimension, std::size(dimension), L"%d × %d 像素", snapshot_.width, snapshot_.height);
     RECT label = DimensionRect();
     SetTextColor(dc, RGB(95, 101, 112));
     DrawTextW(dc, dimension, -1, &label, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     Fill(dc, previewRect_, RGB(240, 242, 245));
-    if (snapshot_.preview && !snapshot_.preview->empty() && snapshot_.height > 0) {
+    if (preview) {
         const RECT fitted = FitImage(*snapshot_.preview, previewRect_);
         DrawImage(dc, *snapshot_.preview, fitted);
-        const auto position = PreviewPosition(snapshot_);
-        SetDCBrushColor(dc, RGB(0, 139, 110));
-        FrameRect(dc, &position, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        auto position = PreviewPosition(snapshot_);
+        if (reviewing_) {
+            // 超长截图在缩略图上可能仅有几像素宽。横向延伸提示框，纵向仍对应最后接上的视口。
+            position.left = std::max(previewRect_.left, position.left - Dip(12, dpi_));
+            position.right = std::min(previewRect_.right, position.right + Dip(12, dpi_));
+        }
+        SetDCBrushColor(dc, reviewing_ ? RGB(228, 91, 4) : RGB(0, 139, 110));
+        const int thickness = reviewing_ ? Dip(3, dpi_) : 1;
+        for (int i = 0; i < thickness && !IsRectEmpty(&position); ++i) {
+            FrameRect(dc, &position, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            InflateRect(&position, -1, -1);
+        }
     }
     RECT status = StatusRect();
+    if (reviewing_) SetTextColor(dc, warning);
     DrawTextW(dc, status_, -1, &status, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
     if (old) SelectObject(dc, old);
 }
