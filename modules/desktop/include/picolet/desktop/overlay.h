@@ -7,6 +7,8 @@
 #include <picolet/desktop/toolbar.h>
 #include <picolet/win32.h>
 
+#include <array>
+
 namespace picolet {
 
 inline constexpr UINT kOverlayAction = WM_APP + 2;
@@ -92,8 +94,13 @@ private:
     LRESULT Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept;
 
     void Command(Shortcut shortcut) noexcept;
+    // 标注工具切换时恢复该工具的上次选择。调整已选对象只写入标注历史，不改新笔画的默认值。
     void PressButton(ToolbarButton button) noexcept;
+    // 从滑块读取画笔线宽或文字、序号的大小。拖动结束时才保存偏好，避免每个刻度都写注册表。
     void AdjustSize() noexcept;
+    // 按工具分别记忆颜色、线宽、字号与填充。只记录样式，绝不记录画布坐标、文字或图片。
+    void RememberToolStyle() noexcept;
+    void RestoreToolStyle() noexcept;
     // 取消最内层交互。没有可退回的操作时，长图须明确确认才允许丢弃。
     void CancelCurrent() noexcept;
     // 新范围确定后才提交重选动作。若失败则还原旧选区和标注，剪贴板不变。
@@ -114,10 +121,14 @@ private:
     // 应用已经校验的选区，保留现有标注位置。主动重选时统一交给重选历史处理。
     void ChooseArea(RECT selected) noexcept;
     void BeginDrag(POINT point) noexcept;
-    void UpdateDrag(POINT point) noexcept;
-    void EndDrag(POINT point) noexcept;
+    // 坐标使用原图物理像素，shift 取自对应鼠标消息。预览和抬键提交共用相同约束。
+    void UpdateDrag(POINT point, bool shift = false) noexcept;
+    void EndDrag(POINT point, bool shift = false) noexcept;
+    // 在选区内部将直线端点吸附到 45 度倍角，或将形状约束为等宽高。跨屏负坐标也适用。
+    POINT ConstrainMark(POINT first, POINT point, EditTool tool) const noexcept;
     void AbortDrag() noexcept;
     unsigned HitEdges(POINT point) const noexcept;
+    // 按当前工具创建草稿，序号从历史中推算。取消草稿不会占用序号。
     Annotation MakeMark(POINT point) const noexcept;
     // point 始终是用户点击的原图坐标。独立输入区仅用于编辑，不参与输出坐标及换行计算。
     // original 非空时加载已提交文字；所有输入仍作为草稿，提交前不改动原对象与历史。
@@ -127,7 +138,8 @@ private:
     // 对象命中从顶层向下查找。拖动全程保留初始笔画，以原图位移或箭头端点生成候选。
     // 未命中返回 false，交由普通选区调整或长图平移。取消时保留原图及重做分支。
     bool BeginObject(POINT point) noexcept;
-    void UpdateObject(POINT point) noexcept;
+    // 调整端点时可用 Shift 约束方向。平移整笔时不改变原形状。
+    void UpdateObject(POINT point, bool shift) noexcept;
     void EndObject(bool commit) noexcept;
     bool ObjectDragging() const noexcept { return drag_ == Drag::Object || drag_ == Drag::First || drag_ == Drag::Last; }
     // 绘制选中轮廓与抓手。预览仅临时替换当前层，在所有上层遮挡之前合成，绝不写入历史。
@@ -258,6 +270,8 @@ private:
     EditTool shape_ = EditTool::Rectangle;
     Drag drag_ = Drag::None;
     ToolbarStyle style_;
+    // 即使当前用户没有注册表写权限，也能在本次编辑中记住各工具的设置。
+    std::array<std::optional<ToolbarStyle>, static_cast<std::size_t>(EditTool::Redact) + 1> styles_{};
     wchar_t historyStatus_[80]{};  // 供状态标签持有，直到下一次编辑或布局。
     const wchar_t* status_ = nullptr;
     bool activated_ = false;

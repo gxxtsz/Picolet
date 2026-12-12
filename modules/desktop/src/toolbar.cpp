@@ -27,6 +27,18 @@ constexpr bool IsSwatch(Button button) noexcept { return button >= Button::Red &
 constexpr bool IsShape(EditTool tool) noexcept {
     return tool == EditTool::Rectangle || tool == EditTool::Ellipse || tool == EditTool::Line;
 }
+// 同一个原生滑块随工具切换数值含义。绘制标签、原生控件名和悬停提示使用同一组名称。
+constexpr bool UsesTextSize(EditTool tool) noexcept {
+    return tool == EditTool::Text || tool == EditTool::Number;
+}
+constexpr const wchar_t* SizeName(EditTool tool) noexcept {
+    switch (tool) {
+    case EditTool::Text: return L"字号";
+    case EditTool::Number: return L"大小";
+    case EditTool::Highlighter: return L"笔宽";
+    default: return L"粗细";
+    }
+}
 
 struct ControlSpec {
     const wchar_t* name;
@@ -38,6 +50,7 @@ constexpr std::array<ControlSpec, Index(Button::Count)> kControls{{
     {L"调整选区"}, {L"重选"}, {L"全屏", Shortcut::Fullscreen},
     {L"长截图", Shortcut::LongCapture}, {L"录制 GIF"},
     {L"形状"}, {L"箭头"}, {L"画笔"}, {L"文字"}, {L"马赛克"},
+    {L"自动编号"}, {L"荧光笔"}, {L"实心遮挡"},
     {L"撤销", Shortcut::Undo}, {L"重做", Shortcut::Redo},
     {L"贴图", Shortcut::Pin}, {L"另存为 PNG", Shortcut::Save}, {L"取消", Shortcut::Cancel},
     {L"完成并复制", Shortcut::Copy}, {L"更多操作"}, {L"保存并复制", Shortcut::Count, kSaveAndCopyHotkey},
@@ -153,6 +166,24 @@ void Glyph(Graphics& g, Button button, RECT rect, UINT dpi, COLORREF ink, COLORR
         g.FillRectangle(&fill, 4, 4, 8, 8);
         g.FillRectangle(&fill, 12, 12, 8, 8);
         break;
+    case Button::Number:
+        g.DrawEllipse(&pen, 3, 3, 18, 18);
+        line({{9, 10}, {12, 7.5f}, {12, 16}});
+        line({{9, 16}, {15, 16}});
+        break;
+    case Button::Highlighter:
+        // 宽斜头与画笔尖头区分，底部的笔迹在选中时显示实际高亮颜色。
+        line({{5, 12}, {15, 2}, {21, 8}, {11, 18}, {5, 12}});
+        line({{7, 14}, {4, 17}, {9, 17}, {10, 16}});
+        line({{8, 9}, {14, 15}});
+        Rounded(g, {3, 20, 18, 3}, 1.0f, swatch, &border);
+        break;
+    case Button::Redact:
+        // 在两行文字之间显示不透明色块，与马赛克的棋盘格形成独立轮廓。
+        line({{4, 5}, {17, 5}});
+        Rounded(g, {2, 8, 20, 8}, 1.5f, swatch, &ink);
+        line({{4, 19}, {12, 19}});
+        break;
     case Button::Undo:
     case Button::Redo:
         if (button == Button::Redo) {
@@ -217,6 +248,9 @@ bool Active(Button button, const ToolbarView& view) noexcept {
     case Button::Pen: return view.tool == EditTool::Pen;
     case Button::Text: return view.tool == EditTool::Text;
     case Button::Mosaic: return view.tool == EditTool::Mosaic;
+    case Button::Number: return view.tool == EditTool::Number;
+    case Button::Highlighter: return view.tool == EditTool::Highlighter;
+    case Button::Redact: return view.tool == EditTool::Redact;
     case Button::Outline: return !view.style.filled;
     case Button::Solid: return view.style.filled;
     case Button::Color: return view.paletteOpen;
@@ -232,6 +266,9 @@ Button ToolButton(EditTool tool) noexcept {
     case EditTool::Pen: return Button::Pen;
     case EditTool::Text: return Button::Text;
     case EditTool::Mosaic: return Button::Mosaic;
+    case EditTool::Number: return Button::Number;
+    case EditTool::Highlighter: return Button::Highlighter;
+    case EditTool::Redact: return Button::Redact;
     default: return Button::Shapes;
     }
 }
@@ -425,6 +462,9 @@ bool CaptureToolbar::Create(HWND parent, HINSTANCE instance, const ShortcutBindi
         };
         if (button == Button::LongCapture) explain(L" · 滚动拼接选区内的内容");
         if (button == Button::RecordGif) explain(L" · 录制选区内的动态画面");
+        if (button == Button::Number) explain(L" · 单击依次添加序号");
+        if (button == Button::Highlighter) explain(L" · 拖动添加半透明笔迹");
+        if (button == Button::Redact) explain(L" · 拖出不透明矩形遮住内容");
         if (button == Button::Copy) explain(L" · 将带标注的图片复制到剪贴板");
         if (button == Button::Cancel) explain(L" · 取消当前操作，或放弃本次截图");
         if (i == Index(Button::Undo)) undoTip_ = label;
@@ -609,8 +649,9 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     std::array<RECT, kCount> boxes{};
     // 折叠的控件数量只取决于可用宽度和会话类型。切换工具、展开颜色或撤销不会使主按钮跳行。
     constexpr Button collapseOrder[]{
-        Button::Reselect, Button::Redo, Button::Fullscreen, Button::RecordGif, Button::LongCapture,
-        Button::Pin, Button::Pen, Button::Mosaic, Button::Undo, Button::Shapes, Button::Save,
+        Button::Reselect, Button::Redo, Button::Fullscreen, Button::Number, Button::Highlighter,
+        Button::RecordGif, Button::LongCapture, Button::Pin, Button::Pen, Button::Mosaic,
+        Button::Redact, Button::Undo, Button::Shapes, Button::Save,
         Button::Text, Button::Arrow, Button::Select, Button::Cancel
     };
     Rows main{inner, mainButton, spacing};
@@ -643,7 +684,7 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
         };
         if (selected) {
             group(Button::Select, view.document ? Button::Select : Button::RecordGif, 0);
-            group(Button::Shapes, Button::Mosaic, 1);
+            group(Button::Shapes, Button::Redact, 1);
             group(Button::Undo, Button::Redo, 2);
             group(Button::Pin, Button::Save, 3);
             group(Button::Cancel, Button::Cancel, 4);
@@ -664,7 +705,7 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     // 窄屏仍有标注槽位时，优先显示当前工具。仅在同组等宽替换，保证复制、取消和更多始终在原位。
     const auto tool = ToolButton(view.tool);
     if (selected && view.tool != EditTool::Select && overflow_[Index(tool)]) {
-        for (auto i = Index(Button::Mosaic); i >= Index(Button::Shapes); --i) {
+        for (auto i = Index(Button::Redact); i >= Index(Button::Shapes); --i) {
             if (overflow_[i]) continue;
             overflow_[i] = true;
             overflow_[Index(tool)] = false;
@@ -676,9 +717,10 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     Rows options{inner, optionButton, spacing};
     const bool shapes = IsShape(view.tool);
     const bool fillControls = shapes && view.tool != EditTool::Line;
-    const bool hasOptions = selected && (shapes || view.tool == EditTool::Arrow ||
-                                        view.tool == EditTool::Pen || view.tool == EditTool::Text);
-    const bool hasSize = hasOptions && (!fillControls || !view.style.filled);
+    const bool hasOptions = selected && (shapes || view.tool == EditTool::Arrow || view.tool == EditTool::Pen ||
+                                        UsesTextSize(view.tool) || view.tool == EditTool::Highlighter ||
+                                        view.tool == EditTool::Redact);
+    const bool hasSize = hasOptions && view.tool != EditTool::Redact && (!fillControls || !view.style.filled);
     if (hasOptions) {
         if (shapes) {
             for (auto i = Index(Button::Rectangle); i <= Index(Button::Line); ++i) options.Add(boxes[i], optionButton);
@@ -782,10 +824,10 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     const auto reuse = controls_[Index(Button::ReuseArea)];
     if (bool(IsWindowEnabled(reuse)) != view.reuseArea) EnableWindow(reuse, view.reuseArea);
     if (hasSize) {
-        const bool text = view.tool == EditTool::Text;
+        const bool text = UsesTextSize(view.tool);
         const HWND slider = controls_[Index(Button::Size)];
         value_ = text ? view.style.textSize : view.style.width;
-        const wchar_t* name = text ? L"字号" : L"粗细";
+        const wchar_t* name = SizeName(view.tool);
         if (lstrcmpW(tooltipText_[Index(Button::Size)].data(), name)) {
             SetWindowTextW(slider, name);
             UpdateTip(Button::Size, name);
@@ -872,7 +914,8 @@ std::optional<ToolbarButton> CaptureToolbar::Clicked(WPARAM command, LPARAM send
     group({Button::SaveAndCopy, Button::Pin, Button::Save});
     group({Button::ExactSize, Button::ReuseArea, Button::SnapWindow, Button::Magnifier});
     group({Button::Select, Button::Reselect, Button::Fullscreen, Button::LongCapture, Button::RecordGif});
-    group({Button::Shapes, Button::Arrow, Button::Pen, Button::Text, Button::Mosaic});
+    group({Button::Shapes, Button::Arrow, Button::Pen, Button::Text, Button::Mosaic,
+           Button::Number, Button::Highlighter, Button::Redact});
     group({Button::Undo, Button::Redo});
     group({Button::Cancel});
     if (GetMenuItemCount(menu.get()) <= 0) return std::nullopt;
@@ -901,7 +944,7 @@ int CaptureToolbar::SliderValue() const noexcept {
 void CaptureToolbar::SetValue(int value) noexcept {
     if (value_ == value) return;
     value_ = value;
-    if (view_.tool == EditTool::Text) view_.style.textSize = value;
+    if (UsesTextSize(view_.tool)) view_.style.textSize = value;
     else view_.style.width = value;
     if (!IsRectEmpty(&valueLabel_)) InvalidateRect(parent_, &valueLabel_, FALSE);
 }
@@ -968,7 +1011,7 @@ void CaptureToolbar::Paint(HDC dc) const noexcept {
     RECT statusText = status_;
     InflateRect(&statusText, -Dip(8, dpi_), 0);
     Caption(dc, statusText, statusText_, colors_.ink, DT_LEFT);
-    Caption(dc, sizeLabel_, view_.tool == EditTool::Text ? L"字号" : L"粗细", colors_.muted, DT_CENTER);
+    Caption(dc, sizeLabel_, SizeName(view_.tool), colors_.muted, DT_CENTER);
     wchar_t number[12]{};
     std::swprintf(number, std::size(number), L"%d", value_);
     Caption(dc, valueLabel_, number, colors_.ink, DT_CENTER);
@@ -1026,7 +1069,14 @@ bool CaptureToolbar::DrawButton(const DRAWITEMSTRUCT& item) const noexcept {
             Rounded(graphics, swatch, static_cast<float>(Dip(3, dpi_)),
                     kToolbarColors[Index(button) - Index(Button::Red)], colors_.contrast ? &ink : &colors_.border);
         } else if (!copy || withCheck) {
-            Glyph(graphics, button, glyph, dpi_, ink, kToolbarColors[view_.style.color],
+            auto swatch = kToolbarColors[view_.style.color];
+            if (button == Button::Highlighter || button == Button::Redact) {
+                // 未激活时不借用其它工具的颜色。高对比度主题依赖系统前景色辨识图标，
+                // 参数栏中的独立色块仍准确反映导出所用的颜色。
+                if (colors_.contrast) swatch = ink;
+                else if (!active) swatch = button == Button::Highlighter ? kToolbarColors[1] : kToolbarColors[5];
+            }
+            Glyph(graphics, button, glyph, dpi_, ink, swatch,
                   colors_.contrast ? ink : colors_.alert, colors_.contrast ? ink : colors_.border);
         }
     }

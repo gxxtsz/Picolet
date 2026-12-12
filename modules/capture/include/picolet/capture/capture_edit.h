@@ -22,7 +22,7 @@ RECT ResizeSelection(RECT selection, unsigned edges, POINT delta, const RECT& bo
 // 按鼠标位置选取单台显示器的完整物理范围（含任务栏），并裁到冻结帧的边界。
 RECT SelectMonitor(POINT cursor, const RECT& bounds) noexcept;
 
-enum class EditTool { Select, Rectangle, Ellipse, Line, Arrow, Pen, Text, Mosaic, Pixels };
+enum class EditTool { Select, Rectangle, Ellipse, Line, Arrow, Pen, Text, Mosaic, Pixels, Number, Highlighter, Redact };
 
 // 迁移已有标注时保存的不可变像素片段。mask 为零的像素保留底图，避免覆盖标注以外的正文。
 // 一笔可以有多个片段，但仍只占一条撤销记录；Pixels 是内部工具，不出现在工具栏中。
@@ -30,11 +30,15 @@ struct AnnotationPixels {
     RECT bounds{};
     std::vector<std::uint32_t> pixels;
     std::vector<BYTE> mask;
+    // 专用遮挡矩形映射后仍需覆盖整个片段，包括与底图颜色相同的像素。
+    bool redacted = false;
 };
 
 // 一笔已经提交或仍在编辑的标注。坐标和线宽使用物理像素；clip 是创建时的选区，
 // 防止移走或放大选区后，在原来不可绘制的地方露出笔画。filled 只用于矩形和椭圆，
-// 为 true 时使用 color 填满形状。直线使用 first、last 和当时的线宽及颜色。
+// 为 true 时使用 color 填满形状。Redact 始终以不透明纯色覆盖 first 至 last 的矩形，含两个端点。
+// Pen 和 Highlighter 共用包含首尾点的 path，空路径或单点按 first 画点。荧光笔宽度直接使用
+// width 像素，同一笔自交处只混色一次。Number 的圆心是 first，半径为 max(10, ceil(2*textSize/3))。
 struct Annotation {
     EditTool tool = EditTool::Select;
     RECT clip{};
@@ -49,6 +53,8 @@ struct Annotation {
     std::vector<AnnotationPixels> fragments;
     // 0 表示尚未提交。首次提交自动分配会话内唯一编号，修改、调层、撤销和长图迁移都保留编号。
     std::uint64_t id = 0;
+    // 序号标注须在提交前赋予正整数。普通标注保持 0，迁移后的只读序号保留原值以便继续编号。
+    int number = 0;
 };
 
 // 在已有像素之上绘制尚未提交的标注；origin 为设备上下文 (0, 0) 对应的桌面坐标。
@@ -61,6 +67,10 @@ public:
     // 新增一笔，成功后在传入的 mark.id 写回新编号，即使传入旧对象的副本也不会复用其编号。
     // 成功后才丢弃可重做的标注，失败时保留原游标和图像。
     HRESULT Commit(const DesktopFrame& frame, Annotation&& mark) noexcept;
+
+    // 当前已应用的最大序号加一，没有序号时返回 1。撤销、删除和重选后按现存对象计算，
+    // 不预留重做分支中的编号，不重排已有序号。达到 int 的上限时保持最大值，避免溢出。
+    int NextNumber() const noexcept;
 
     // 只查询当前选区已应用的对象。查询结果借用历史内部存储，调用方跨操作只保存编号，
     // 下次使用前重新查询。对象不存在、已删除或已撤销时返回空指针，Bounds 返回空矩形。
@@ -121,7 +131,7 @@ public:
     // 从冻结帧及与选区相交的合成块提取原尺寸图片。成功才替换 result，不含任何界面元素。
     HRESULT Render(const DesktopFrame& frame, const RECT& selection, Image& result) const noexcept;
 
-    // 从已应用的马赛克和实心矩形中提取 GIF 固定遮挡范围。selection 为当前录制区域的
+    // 从已应用的专用遮挡、马赛克和实心矩形中提取 GIF 固定遮挡范围。selection 为当前录制区域的
     // 桌面物理坐标，允许负坐标。先按绘制时的裁剪区和当前选区取交集，再转换为相对
     // 录制区域左上角的半开像素矩形。只返回几何范围，不携带底图像素或标注颜色。
     // 成功返回 S_OK 并替换 masks，没有有效遮挡时结果为空。失败保留原结果，调用方须停止录制准备。
@@ -151,7 +161,7 @@ private:
         // 从 index 开始，用 inserted 替换 removed，撤销时反向替换。普通修改各存一个引用，
         // 调层只保存受影响范围的顺序，重选则移走整个当前图层列表。
         std::size_t index = 0;
-        Layers removed, inserted;
+        Layers removed{}, inserted{};
         std::uint64_t reordered = 0;  // 单独调层时，只有被移动对象覆盖的区域可能改变。
     };
     std::vector<Step> steps_;

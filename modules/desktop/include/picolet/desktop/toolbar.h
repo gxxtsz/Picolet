@@ -16,7 +16,8 @@ namespace picolet {
 // ExactSize、ReuseArea 和 SnapWindow 仅用于普通截图。菜单沿用主栏的按钮命令分发。
 // 主栏、参数栏和色板中的按钮都由同一个遮罩窗口接收命令。
 enum class ToolbarButton : std::size_t {
-    Select, Reselect, Fullscreen, LongCapture, RecordGif, Shapes, Arrow, Pen, Text, Mosaic, Undo, Redo, Pin, Save, Cancel, Copy, More,
+    Select, Reselect, Fullscreen, LongCapture, RecordGif, Shapes, Arrow, Pen, Text, Mosaic, Number, Highlighter, Redact,
+    Undo, Redo, Pin, Save, Cancel, Copy, More,
     SaveAndCopy, Rectangle, Ellipse, Line, Outline, Solid, Size, Color, Red, Yellow, Green, Blue, White, Black,
     ExactSize, ReuseArea, SnapWindow, Magnifier, Count
 };
@@ -42,7 +43,9 @@ inline constexpr std::array<COLORREF, 6> kToolbarColors{
     RGB(59, 130, 246), RGB(255, 255, 255), RGB(15, 23, 42)
 };
 
-// 线宽和字号使用导出图片的物理像素；工具栏本身的缩放不会改变这些值。
+// 线宽和字号使用导出图片的物理像素，工具栏本身的缩放不会改变这些值。
+// 编号的大小复用 textSize，由绘制层按字号计算圆形尺寸。荧光笔的 width 已是完整笔宽，
+// 不再按画笔线宽乘倍数。实心遮挡仅使用 color，始终不透明，不受形状的 filled 状态影响。
 struct ToolbarStyle {
     static constexpr int kMinWidth = 1;
     static constexpr int kMaxWidth = 24;
@@ -121,13 +124,14 @@ public:
     // 文档模式下工具栏和状态标签的最低边缘，供编辑器把画布放在控件下方。
     int Bottom() const noexcept;
 
-    // 判断消息是否由本工具栏的控件发出。滑块值由原生控件处理，SetValue 仅同步数值标签，
-    // 使拖动期间不会重排参数栏。
+    // 判断消息是否由本工具栏的控件发出。
     // 点击“更多”时按当前会话列出组合输出、选区设置和窄屏折叠项。选中返回原命令编号，
     // 取消菜单、没有可用历史时请求复用、或收到过期的选区设置命令均返回空值。
     std::optional<ToolbarButton> Clicked(WPARAM command, LPARAM sender) const noexcept;
     bool IsButton(HWND window) const noexcept;
     bool IsSlider(HWND window) const noexcept;
+    // 文字和自动编号的滑块返回字号，荧光笔与其余有线宽的工具返回实际笔宽。
+    // SetValue 仅同步当前工具的数值标签和布局缓存，使拖动期间不会重排参数栏。
     int SliderValue() const noexcept;
     void SetValue(int value) noexcept;
 

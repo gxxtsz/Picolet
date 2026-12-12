@@ -25,7 +25,7 @@ bool Same(POINT a, POINT b) noexcept {
 // 选中已有笔画时只同步它实际使用的参数，避免选中文字后意外重置绘图线宽。
 void ReadStyle(const Annotation& mark, ToolbarStyle& style) noexcept {
     if (mark.tool == EditTool::Mosaic || mark.tool == EditTool::Pixels) return;
-    if (mark.tool == EditTool::Text) style.textSize = mark.textSize;
+    if (mark.tool == EditTool::Text || mark.tool == EditTool::Number) style.textSize = mark.textSize;
     else style.width = mark.width;
     if (mark.tool == EditTool::Rectangle || mark.tool == EditTool::Ellipse) style.filled = mark.filled;
     const auto color = std::find(kToolbarColors.begin(), kToolbarColors.end(), mark.color);
@@ -88,7 +88,7 @@ bool SelectionOverlay::BeginObject(POINT point) noexcept {
     return true;
 }
 
-void SelectionOverlay::UpdateObject(POINT point) noexcept {
+void SelectionOverlay::UpdateObject(POINT point, bool shift) noexcept {
     const auto* original = history_.Find(selectedId_);
     if (!original || draft_.id != selectedId_) return;
     POINT delta{point.x - start_.x, point.y - start_.y};
@@ -110,9 +110,11 @@ void SelectionOverlay::UpdateObject(POINT point) noexcept {
         // 保留鼠标按下点相对圆心的偏移，点一下抓手不会让箭头端点跳到鼠标位置。
         const auto anchor = drag_ == Drag::First ? original->first : original->last;
         auto& endpoint = drag_ == Drag::First ? draft_.first : draft_.last;
-        const POINT next{std::clamp(anchor.x + delta.x, selection_.left, selection_.right - 1),
+        POINT next{std::clamp(anchor.x + delta.x, selection_.left, selection_.right - 1),
                          std::clamp(anchor.y + delta.y, selection_.top, selection_.bottom - 1)};
-        if (Same(endpoint, next) || Same(next, drag_ == Drag::First ? draft_.last : draft_.first)) return;
+        const auto fixed = drag_ == Drag::First ? draft_.last : draft_.first;
+        if (shift && PtInRect(&selection_, fixed)) next = ConstrainMark(fixed, next, original->tool);
+        if (Same(endpoint, next) || Same(next, fixed)) return;
         endpoint = next;
     } else return;
     draft_.clip = Same(draft_.first, original->first) && Same(draft_.last, original->last)
@@ -217,7 +219,7 @@ void SelectionOverlay::ApplyObjectStyle() noexcept {
     try {
         auto replacement = *original;
         replacement.color = kToolbarColors[style_.color];
-        if (replacement.tool == EditTool::Text) replacement.textSize = style_.textSize;
+        if (replacement.tool == EditTool::Text || replacement.tool == EditTool::Number) replacement.textSize = style_.textSize;
         else replacement.width = style_.width;
         if (replacement.tool == EditTool::Rectangle || replacement.tool == EditTool::Ellipse)
             replacement.filled = style_.filled;

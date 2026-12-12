@@ -13,6 +13,7 @@
 #include "precision.h"
 #include "split_preview.h"
 #include <picolet/win32.h>
+#include "sample_file.h"
 
 #include <wincodec.h>
 #include <shlobj.h>
@@ -24,7 +25,6 @@
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
@@ -809,6 +809,143 @@ void TestTiledMosaic() {
     verify();
 }
 
+void TestNumberAnnotations() {
+    DesktopFrame frame;
+    frame.bounds = {-256, -40, 64, 60};
+    Check(frame.image.Resize(320, 100) == S_OK, "创建序号底图失败");
+    std::ranges::fill(frame.image.pixels(), 0xff999999u);
+    AnnotationHistory history;
+    Annotation number;
+    number.tool = EditTool::Number;
+    number.clip = frame.bounds;
+    number.first = number.last = {0, 0};  // 单击在左右两个分块的交界处。
+    number.color = RGB(0, 18, 80);
+    Check(history.NextNumber() == 1 && history.Commit(frame, Annotation(number)) == E_INVALIDARG,
+          "初始序号错误或允许提交零号");
+    number.number = history.NextNumber();
+    Check(history.Commit(frame, std::move(number)) == S_OK && history.NextNumber() == 2 &&
+          !lstrcmpW(history.UndoLabel(), L"序号"), "单击未提交序号或没有继续编号");
+    const RECT expected{-16, -16, 17, 17};
+    const auto bounds = history.Bounds(number.id);
+    Check(EqualRect(&expected, &bounds) && history.HitTest({0, 0}, 0) == history.Find(number.id) &&
+          !history.HitTest({-16, -16}, 0) && history.PixelAt(frame, {-12, 0}) == 0xff001250u,
+          "圆形序号的边界、圆心或圆外命中错误");
+    Image badge;
+    Check(history.Render(frame, bounds, badge) == S_OK &&
+          std::ranges::any_of(badge.pixels(), [](auto p) { return (p & 0xf0f0f0u) == 0xf0f0f0u; }),
+          "深色圆内缺少浅色数字");
+    Annotation other = *history.Find(number.id);
+    other.first = other.last = {-80, 0};
+    other.color = RGB(255, 222, 0);
+    other.number = 18;
+    Check(history.Commit(frame, std::move(other)) == S_OK && history.NextNumber() == 19 &&
+          history.Render(frame, history.Bounds(other.id), badge) == S_OK &&
+          std::ranges::any_of(badge.pixels(), [](auto p) { return !(p & 0xf0f0f0u); }),
+          "浅底缺少深色数字或没有按最大序号续排");
+    Check(history.Remove(frame, other.id) == S_OK && history.NextNumber() == 2 &&
+          history.Undo(frame) == S_OK && history.NextNumber() == 19 &&
+          history.Undo(frame) == S_OK && history.NextNumber() == 2, "删除和撤销没有更新下一个序号");
+    DesktopFrame target;
+    target.bounds = {0, 0, 320, 100};
+    AnnotationHistory mapped;
+    Check(CropImage(frame, frame.bounds, target.image) == S_OK &&
+          history.MapToLongImage(frame, frame.bounds, {0, 0, 0, 100, 100}, target, mapped) == S_OK &&
+          mapped.NextNumber() == 2 && mapped.Redo(target) == S_OK && mapped.NextNumber() == 19 &&
+          mapped.Redo(target) == S_OK && mapped.NextNumber() == 2, "迁移后序号丢失或重做分支提前参与计数");
+    RECT selection{-20, -20, 20, 20};
+    Check(history.Reselect(frame.bounds, selection) == S_OK && history.NextNumber() == 1 &&
+          history.Undo(frame, &selection) == S_OK && history.NextNumber() == 2, "重选没有重新起号或撤销未恢复编号");
+}
+
+void TestHighlighter() {
+    DesktopFrame frame;
+    frame.bounds = {-256, -256, 64, 64};
+    Check(frame.image.Resize(320, 320) == S_OK, "创建荧光笔底图失败");
+    std::ranges::fill(frame.image.pixels(), 0xffffffffu);
+    AnnotationHistory history;
+    Annotation mark;
+    mark.tool = EditTool::Highlighter;
+    mark.clip = {-60, -44, 35, 33};
+    mark.width = 16;
+    mark.color = RGB(255, 0, 0);
+    mark.path = {{-80, 0}, {42, 0}, {-80, 0}, {0, 0}, {0, -50}, {0, 40}};
+    mark.first = mark.path.front();
+    mark.last = mark.path.back();
+    Check(history.Commit(frame, std::move(mark)) == S_OK && !lstrcmpW(history.UndoLabel(), L"荧光笔"),
+          "无法提交荧光笔");
+    const auto ink = history.PixelAt(frame, {0, 0});
+    Check((ink & 0xffff0000u) == 0xffff0000u && (ink & 255u) >= 152 && (ink & 255u) <= 154 &&
+          history.PixelAt(frame, {-42, 0}) == ink && history.PixelAt(frame, {0, -25}) == ink &&
+          history.PixelAt(frame, {-61, 0}) == 0xffffffffu && history.HitTest({-30, 6}, 0) == history.Find(mark.id) &&
+          !history.HitTest({-30, 10}, 0) && !history.HitTest({-61, 0}, 0), "同笔折返叠色、透明度、笔宽或命中范围错误");
+
+    // 对照组在未分块的内存位图上一次性绘制草稿，逐像素比较四块交界处和 clip 边缘。
+    const auto info = frame.image.BitmapInfo();
+    void* bits = nullptr;
+    const BitmapHandle bitmap(CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0));
+    const MemoryDc dc(CreateCompatibleDC(nullptr));
+    Check(bitmap && bits && dc && SelectObject(dc.get(), bitmap.get()), "创建荧光笔草稿画布失败");
+    std::memcpy(bits, frame.image.pixels().data(), frame.image.byte_size());
+    DrawAnnotationDraft(dc.get(), *history.Find(mark.id), {frame.bounds.left, frame.bounds.top});
+    Image rendered;
+    Check(GdiFlush() && history.Render(frame, frame.bounds, rendered) == S_OK, "荧光笔草稿或成图合成失败");
+    for (std::size_t i = 0; i < rendered.pixels().size(); ++i)
+        Check((static_cast<const std::uint32_t*>(bits)[i] | 0xff000000u) == rendered.pixels()[i],
+              "荧光笔分块与整图草稿出现接缝");
+    Check(history.Commit(frame, Annotation(*history.Find(mark.id))) == S_OK &&
+          (history.PixelAt(frame, {0, 0}) & 255u) < (ink & 255u) &&
+          history.Undo(frame) == S_OK && history.PixelAt(frame, {0, 0}) == ink, "不同笔未叠色或撤销未还原笔画");
+    DesktopFrame target;
+    target.bounds = {0, 0, 320, 600};
+    AnnotationHistory mapped;
+    Check(target.image.Resize(320, 600) == S_OK &&
+          history.MapToLongImage(frame, frame.bounds, {12, 12, 190, 320, 600}, target, mapped) == S_OK &&
+          mapped.PixelAt(target, {256, 434}) == ink && mapped.Redo(target) == S_OK &&
+          (mapped.PixelAt(target, {256, 434}) & 255u) < (ink & 255u), "荧光笔迁移或重做丢失原有混色");
+    Annotation point = *history.Find(mark.id);
+    point.first = point.last = {-30, -30};
+    point.path.clear();
+    Check(history.Commit(frame, std::move(point)) == S_OK && history.PixelAt(frame, {-30, -30}) == ink &&
+          history.HitTest({-30, -30}, 0) == history.Find(point.id), "单击荧光笔没有绘制可命中的圆点");
+}
+
+void TestRedact() {
+    DesktopFrame frame;
+    frame.bounds = {-60, -5, 60, 45};
+    Check(frame.image.Resize(120, 50) == S_OK, "创建遮挡底图失败");
+    for (std::size_t i = 1; i < frame.image.pixels().size(); i += 2) frame.image.pixels()[i] = 0xffff00ffu;
+    Annotation mark;
+    mark.tool = EditTool::Redact;
+    mark.color = RGB(0, 0, 0);
+    mark.first = {12, 41}; mark.last = {4, -5}; mark.clip = {6, -5, 15, 45};
+    AnnotationHistory history;
+    std::vector<RECT> masks;
+    const RECT recording{8, -3, 14, 45}, expected{0, 0, 5, 45};
+    Check(history.Commit(frame, std::move(mark)) == S_OK && !lstrcmpW(history.UndoLabel(), L"遮挡") &&
+          history.HitTest({12, 41}, 0) == history.Find(mark.id) && !history.HitTest({5, 0}, 0) &&
+          history.GifMasks(recording, masks) == S_OK && masks.size() == 1 && EqualRect(&masks[0], &expected),
+          "反向遮挡、末端、裁剪或 GIF 遮挡范围错误");
+    for (LONG y = -5; y < 42; ++y) for (LONG x = 6; x <= 12; ++x)
+        Check(history.PixelAt(frame, {x, y}) == 0xff000000u, "纯色遮挡残留底图像素");
+    Check(history.Undo(frame) == S_OK && history.GifMasks(recording, masks) == S_OK && masks.empty() &&
+          history.Redo(frame) == S_OK && history.GifMasks(recording, masks) == S_OK && masks.size() == 1,
+          "GIF 遮挡没有跟随撤销和重做");
+
+    // 旧底图中一半像素与遮挡同色。更换底图后，折到头、正文和尾的三段仍须完整遮住。
+    DesktopFrame target;
+    target.bounds = {0, 0, 120, 90};
+    Check(target.image.Resize(120, 90) == S_OK, "分配遮挡迁移目标失败");
+    std::ranges::fill(target.image.pixels(), 0xffffffffu);
+    AnnotationHistory mapped;
+    Check(history.MapToLongImage(frame, frame.bounds, {8, 8, 28, 50, 90}, target, mapped) == S_OK &&
+          mapped.GifMasks(target.bounds, masks) == S_OK && masks.size() == 3, "遮挡迁移丢失了头尾固定区域");
+    for (LONG y = 0; y < 90; ++y) for (LONG x = 66; x < 73; ++x) {
+        const bool hidden = y < 8 || (y >= 28 && y < 62) || (y >= 82 && y < 87);
+        Check(mapped.PixelAt(target, {x, y}) == (hidden ? 0xff000000u : 0xffffffffu),
+              "迁移后的遮挡在同色像素处漏出新底图，或误遮挡了新增正文");
+    }
+}
+
 void TestTextNearBottom() {
     DesktopFrame frame;
     frame.bounds = {-200, -110, 0, 10};
@@ -1328,11 +1465,7 @@ void TestGifScaleAndSave() {
     Check(std::filesystem::create_directory(directory), "创建 GIF 中文目录失败");
     const TempDirectory cleanup{directory};
     const auto file = directory / L"录制结果.gif";
-    const auto read = [&] {
-        std::ifstream input(file, std::ios::binary);
-        Check(input.good(), "无法读取已保存的 GIF");
-        return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(input), {});
-    };
+    const auto read = [&] { return sample::Read(file); };
     std::vector<std::uint8_t> previous;
     struct ScaleCase { int percent; SIZE size; RECT mask; };
     for (const auto& item : {ScaleCase{100, original, masks[0]}, ScaleCase{75, {10, 7}, {1, 0, 5, 4}},
@@ -1432,10 +1565,7 @@ void TestGifStorage() {
         44,0,0,0,0,1,0,1,0,0, 2,2,68,1,0,59
     };
     const auto create = [&](const fs::path& path) {
-        std::ofstream stream(path, std::ios::binary);
-        stream.write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
-        stream.close();
-        Check(stream.good(), "写入 GIF 测试文件失败");
+        sample::Create(path, bytes);
         return path;
     };
     const auto name = [&](wchar_t digit) {
@@ -1448,7 +1578,8 @@ void TestGifStorage() {
     const auto foreign = create(directory / L"无关.gif");
     const auto malformed = create(directory / (std::wstring(L"Picolet_2026-02-30_10-00-00_") + token + L".gif"));
     const auto invalid = directory / name(L'4');
-    std::ofstream(invalid, std::ios::binary) << "not a generated GIF file";
+    constexpr std::uint8_t invalidBytes[]{1, 2, 3, 4};
+    sample::Create(invalid, invalidBytes);
     const auto outside = create(root / name(L'5'));
     const auto hardLink = directory / name(L'5');
     Check(CreateHardLinkW(hardLink.c_str(), outside.c_str(), nullptr) != FALSE, "创建 GIF 硬链接测试样本失败");
@@ -1500,9 +1631,18 @@ void TestGifStorage() {
     mock.replacement = nullptr;
     Check(clear() == S_OK && accurate(0) && !fs::exists(current) && mock.opens == mock.closes + 1,
           "清空模拟剪贴板引用后未正确释放空间或锁定次数不匹配");
-    Check(fs::exists(foreign) && fs::exists(malformed) && fs::exists(invalid) && fs::exists(child) &&
-          fs::equivalent(hardLink, outside) && (!linked || fs::is_symlink(symbolic)),
-          "主动清理移除了无关文件、链接或子目录中的文件");
+    Check(fs::exists(foreign) && fs::exists(malformed) && fs::exists(invalid) && fs::exists(child),
+          "主动清理移除了无关文件或子目录中的文件");
+    Check(fs::equivalent(hardLink, outside), "主动清理移除了硬链接");
+    // 直接读取目录项的重解析标签，避免部分静态链接的 MinGW 文件系统实现跟随链接后报告目标类型。
+    const auto symbolicLink = [](const fs::path& path) {
+        WIN32_FIND_DATAW entry{};
+        const auto search = FindFirstFileW(path.c_str(), &entry);
+        if (search == INVALID_HANDLE_VALUE) return false;
+        FindClose(search);
+        return (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && entry.dwReserved0 == IO_REPARSE_TAG_SYMLINK;
+    };
+    Check(!linked || symbolicLink(symbolic), "主动清理移除了符号链接");
     // 把专用目录替换为目录符号链接，链接内的合法同名 GIF 也绝不应被读取或清理。
     const auto otherRoot = root / L"另一临时目录";
     Check(fs::create_directory(otherRoot), "创建目录链接测试环境失败");
@@ -1511,7 +1651,7 @@ void TestGifStorage() {
                             SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE | SYMBOLIC_LINK_FLAG_DIRECTORY)) {
         create(fresh);
         Check(FAILED(detail::ScanGifStorage(otherRoot.c_str(), info, &clipboard, false)) &&
-              fs::exists(fresh) && fs::is_symlink(redirect), "清理跟随了重解析目录");
+              fs::exists(fresh) && symbolicLink(redirect), "清理跟随了重解析目录");
         Check(RemoveDirectoryW(redirect.c_str()) != FALSE, "释放测试目录链接失败");
     }
 }
@@ -1560,6 +1700,9 @@ void TestGifMasks() {
               "非法遮挡未被拒绝或留下了部分写入");
     }
 
+    // 独立实心遮挡覆盖原来两个矩形之间的一列，必须在每一帧都转成不透明黑色。
+    add(EditTool::Redact, false, {-3, -4}, {-3, 1}, frame.bounds);
+    Check(history.GifMasks(selection, masks) == S_OK && masks.size() == 3, "未加入新的实心遮挡");
     // 两套素材仅保护区域的图案不同，两次编码都应逐帧解码为同一组预期像素。
     constexpr std::array backgrounds{0xffff0000u, 0xff00ff00u, 0xff0000ffu};
     constexpr std::array<USHORT, 3> delays{10, 13, 1};
@@ -1569,7 +1712,7 @@ void TestGifMasks() {
         Check(encoder.Open(width, height) == S_OK, "创建遮挡测试 GIF 失败");
         for (std::size_t i = 0; i < backgrounds.size(); ++i) {
             for (std::size_t p = 0; p < image.pixels().size(); ++p) {
-                const bool hidden = (p % width < 3 && p / width < 3) || (p % width >= 4 && p / width >= 3);
+                const bool hidden = p % width == 3 || (p % width < 3 && p / width < 3) || (p % width >= 4 && p / width >= 3);
                 expected[i][p] = hidden ? 0xff000000u : backgrounds[i];
                 image.pixels()[p] = hidden ? secret + static_cast<std::uint32_t>(i + p) : backgrounds[i];
             }
@@ -1611,6 +1754,9 @@ int main() {
         TestMosaicDraft();
         TestSparsePatches();
         TestTiledMosaic();
+        TestNumberAnnotations();
+        TestHighlighter();
+        TestRedact();
         TestTextNearBottom();
         TestShapeAnnotations();
         TestShortcuts();

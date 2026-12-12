@@ -32,6 +32,22 @@ void Border(HDC dc, const RECT& rect, COLORREF color) noexcept {
     FrameRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 }
 
+// 注册表使用固定工具名，不依赖枚举的排列。选择、马赛克和已合成的像素均无可调参数。
+const wchar_t* StyleKey(EditTool tool) noexcept {
+    switch (tool) {
+    case EditTool::Rectangle: return L"Style.Rectangle";
+    case EditTool::Ellipse: return L"Style.Ellipse";
+    case EditTool::Line: return L"Style.Line";
+    case EditTool::Arrow: return L"Style.Arrow";
+    case EditTool::Pen: return L"Style.Pen";
+    case EditTool::Text: return L"Style.Text";
+    case EditTool::Number: return L"Style.Number";
+    case EditTool::Highlighter: return L"Style.Highlighter";
+    case EditTool::Redact: return L"Style.Redact";
+    default: return nullptr;
+    }
+}
+
 bool SamePoint(POINT a, POINT b) noexcept { return a.x == b.x && a.y == b.y; }
 
 // radius 是点击热点到十字外端的距离，以物理像素计。白线与黑边各宽一像素，交点与热点重合。
@@ -423,6 +439,7 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         if (toolbar_.IsSlider(reinterpret_cast<HWND>(lparam))) {
             if (!busy_ && !pending_ && !cropping_) {
                 AdjustSize();
+                if (LOWORD(wparam) != TB_THUMBTRACK) RememberToolStyle();
                 // 只在滑动结束时提交一次属性，避免每个中间刻度挤占撤销历史。
                 if (selectedId_ && !textEdit_ && LOWORD(wparam) != TB_THUMBTRACK &&
                     LOWORD(wparam) != TB_THUMBPOSITION) ApplyObjectStyle();
@@ -560,7 +577,7 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         HideLens();
         return 0;
     case WM_MOUSEMOVE:
-        if (drag_ != Drag::None) UpdateDrag(MessagePoint());
+        if (drag_ != Drag::None) UpdateDrag(MessagePoint(), (wparam & MK_SHIFT) != 0);
         else if (!editorMode_ && !busy_ && !pending_) HoverWindow(MessagePoint());
         if (magnifier_) {
             TRACKMOUSEEVENT leave{sizeof(TRACKMOUSEEVENT), TME_LEAVE, window_, 0};
@@ -569,7 +586,7 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         }
         return 0;
     case WM_LBUTTONUP:
-        if (drag_ != Drag::None) EndDrag(MessagePoint());
+        if (drag_ != Drag::None) EndDrag(MessagePoint(), (wparam & MK_SHIFT) != 0);
         if (magnifier_) UpdateLens(ClientCursor());
         return 0;
     case WM_CAPTURECHANGED:
@@ -651,6 +668,36 @@ void SelectionOverlay::Command(Shortcut shortcut) noexcept {
     }
 }
 
+void SelectionOverlay::RestoreToolStyle() noexcept {
+    const auto* key = StyleKey(tool_);
+    if (!key) return;
+    auto& stored = styles_[static_cast<std::size_t>(tool_)];
+    if (!stored) {
+        ToolbarStyle value;
+        if (tool_ == EditTool::Highlighter) { value.width = 16; value.color = 1; }
+        if (tool_ == EditTool::Redact) value.color = kToolbarColors.size() - 1;
+        const DWORD bits = ReadPreference(key, 0);
+        const int width = bits & 255, size = (bits >> 8) & 255;
+        const auto color = (bits >> 16) & 255;
+        if (width >= ToolbarStyle::kMinWidth && width <= ToolbarStyle::kMaxWidth &&
+            size >= ToolbarStyle::kMinTextSize && size <= ToolbarStyle::kMaxTextSize &&
+            color < kToolbarColors.size() && (bits >> 24) <= 1)
+            value = {width, size, color, (bits >> 24) != 0};
+        stored = value;
+    }
+    style_ = *stored;
+}
+
+void SelectionOverlay::RememberToolStyle() noexcept {
+    const auto* key = StyleKey(tool_);
+    if (!key || selectedId_) return;
+    styles_[static_cast<std::size_t>(tool_)] = style_;
+    // 从低到高分别为线宽、字号、颜色和填充，整条偏好只写一次，失败时仍保留会话内的选择。
+    const DWORD bits = static_cast<DWORD>(style_.width | (style_.textSize << 8)) |
+                       (static_cast<DWORD>(style_.color) << 16) | (static_cast<DWORD>(style_.filled) << 24);
+    if (FAILED(WritePreference(key, bits))) status_ = L"样式仅在本次编辑中保留。";
+}
+
 void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
     using Button = ToolbarButton;
     if (button == Button::Cancel) {
@@ -674,6 +721,7 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
     }
     if (button >= Button::Red && button <= Button::Black) {
         style_.color = static_cast<std::size_t>(button) - static_cast<std::size_t>(Button::Red);
+        RememberToolStyle();
         paletteOpen_ = false;
         UpdateTextStyle();
         if (selectedId_ && !textEdit_) ApplyObjectStyle();
@@ -683,6 +731,7 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
     }
     if (button == Button::Outline || button == Button::Solid) {
         style_.filled = button == Button::Solid;
+        RememberToolStyle();
         if (selectedId_) ApplyObjectStyle();
         paletteOpen_ = false;
         LayoutPanel();
@@ -702,6 +751,9 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
     case Button::Pen: tool_ = EditTool::Pen; break;
     case Button::Text: tool_ = EditTool::Text; break;
     case Button::Mosaic: tool_ = EditTool::Mosaic; break;
+    case Button::Number: tool_ = EditTool::Number; break;
+    case Button::Highlighter: tool_ = EditTool::Highlighter; break;
+    case Button::Redact: tool_ = EditTool::Redact; break;
     case Button::Reselect: {
         const RECT previous = selection_;
         selection_ = {};
@@ -752,6 +804,7 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
     case Button::Pin: Command(Shortcut::Pin); return;
     default: return;
     }
+    RestoreToolStyle();
     LayoutPanel();
     RepaintSelection(selection_, false);
     if (button == Button::Reselect) RefreshCursor();
@@ -759,7 +812,7 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
 
 void SelectionOverlay::AdjustSize() noexcept {
     const auto value = toolbar_.SliderValue();
-    if (VisibleTool() == EditTool::Text) {
+    if (VisibleTool() == EditTool::Text || VisibleTool() == EditTool::Number) {
         style_.textSize = std::clamp(value, ToolbarStyle::kMinTextSize, ToolbarStyle::kMaxTextSize);
         UpdateTextStyle();
         toolbar_.SetValue(style_.textSize);
@@ -980,6 +1033,7 @@ unsigned SelectionOverlay::HitEdges(POINT point) const noexcept {
 Annotation SelectionOverlay::MakeMark(POINT point) const noexcept {
     Annotation mark;
     mark.tool = tool_;
+    if (tool_ == EditTool::Number) mark.number = history_.NextNumber();
     mark.first = mark.last = point;
     mark.clip = selection_;
     mark.color = kToolbarColors[style_.color];
@@ -1023,6 +1077,7 @@ void SelectionOverlay::BeginDrag(POINT point) noexcept {
         }
         draft_ = MakeMark(point);
         drag_ = Drag::Mark;
+        if (tool_ == EditTool::Number) RepaintSelection(selection_, false);
     }
     if (drag_ != Drag::None) {
         const bool hadStatus = status_ != nullptr;
@@ -1043,8 +1098,27 @@ void SelectionOverlay::BeginDrag(POINT point) noexcept {
     }
 }
 
-void SelectionOverlay::UpdateDrag(POINT point) noexcept {
-    if (ObjectDragging()) { UpdateObject(point); return; }
+POINT SelectionOverlay::ConstrainMark(POINT first, POINT point, EditTool tool) const noexcept {
+    const LONG dx = std::abs(point.x - first.x), dy = std::abs(point.y - first.y);
+    LONG length = std::max(dx, dy);
+    if (tool == EditTool::Arrow || tool == EditTool::Line ||
+        tool == EditTool::Pen || tool == EditTool::Highlighter) {
+        // 以 22.5 度为分界，在相邻两条吸附方向中选最近的一条。
+        constexpr double slope = 0.414213562373095;
+        if (dy <= dx * slope) return {point.x, first.y};
+        if (dx <= dy * slope) return {first.x, point.y};
+        length = (dx + dy + 1) / 2;
+    } else if (tool != EditTool::Rectangle && tool != EditTool::Ellipse &&
+               tool != EditTool::Redact && tool != EditTool::Mosaic) return point;
+    const bool left = point.x < first.x || (point.x == first.x && first.x == selection_.right - 1);
+    const bool up = point.y < first.y || (point.y == first.y && first.y == selection_.bottom - 1);
+    length = std::min({length, left ? first.x - selection_.left : selection_.right - 1 - first.x,
+                       up ? first.y - selection_.top : selection_.bottom - 1 - first.y});
+    return {first.x + (left ? -length : length), first.y + (up ? -length : length)};
+}
+
+void SelectionOverlay::UpdateDrag(POINT point, bool shift) noexcept {
+    if (ObjectDragging()) { UpdateObject(point, shift); return; }
     const RECT previous = selection_;
     const POINT delta{point.x - start_.x, point.y - start_.y};
     switch (drag_) {
@@ -1079,18 +1153,22 @@ void SelectionOverlay::UpdateDrag(POINT point) noexcept {
         break;
     case Drag::Move: selection_ = MoveSelection(original_, delta, frame_->bounds); break;
     case Drag::Resize: selection_ = ResizeSelection(original_, edges_, delta, frame_->bounds); break;
-    case Drag::Mark:
+    case Drag::Mark: {
         point.x = std::clamp(point.x, selection_.left, selection_.right - 1);
         point.y = std::clamp(point.y, selection_.top, selection_.bottom - 1);
-        if (SamePoint(point, draft_.last)) return;
+        if (shift) point = ConstrainMark(draft_.first, point, draft_.tool);
+        const bool pen = draft_.tool == EditTool::Pen || draft_.tool == EditTool::Highlighter;
+        if (SamePoint(point, draft_.last) && !(pen && shift && draft_.path.size() > 2)) return;
+        if (draft_.tool == EditTool::Number) draft_.first = point;
         if (draft_.tool == EditTool::Mosaic) {
             InvalidateMosaicDraft();
             draft_.last = point;
             InvalidateMosaicDraft();
             return;
         }
-        if (draft_.tool == EditTool::Pen) {
+        if (pen) {
             try {
+                if (shift) draft_.path.clear();
                 if (draft_.path.empty()) draft_.path.push_back(draft_.first);
                 draft_.path.push_back(point);
             } catch (...) {
@@ -1102,6 +1180,7 @@ void SelectionOverlay::UpdateDrag(POINT point) noexcept {
         draft_.last = point;
         RepaintSelection(previous, false);
         return;
+    }
     default: return;
     }
     if (!EqualRect(&selection_, &previous)) {
@@ -1110,8 +1189,8 @@ void SelectionOverlay::UpdateDrag(POINT point) noexcept {
     }
 }
 
-void SelectionOverlay::EndDrag(POINT point) noexcept {
-    UpdateDrag(point);
+void SelectionOverlay::EndDrag(POINT point, bool shift) noexcept {
+    UpdateDrag(point, shift);
     if (ObjectDragging()) { EndObject(true); return; }
     if (IsCropDrag()) { FinishCropDrag(true); return; }
     const auto finished = std::exchange(drag_, Drag::None);
@@ -1122,7 +1201,8 @@ void SelectionOverlay::EndDrag(POINT point) noexcept {
         CommitReselection();
     }
     bool contentChanged = false;
-    if (finished == Drag::Mark && (draft_.tool == EditTool::Pen || !SamePoint(draft_.first, draft_.last))) {
+    if (finished == Drag::Mark && (draft_.tool == EditTool::Pen || draft_.tool == EditTool::Highlighter ||
+                                   draft_.tool == EditTool::Number || !SamePoint(draft_.first, draft_.last))) {
         const auto result = history_.Commit(*frame_, std::move(draft_));
         contentChanged = result == S_OK;
         if (FAILED(result)) status_ = L"无法应用标注，请重试。";

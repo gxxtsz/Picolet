@@ -7,6 +7,8 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <cwchar>
+#include <iterator>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -31,7 +33,16 @@ RECT DragBounds(POINT first, POINT last) noexcept {
 }
 
 bool SolidShape(const Annotation& mark) noexcept {
-    return mark.filled && (mark.tool == EditTool::Rectangle || mark.tool == EditTool::Ellipse);
+    return mark.tool == EditTool::Redact || (mark.filled && (mark.tool == EditTool::Rectangle || mark.tool == EditTool::Ellipse));
+}
+
+bool Freehand(EditTool tool) noexcept {
+    return tool == EditTool::Pen || tool == EditTool::Highlighter;
+}
+
+RECT NumberBox(const Annotation& mark) noexcept {
+    const auto radius = std::max(10, (mark.textSize * 2 + 2) / 3);
+    return {mark.first.x - radius, mark.first.y - radius, mark.first.x + radius + 1, mark.first.y + radius + 1};
 }
 
 const wchar_t* MarkLabel(EditTool tool) noexcept {
@@ -43,6 +54,9 @@ const wchar_t* MarkLabel(EditTool tool) noexcept {
     case EditTool::Pen: return L"画笔";
     case EditTool::Text: return L"文字";
     case EditTool::Mosaic: return L"马赛克";
+    case EditTool::Number: return L"序号";
+    case EditTool::Highlighter: return L"荧光笔";
+    case EditTool::Redact: return L"遮挡";
     default: return L"标注";
     }
 }
@@ -84,7 +98,9 @@ RECT InkBounds(const Annotation& mark) noexcept {
         return bounds;
     }
     RECT rect = DragBounds(mark.first, mark.last);
-    if (mark.tool == EditTool::Text) {
+    if (mark.tool == EditTool::Number) {
+        rect = NumberBox(mark);
+    } else if (mark.tool == EditTool::Text) {
         rect = TextBounds(mark);
         if (IsRectEmpty(&rect)) return {};
         // 保留字体抗锯齿和斜向笔画可能超出字符宽度的少量边缘，再按原范围裁剪。
@@ -117,6 +133,35 @@ std::array<POINT, 3> ArrowHead(const Annotation& mark) noexcept {
     return {endpoint(0.5), mark.last, endpoint(-0.5)};
 }
 
+// 固定圆心，按位数缩小数字以留出边距。命中检测只画实心圆，数字部分也可供用户拖动。
+bool DrawNumber(HDC dc, const Annotation& mark, bool probe) noexcept {
+    auto box = NumberBox(mark);
+    const auto color = probe ? RGB(255, 255, 255) : mark.color;
+    SetDCBrushColor(dc, color);
+    if (!SelectObject(dc, GetStockObject(DC_BRUSH)) || !SelectObject(dc, GetStockObject(NULL_PEN)) ||
+        !Ellipse(dc, box.left, box.top, box.right, box.bottom)) return false;
+    if (probe) return true;
+    wchar_t value[16]{};
+    const auto digits = std::swprintf(value, std::size(value), L"%d", mark.number);
+    if (digits <= 0) return false;
+    const int diameter = box.right - box.left;
+    const int size = std::min(mark.textSize, diameter * 5 / (4 * digits));
+    const FontHandle font(CreateFontW(-size, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                      DEFAULT_PITCH, L"Segoe UI"));
+    if (!font) return false;
+    const auto previous = SelectObject(dc, font.get());
+    if (!previous || previous == HGDI_ERROR) return false;
+    const int light = 299 * GetRValue(color) + 587 * GetGValue(color) + 114 * GetBValue(color);
+    SetTextColor(dc, light >= 145000 ? RGB(0, 0, 0) : RGB(255, 255, 255));
+    SetBkMode(dc, TRANSPARENT);
+    const auto result = DrawTextW(dc, value, digits, &box, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+    SelectObject(dc, previous);
+    return result != 0;
+}
+
+bool DrawHighlighter(HDC dc, const Annotation& mark) noexcept;
+
 bool DrawMark(HDC dc, const Annotation& mark, POINT origin, bool probe = false) noexcept {
     const int saved = SaveDC(dc);
     if (!saved) return false;
@@ -125,6 +170,11 @@ bool DrawMark(HDC dc, const Annotation& mark, POINT origin, bool probe = false) 
     const int clip = IntersectClipRect(dc, mark.clip.left, mark.clip.top, mark.clip.right, mark.clip.bottom);
     bool ok = clip != ERROR;
     if (clip != ERROR && clip != NULLREGION) {
+        if (mark.tool == EditTool::Number || (mark.tool == EditTool::Highlighter && !probe)) {
+            ok = mark.tool == EditTool::Number ? DrawNumber(dc, mark, probe) : DrawHighlighter(dc, mark);
+            RestoreDC(dc, saved);
+            return ok;
+        }
         if (mark.tool == EditTool::Text) {
             const FontHandle font(CreateAnnotationFont(mark.textSize));
             if (font && SelectObject(dc, font.get())) {
@@ -140,7 +190,7 @@ bool DrawMark(HDC dc, const Annotation& mark, POINT origin, bool probe = false) 
             RestoreDC(dc, saved);
             return ok;
         }
-        if (mark.tool == EditTool::Pen && mark.path.size() <= 1) {
+        if (Freehand(mark.tool) && mark.path.size() <= 1) {
             const BrushHandle dot(CreateSolidBrush(color));
             if (dot && SelectObject(dc, dot.get()) && SelectObject(dc, GetStockObject(NULL_PEN))) {
                 const LONG x = mark.first.x - mark.width / 2;
@@ -157,7 +207,8 @@ bool DrawMark(HDC dc, const Annotation& mark, POINT origin, bool probe = false) 
             const BrushHandle fill(CreateSolidBrush(color));
             const RECT rect = DragBounds(mark.first, mark.last);
             ok = fill && SelectObject(dc, fill.get()) && SelectObject(dc, GetStockObject(NULL_PEN));
-            if (ok) {
+            if (ok && mark.tool == EditTool::Redact) ok = FillRect(dc, &rect, fill.get()) != 0;
+            else if (ok) {
                 ok = mark.tool == EditTool::Rectangle
                     ? Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom) != FALSE
                     : Ellipse(dc, rect.left, rect.top, rect.right, rect.bottom) != FALSE;
@@ -187,6 +238,7 @@ bool DrawMark(HDC dc, const Annotation& mark, POINT origin, bool probe = false) 
                 break;
             }
             case EditTool::Pen:
+            case EditTool::Highlighter:
                 ok = Polyline(dc, mark.path.data(), static_cast<int>(mark.path.size())) != FALSE;
                 break;
             case EditTool::Arrow: {
@@ -210,10 +262,50 @@ bool DrawMark(HDC dc, const Annotation& mark, POINT origin, bool probe = false) 
     return ok;
 }
 
+// 一整笔先画成黑底白色的覆盖掩码，再统一叠加 102/255 的颜色。折返、交叉和接头
+// 都只混色一次。仅分配当前块或当前可见草稿所占的设备像素，不随整张长图高度增长。
+bool DrawHighlighter(HDC dc, const Annotation& mark) noexcept {
+    RECT visible{};
+    const RECT ink = InkBounds(mark);
+    if (GetClipBox(dc, &visible) == ERROR) return false;
+    if (!IntersectRect(&visible, &visible, &ink)) return true;
+    POINT bounds[]{{visible.left, visible.top}, {visible.right, visible.bottom}};
+    POINT origin{};
+    XFORM transform{1, 0, 0, 1, 0, 0};
+    if (!LPtoDP(dc, bounds, 2) || !GetViewportOrgEx(dc, &origin) ||
+        (GetGraphicsMode(dc) == GM_ADVANCED && !GetWorldTransform(dc, &transform))) return false;
+    const auto width = bounds[1].x - bounds[0].x, height = bounds[1].y - bounds[0].y;
+    if (width <= 0 || height <= 0) return true;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    const BitmapHandle bitmap(CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0));
+    const MemoryDc mask(CreateCompatibleDC(dc));
+    if (!bitmap || !bits || !mask || !SelectObject(mask.get(), bitmap.get())) return false;
+    const auto count = static_cast<std::size_t>(width) * height;
+    auto* pixels = static_cast<std::uint32_t*>(bits);
+    std::fill_n(pixels, count, 0u);
+    // 长图草稿的世界变换含缩放和平移。掩码使用同一变换，绘制后以设备像素一对一混合。
+    if (!SetGraphicsMode(mask.get(), GM_ADVANCED) || !SetWorldTransform(mask.get(), &transform) ||
+        !DrawMark(mask.get(), mark, {bounds[0].x - origin.x, bounds[0].y - origin.y}, true) ||
+        !GdiFlush()) return false;
+    const auto solid = kOpaque | RGB(GetBValue(mark.color), GetGValue(mark.color), GetRValue(mark.color));
+    for (std::size_t i = 0; i < count; ++i) if (pixels[i]) pixels[i] = solid;
+    if (!ModifyWorldTransform(mask.get(), nullptr, MWT_IDENTITY) || !SetGraphicsMode(dc, GM_ADVANCED) ||
+        !ModifyWorldTransform(dc, nullptr, MWT_IDENTITY) || !SetViewportOrgEx(dc, 0, 0, nullptr)) return false;
+    return GdiAlphaBlend(dc, bounds[0].x, bounds[0].y, width, height, mask.get(), 0, 0, width, height,
+                         {AC_SRC_OVER, 0, 102, AC_SRC_ALPHA}) != FALSE;
+}
+
 // 用同一条 GDI 绘制路径在鼠标附近的小黑底位图上画白色笔画。命中不受底图、笔色影响，
 // 同时保留实际的文字换行、抗锯齿、圆角、箭头尖端和选区裁剪结果。
 bool HitsInk(const Annotation& mark, const RECT& area) noexcept {
-    if (mark.tool == EditTool::Mosaic || (mark.tool == EditTool::Rectangle && mark.filled)) return true;
+    if (mark.tool == EditTool::Mosaic || mark.tool == EditTool::Redact ||
+        (mark.tool == EditTool::Rectangle && mark.filled)) return true;
     if (mark.tool == EditTool::Pixels) {
         for (const auto& fragment : mark.fragments) {
             RECT overlap{};
@@ -320,6 +412,7 @@ HRESULT ValidateMark(const DesktopFrame& frame, const Annotation& mark) noexcept
         mark.textSize < 1 || mark.textSize > 256 || mark.path.size() > (std::numeric_limits<int>::max)() ||
         mark.text.size() > (std::numeric_limits<int>::max)()) return E_INVALIDARG;
     if (mark.tool == EditTool::Text && mark.text.empty()) return S_FALSE;
+    if (mark.tool == EditTool::Number && mark.number <= 0) return E_INVALIDARG;
     if (mark.tool == EditTool::Pixels) {
         for (const auto& fragment : mark.fragments) {
             const auto& bounds = fragment.bounds;
@@ -347,17 +440,27 @@ const Annotation* AnnotationHistory::Find(std::uint64_t id) const noexcept {
     return index < marks_.size() ? marks_[index].get() : nullptr;
 }
 
+int AnnotationHistory::NextNumber() const noexcept {
+    int highest = 0;
+    for (const auto& mark : marks_) {
+        if (mark->tool == EditTool::Number || mark->tool == EditTool::Pixels)
+            highest = std::max(highest, mark->number);
+    }
+    return highest == INT_MAX ? highest : highest + 1;
+}
+
 RECT AnnotationHistory::Bounds(std::uint64_t id) const noexcept {
     const auto* mark = Find(id);
     if (!mark) return {};
-    if (mark->tool == EditTool::Pixels || mark->tool == EditTool::Mosaic || SolidShape(*mark)) return InkBounds(*mark);
+    if (mark->tool == EditTool::Pixels || mark->tool == EditTool::Mosaic ||
+        mark->tool == EditTool::Number || SolidShape(*mark)) return InkBounds(*mark);
     RECT rect = DragBounds(mark->first, mark->last);
     if (mark->tool == EditTool::Text) return TextBounds(*mark);
     const auto include = [&](POINT point) {
         const RECT pixel = DragBounds(point, point);
         UnionRect(&rect, &rect, &pixel);
     };
-    if (mark->tool == EditTool::Pen) for (const auto point : mark->path) include(point);
+    if (Freehand(mark->tool)) for (const auto point : mark->path) include(point);
     if (mark->tool == EditTool::Arrow) for (const auto point : ArrowHead(*mark)) include(point);
     InflateRect(&rect, mark->width / 2, mark->width / 2);
     IntersectRect(&rect, &rect, &mark->clip);
@@ -816,15 +919,21 @@ HRESULT AnnotationHistory::GifMasks(const RECT& selection, std::vector<RECT>& ma
         return E_INVALIDARG;
     try {
         std::vector<RECT> regions;
-        for (const auto& layer : marks_) {
-            const auto& mark = *layer;
-            if (mark.tool != EditTool::Mosaic && !(mark.tool == EditTool::Rectangle && mark.filled)) continue;
-            // 两种矩形的墨迹范围均包含反向拖动的末端像素，并受创建时的选区约束。
-            const RECT ink = InkBounds(mark);
+        const auto append = [&](const RECT& ink) {
             RECT visible{};
             if (IntersectRect(&visible, &ink, &selection)) {
                 regions.push_back({visible.left - selection.left, visible.top - selection.top,
                                    visible.right - selection.left, visible.bottom - selection.top});
+            }
+        };
+        for (const auto& layer : marks_) {
+            const auto& mark = *layer;
+            if (mark.tool == EditTool::Pixels) {
+                for (const auto& part : mark.fragments) if (part.redacted) append(part.bounds);
+            } else if (mark.tool == EditTool::Mosaic || mark.tool == EditTool::Redact ||
+                       (mark.tool == EditTool::Rectangle && mark.filled)) {
+                // 矩形均包含反向拖动的末端像素，并受创建时的选区约束。
+                append(InkBounds(mark));
             }
         }
         masks.swap(regions);
@@ -896,6 +1005,8 @@ HRESULT AnnotationHistory::MapToLongImage(const DesktopFrame& source, const RECT
                 mappedStep.inserted.push_back(mark);
                 RECT visible{};
                 if (!IntersectRect(&visible, &ink, &sourceRect)) continue;
+                if (original[j]->tool == EditTool::Number || original[j]->tool == EditTool::Pixels)
+                    mark->number = original[j]->number;
                 // 用首帧的原坐标分别合成这一层前后，只比较墨迹范围内的像素。记录差异而非整张截图。
                 Image before, after;
                 auto hr = prefix.Rebuild(source, Layers(original.begin(), original.begin() + j));
@@ -913,6 +1024,7 @@ HRESULT AnnotationHistory::MapToLongImage(const DesktopFrame& source, const RECT
                     if (IsRectEmpty(&area)) continue;
                     AnnotationPixels fragment;
                     fragment.bounds = area;
+                    fragment.redacted = original[j]->tool == EditTool::Redact;
                     OffsetRect(&fragment.bounds, 0, destinations[band] - edges[band]);
                     const auto count = static_cast<std::size_t>(area.right - area.left) * (area.bottom - area.top);
                     fragment.pixels.reserve(count);
@@ -921,7 +1033,8 @@ HRESULT AnnotationHistory::MapToLongImage(const DesktopFrame& source, const RECT
                     for (LONG y = area.top; y < area.bottom; ++y)
                         for (LONG x = area.left; x < area.right; ++x) {
                             const auto index = static_cast<std::size_t>(y - visible.top) * before.width() + x - visible.left;
-                            const bool different = before.pixels()[index] != after.pixels()[index];
+                            // 遮挡覆盖范围内不能留透明孔。即便此处原本同色，拼接后的底图也可能已改变。
+                            const bool different = fragment.redacted || before.pixels()[index] != after.pixels()[index];
                             fragment.pixels.push_back(after.pixels()[index]);
                             fragment.mask.push_back(static_cast<BYTE>(different));
                             changed |= different;

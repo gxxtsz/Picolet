@@ -12,6 +12,7 @@
 #include <picolet/desktop/split_dialog.h>
 #include <picolet/resources/resources.h>
 #include <picolet/win32.h>
+#include "sample_file.h"
 #include "../app/privacy.h"
 
 #include <commctrl.h>
@@ -24,7 +25,6 @@
 #include <cstddef>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -484,10 +484,8 @@ void TestPrivacy(HINSTANCE instance, HWND owner, const fs::path& temporary, cons
     const auto path = directory / L"Picolet_2026-12-12_12-13-14_{12345678-1234-1234-1234-123456789ABC}.gif";
     Check(fs::create_directory(directory), "隐私测试目录已存在或创建失败");
     {
-        std::ofstream stream(path, std::ios::binary);
-        stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        stream.close();
-        Check(stream && fs::file_size(path) == bytes.size(), "无法准备隔离的 GIF 文件");
+        sample::Create(path, bytes);
+        Check(sample::Read(path) == bytes, "无法准备隔离的 GIF 文件");
     }
     Check(picolet::detail::ScanGifStorage(temporary.c_str(), gif, nullptr, false) == S_OK &&
           gif.count == 1 && gif.bytes == bytes.size(), "未正确统计隔离目录的 GIF 样片");
@@ -1450,11 +1448,7 @@ void TestPngProgress(HWND owner, const fs::path& temporary) {
     const auto target = directory / L"已有图片.png";
     const auto initial = MakeFrame({0, 0, 12, 8}, 0xffcc2233u);
     Check(SavePngFile(target.c_str(), initial.image, false) == S_OK, "无法准备待覆盖文件");
-    const auto read = [&] {
-        std::ifstream in(target, std::ios::binary);
-        Check(in.good(), "原文件丢失");
-        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    };
+    const auto read = [&] { return sample::Read(target); };
     const auto original = read();
     const auto unchanged = [&] {
         Check(!original.empty() && read() == original, "取消或拒绝覆盖后原文件被改写");

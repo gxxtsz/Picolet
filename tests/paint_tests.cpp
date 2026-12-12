@@ -28,6 +28,37 @@ void Check(bool passed, const char* message) {
 
 using Region = UniqueHandle<HRGN, DeleteObject>;
 
+// 生产工具栏会在切换颜色、调整笔宽等操作时记住偏好。独立桌面只隔离窗口和输入，
+// 不能隔离注册表，因此在任何编辑窗口创建前，将本进程所有线程的 HKCU 指向本次测试子树。
+// 仅接管成功新建的子键，保留原根键的独立句柄，以便异常退出时也只删除该子树。
+class IsolatedPaintSettings {
+public:
+    IsolatedPaintSettings() : path_(L"Software\\Picolet_Paint_" + std::to_wstring(GetCurrentProcessId()) +
+                                    L"_" + std::to_wstring(GetTickCount64())) {
+        HKEY key = nullptr;
+        Check(RegOpenCurrentUser(KEY_ALL_ACCESS, &key) == ERROR_SUCCESS, "无法打开绘制测试注册表根键");
+        original_.reset(key);
+        DWORD disposition = 0;
+        Check(RegCreateKeyExW(original_.get(), path_.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr,
+                              &key, &disposition) == ERROR_SUCCESS, "无法创建绘制测试设置");
+        sandbox_.reset(key);
+        Check(disposition == REG_CREATED_NEW_KEY, "绘制测试设置名称重复");
+        if (RegOverridePredefKey(HKEY_CURRENT_USER, key) != ERROR_SUCCESS) {
+            sandbox_.reset();
+            RegDeleteTreeW(original_.get(), path_.c_str());
+            throw std::runtime_error("无法隔离绘制测试设置");
+        }
+    }
+    ~IsolatedPaintSettings() {
+        RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
+        sandbox_.reset();
+        RegDeleteTreeW(original_.get(), path_.c_str());
+    }
+private:
+    std::wstring path_;
+    UniqueHandle<HKEY, RegCloseKey> original_, sandbox_;
+};
+
 // 测试目的 DC，直接读取 DIB 像素以验证提交前后及脏矩形外的画面。
 class Surface {
 public:
@@ -902,6 +933,9 @@ struct PaintTestAccess {
         };
         hover(Button::LongCapture, L"选区");
         hover(Button::RecordGif, L"选区");
+        hover(Button::Number, L"序号");
+        hover(Button::Highlighter, L"半透明");
+        hover(Button::Redact, L"不透明");
         hover(Button::Cancel, L"放弃");
         hover(Button::Copy, L"剪贴板");
         hover(Button::More, L"F10");
@@ -1941,6 +1975,207 @@ struct PaintTestAccess {
         }
     }
 
+    // 用同一套原图坐标操作普通选区和滚到中段的缩放长图。两个编辑窗口依次创建，
+    // 仅通过隔离注册表共享工具样式。标注内容、自动序号和撤销记录必须留在各自的窗口中。
+    static void TestNewAnnotations(HINSTANCE instance) {
+        using Button = ToolbarButton;
+        const UniqueHandle<HWND, DestroyWindow> owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"标注工具测试",
+            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
+        Check(bool(owner), "创建标注工具测试窗口失败");
+        constexpr std::uint32_t paper = 0xfff5f8fbu, black = 0xff0f172au, red = 0xffef4444u;
+        for (const bool document : {false, true}) {
+            const auto at = [document](LONG x, LONG y) { return POINT{x, y + (document ? 950 : 0)}; };
+            DesktopFrame frame;
+            frame.bounds = {0, 0, 1200, document ? 2600 : 850};
+            Check(frame.image.Resize(frame.bounds.right, frame.bounds.bottom) == S_OK, "创建新工具测试底图失败");
+            std::ranges::fill(frame.image.pixels(), paper);
+            // 用深浅交错的短行模拟表单正文。荧光笔应保留行间明暗，遮挡则应完全消除明暗差异。
+            for (const int row : {220, 310}) {
+                for (int y = row - 4; y < row + 4; ++y) {
+                    const auto offset = static_cast<std::size_t>(at(0, y).y) * frame.image.width();
+                    for (int x = 302; x < 920; x += 74)
+                        std::fill_n(frame.image.pixels().data() + offset + x, 56, 0xff8294acu);
+                }
+            }
+            SelectionOverlay editor;
+            struct CloseEditor {
+                SelectionOverlay& overlay;
+                ~CloseEditor() { overlay.Close(); }
+            } cleanup{editor};
+            const RECT area{120, 105, 1040, 620};
+            const auto opened = document
+                ? editor.OpenEditor(instance, owner.get(), frame, area, DefaultShortcuts(), AnnotationHistory{})
+                : editor.Open(instance, owner.get(), frame, {area.left, area.top}, DefaultShortcuts(), false);
+            Check(opened == S_OK, "无法打开标注工具测试窗口");
+            if (document) {
+                editor.viewport_.zoom = 0.75;
+                editor.CenterDocumentRow(at(0, 360).y);
+                Check(editor.viewport_.scrollY > 0, "长图未滚到新工具测试区域");
+            } else {
+                editor.BeginDrag({area.left, area.top});
+                editor.EndDrag({area.right - 1, area.bottom - 1});
+            }
+            const RECT bounds = document ? frame.bounds : area;
+            const auto evidence = [&](const wchar_t* name) {
+                RECT client{};
+                GetClientRect(editor.window_, &client);
+                Surface screen(client.right, client.bottom);
+                if (document) editor.PaintEditor(screen.dc());
+                else editor.PaintSelection(screen.dc());
+                const auto file = std::wstring(document ? L"23-长图-" : L"23-普通-") + name + L".png";
+                screen.SaveEvidence(editor.window_, file.c_str());
+            };
+            Image output;
+            const auto render = [&] {
+                Check(editor.Render(output) == S_OK && output.width() == bounds.right - bounds.left &&
+                      output.height() == bounds.bottom - bounds.top, "新工具改变了原图输出范围");
+            };
+            const auto pixel = [&](POINT p) {
+                return output.pixels()[static_cast<std::size_t>(p.y - bounds.top) * output.width() + p.x - bounds.left];
+            };
+            const auto select = [&](POINT point, EditTool expected) {
+                editor.PressButton(Button::Select);
+                editor.BeginDrag(point);
+                Check(editor.drag_ == SelectionOverlay::Drag::Object, "未命中新工具标注");
+                editor.EndDrag(point);
+                const auto* mark = editor.history_.Find(editor.selectedId_);
+                Check(mark && mark->tool == expected, "选中了错误的标注");
+                return editor.selectedId_;
+            };
+            const auto slider = editor.toolbar_.controls_[static_cast<std::size_t>(Button::Size)];
+            const auto adjust = [&](int value) {
+                Check(IsWindowVisible(slider) && IsWindowEnabled(slider), "标注参数滑块不可用");
+                SendMessageW(slider, TBM_SETPOS, TRUE, value);
+                SendMessageW(editor.window_, WM_HSCROLL, TB_ENDTRACK, reinterpret_cast<LPARAM>(slider));
+                Check(editor.toolbar_.SliderValue() == value, "松开滑块后参数未保留");
+            };
+            const auto verifyNumber = [&](POINT center, int expected) {
+                const auto* mark = editor.history_.HitTest(center, 0);
+                Check(mark && mark->tool == EditTool::Number && mark->number == expected &&
+                      mark->first.x == center.x && mark->first.y == center.y && mark->textSize == 30 &&
+                      mark->color == kToolbarColors[3], "自动序号、圆心或大小与输入不符");
+            };
+
+            // 连续单击无需拖动。一笔撤销后不能跳号，重新应用后接着原序号递增。
+            const auto one = at(235, 220), two = at(235, 310);
+            editor.PressButton(Button::Number);
+            Check(editor.history_.NextNumber() == 1 && IsWindowVisible(slider) &&
+                  editor.toolbar_.SliderValue() == (document ? 30 : 24), "首个编号或跨窗口字号错误");
+            if (!document) {
+                editor.PressButton(Button::Blue);
+                adjust(30);
+            }
+            for (const auto center : {one, two}) {
+                editor.BeginDrag(center);
+                editor.EndDrag(center);
+            }
+            verifyNumber(one, 1);
+            verifyNumber(two, 2);
+            editor.Command(Shortcut::Undo);
+            Check(!editor.history_.HitTest(two, 0) && editor.history_.NextNumber() == 2, "撤销编号仍占用序号");
+            editor.Command(Shortcut::Redo);
+            verifyNumber(two, 2);
+            Check(editor.history_.NextNumber() == 3, "重做后自动序号未恢复");
+
+            // 在弯曲草稿上按住 Shift，最终笔迹应退回一条水平线。导出像素分别取自
+            // 原来的浅色底和深色短行，防止重复叠色、实心覆盖或只在预览中出现笔迹。
+            editor.PressButton(Button::Highlighter);
+            Check(editor.style_.color == (document ? 2u : 1u) && editor.toolbar_.SliderValue() == (document ? 20 : 16),
+                  "荧光笔初始颜色或独立笔宽错误");
+            if (!document) {
+                editor.PressButton(Button::Green);
+                adjust(20);
+            }
+            editor.BeginDrag(at(290, 220));
+            editor.UpdateDrag(at(405, 186));
+            editor.UpdateDrag(at(524, 246), true);
+            editor.EndDrag(at(724, 232), true);
+            const auto light = at(366, 220);
+            const auto* stroke = editor.history_.HitTest(light, 0);
+            Check(stroke && stroke->tool == EditTool::Highlighter && stroke->width == 20 &&
+                  stroke->path.size() == 2 && stroke->last.y == light.y, "Shift 荧光笔未转为水平直线");
+            render();
+            const auto tinted = pixel(light);
+            Check(tinted != paper && tinted != 0xff4ade80u && tinted != pixel(at(335, 220)) &&
+                  pixel(at(335, 220)) != 0xff8294acu && pixel(at(405, 186)) == paper,
+                  "荧光笔未透出原内容、未混色或保留了折线路径");
+            evidence(L"荧光笔");
+
+            // 反向拖出遮挡，两个端点及不同底色处均须不透明，边界外的像素须保持原样。
+            editor.PressButton(Button::Redact);
+            Check(editor.style_.color == 5 && !IsWindowVisible(slider), "实心遮挡默认颜色错误或显示了无效滑块");
+            const auto left = at(438, 288), right = at(755, 332);
+            editor.BeginDrag(right);
+            editor.EndDrag(left);
+            render();
+            Check(pixel(left) == black && pixel(right) == black && pixel(at(530, 310)) == black &&
+                  pixel(at(590, 310)) == black && pixel(at(437, 288)) == paper, "实心遮挡漏出原文或越界");
+            select(at(550, 310), EditTool::Redact);
+            editor.PressButton(Button::Red);
+            render();
+            Check(pixel(left) == red && pixel(right) == red, "既有遮挡改色后边界失效");
+            editor.PressButton(Button::Redact);
+            Check(editor.style_.color == 5, "编辑现有遮挡改写了新遮挡的默认颜色");
+            editor.Command(Shortcut::Undo);
+            render();
+            Check(pixel(at(530, 310)) == black, "撤销遮挡改色后未恢复原色");
+
+            // 移动荧光笔时整条路径一起移动。移动编号保留数字；删除末号再撤销，只恢复该对象。
+            const auto moved = at(366, 250);
+            select(light, EditTool::Highlighter);
+            editor.BeginDrag(light);
+            editor.EndDrag(moved);
+            render();
+            Check(pixel(light) == paper && pixel(moved) == tinted, "移动荧光笔留下残影或未移动路径");
+            editor.Command(Shortcut::Undo);
+            select(one, EditTool::Number);
+            editor.BeginDrag(one);
+            editor.EndDrag(at(190, 220));
+            verifyNumber(at(190, 220), 1);
+            editor.Command(Shortcut::Undo);
+            verifyNumber(one, 1);
+            select(two, EditTool::Number);
+            editor.RemoveObject();
+            Check(editor.history_.NextNumber() == 2 && !editor.history_.HitTest(two, 0), "删除编号后序号错误");
+            editor.Command(Shortcut::Undo);
+            verifyNumber(two, 2);
+
+            // 每种工具使用不等长的横纵位移，先切换 Shift 检查实时草稿，再检查正式提交的端点。
+            // 线段和箭头命中中点，实心矩形和椭圆命中中心，均不依赖抗锯齿边缘的颜色。
+            const auto constrained = [&](Button button, EditTool tool, POINT first, POINT last) {
+                editor.PressButton(button);
+                if (button == Button::Rectangle || button == Button::Ellipse) editor.PressButton(Button::Solid);
+                editor.PressButton(Button::Red);
+                editor.BeginDrag(first);
+                editor.UpdateDrag(last, true);
+                const auto end = editor.draft_.last;
+                Check(end.x != first.x && std::abs(end.x - first.x) == std::abs(end.y - first.y) &&
+                      (end.x < first.x) == (last.x < first.x) && (end.y < first.y) == (last.y < first.y),
+                      "按住 Shift 后角度、正方形或正圆约束错误");
+                editor.UpdateDrag(last, false);
+                Check(editor.draft_.last.x == last.x && editor.draft_.last.y == last.y, "松开 Shift 后仍强制吸附");
+                editor.EndDrag(last, true);
+                const POINT center{(first.x + end.x) / 2, (first.y + end.y) / 2};
+                const auto* mark = editor.history_.HitTest(center, 2);
+                Check(mark && mark->tool == tool && mark->last.x == end.x && mark->last.y == end.y,
+                      "Shift 预览与提交后的标注不一致");
+            };
+            constrained(Button::Line, EditTool::Line, at(206, 404), at(326, 496));
+            constrained(Button::Arrow, EditTool::Arrow, at(430, 517), at(550, 425));
+            constrained(Button::Rectangle, EditTool::Rectangle, at(634, 403), at(748, 493));
+            constrained(Button::Ellipse, EditTool::Ellipse, at(958, 517), at(844, 427));
+            editor.PressButton(Button::Highlighter);
+            Check(editor.style_.color == 2 && editor.toolbar_.SliderValue() == 20, "切换工具丢失荧光笔样式");
+            editor.PressButton(Button::Number);
+            Check(editor.style_.color == 3 && editor.toolbar_.SliderValue() == 30 &&
+                  editor.history_.NextNumber() == 3, "其他标注影响了编号样式或自动序号");
+            render();
+            Check(pixel(light) == tinted && pixel(at(530, 310)) == black &&
+                  pixel(at(691, 460)) == red && pixel(at(901, 460)) == red, "编辑后旧标注或新形状未正确输出");
+            evidence(L"自动编号与约束绘制");
+        }
+    }
+
     // Open 和 Resume 会尝试激活编辑窗口，在独立桌面运行这组用例，避免抢占用户焦点。
     // 创建失败时直接报错。测试线程退出后再关闭桌面，始终不切换用户的输入桌面。
     static void TestRecoveryOnPrivateDesktop(HINSTANCE instance) {
@@ -1962,6 +2197,7 @@ struct PaintTestAccess {
                 TestObjectEditing(instance);
                 TestWindowSelection(instance);
                 TestMagnifier(instance);
+                TestNewAnnotations(instance);
             } catch (...) { failure = std::current_exception(); }
         });
         thread.join();
@@ -2127,6 +2363,7 @@ int main() {
     if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok) return 1;
     int result = 0;
     try {
+        const IsolatedPaintSettings settings;
         const auto instance = GetModuleHandleW(nullptr);
         Check(SelectionOverlay::Register(instance, nullptr) && LongCaptureSession::Register(instance, nullptr), "注册绘制测试窗口失败");
         TestBuffer(); PaintTestAccess::TestToolbar(instance); PaintTestAccess::TestEditor(instance);

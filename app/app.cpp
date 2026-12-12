@@ -83,7 +83,7 @@ bool ConfirmGif(HWND owner, std::vector<RECT>& masks) noexcept {
     constexpr int protect = 110, unprotected = 111;
     const TASKDIALOG_BUTTON actions[]{
         {IDCANCEL, L"返回检查标注"},
-        {protect, L"把马赛克和实心矩形转为固定黑色遮挡并录制"},
+        {protect, L"把实心遮挡、马赛克和实心矩形转为固定黑色遮挡并录制"},
         {unprotected, L"录制原始桌面，不保留遮挡"}
     };
     TASKDIALOGCONFIG dialog{};
@@ -93,7 +93,7 @@ bool ConfirmGif(HWND owner, std::vector<RECT>& masks) noexcept {
     dialog.pszWindowTitle = L"Picolet · 录制 GIF";
     dialog.pszMainInstruction = L"录制实时桌面，截图标注不会自动保留";
     dialog.pszContent = masks.empty()
-        ? L"请确认没有敏感内容。需要保护的区域可先用马赛克或实心矩形框出。录制结束后会先预览。"
+        ? L"请确认没有敏感内容。需要保护的区域可先用实心遮挡、马赛克或实心矩形框出。录制结束后会先预览。"
         : L"固定遮挡不会跟随滚动或移动的内容。文字、箭头等其他标注不会录入。录制结束后请在预览中检查。";
     const TASKDIALOG_BUTTON plain[]{actions[0], actions[2]};
     dialog.pButtons = masks.empty() ? plain : actions;
