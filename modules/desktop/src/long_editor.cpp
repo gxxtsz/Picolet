@@ -155,7 +155,7 @@ void SelectionOverlay::LayoutEditor() noexcept {
         headerBottom = 0;
     } else {
         toolbar_.HistoryTips(history_.UndoLabel(), history_.RedoLabel());
-        const ToolbarView view{tool_, style_, history_.can_undo(), history_.can_redo() && !textEdit_, paletteOpen_, true,
+        const ToolbarView view{VisibleTool(), style_, history_.can_undo(), history_.can_redo() && !textEdit_, paletteOpen_, true,
                                viewport_.image};
         toolbar_.Layout(area, area, {0, 0, 1, 1}, view, status_);
         headerBottom = toolbar_.Bottom();
@@ -185,6 +185,7 @@ void SelectionOverlay::LayoutEditor() noexcept {
 
 void SelectionOverlay::BeginCrop() noexcept {
     if (cropping_ || !ChangeView()) return;
+    selectedId_ = 0;
     cropping_ = true;
     paletteOpen_ = false;
     status_ = nullptr;
@@ -450,7 +451,7 @@ void SelectionOverlay::PaintEditor(HDC dc) noexcept {
     RECT client{};
     GetClientRect(window_, &client);
     FillEditor(dc, client, RGB(240, 242, 245));
-    const auto& patch = history_.patch();
+    const auto& patch = ObjectPatch();
     if (RectVisible(dc, &viewport_.canvas)) {
         const int saved = SaveDC(dc);
         if (saved) {
@@ -459,7 +460,8 @@ void SelectionOverlay::PaintEditor(HDC dc) noexcept {
             SetBrushOrgEx(dc, 0, 0, nullptr);
             DrawDocumentImage(dc, frame_->image, frame_->bounds);
             DrawDocumentImage(dc, patch.image, patch.bounds);
-            if (drag_ == Drag::Mark || (textEdit_ && !draft_.text.empty())) PaintDraft(dc);
+            if (drag_ == Drag::Mark || (textEdit_ && !draft_.id && !draft_.text.empty())) PaintDraft(dc);
+            if (selectedId_) PaintObject(dc);
             if (cropping_) PaintCropGuides(dc, false);
             RestoreDC(dc, saved);
         }

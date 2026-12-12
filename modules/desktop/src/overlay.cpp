@@ -74,6 +74,7 @@ UINT ScreenDpi(HMONITOR monitor, HWND window) noexcept {
 bool SelectionOverlay::Register(HINSTANCE instance, HICON icon) noexcept {
     WNDCLASSEXW definition{};
     definition.cbSize = sizeof(definition);
+    definition.style = CS_DBLCLKS;
     definition.lpfnWndProc = WindowProc;
     definition.hInstance = instance;
     definition.hIcon = icon;
@@ -137,6 +138,12 @@ void SelectionOverlay::CancelCurrent() noexcept {
     if (textEdit_) { if (!composingText_) FinishText(false); return; }
     if (toolbarHidden_) { toolbarHidden_ = false; LayoutPanel(); return; }
     if (cropping_) { EndCrop(false); return; }
+    if (selectedId_) {
+        selectedId_ = 0;
+        Status(nullptr);
+        RepaintSelection(selection_, false);
+        return;
+    }
     if (!IsRectEmpty(&beforeReselect_)) {
         selection_ = std::exchange(beforeReselect_, RECT{});
         Status(L"已恢复原选区");
@@ -185,6 +192,8 @@ void SelectionOverlay::Close() noexcept {
     frame_ = nullptr;
     dark_ = {};
     history_.Clear();
+    selectedId_ = 0;
+    objectPreview_ = {};
     draft_ = {};
     fitButton_ = actualButton_ = nullptr;
     cropButton_ = applyCropButton_ = cancelCropButton_ = resetCropButton_ = cropSizeLabel_ = nullptr;
@@ -264,6 +273,19 @@ bool SelectionOverlay::HandleKey(const MSG& message) noexcept {
             if (!repeat && (drag_ == Drag::None || *shortcut == Shortcut::Cancel)) Command(*shortcut);
             return true;
         }
+        if (down && selectedId_ && !mods && !cropping_ && drag_ == Drag::None && message.hwnd == window_) {
+            switch (message.wParam) {
+            case VK_DELETE: if (!repeat) RemoveObject(); return true;
+            case VK_HOME: if (!repeat) ReorderObject(true); return true;
+            case VK_END: if (!repeat) ReorderObject(false); return true;
+            case VK_RETURN:
+                if (const auto* item = history_.Find(selectedId_); item && item->tool == EditTool::Text) {
+                    if (!repeat) BeginText(item->first, item);
+                    return true;
+                }
+                break;
+            }
+        }
         if (down && Hotkey{mods, static_cast<UINT>(message.wParam)} == kSaveAndCopyHotkey &&
             CanUseSaveAndCopyHotkey(shortcuts_)) {
             if (!repeat && drag_ == Drag::None) PostAction(OverlayAction::SaveAndCopy);
@@ -336,7 +358,12 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         break;
     case WM_HSCROLL:
         if (toolbar_.IsSlider(reinterpret_cast<HWND>(lparam))) {
-            if (!busy_ && !pending_ && !cropping_) AdjustSize();
+            if (!busy_ && !pending_ && !cropping_) {
+                AdjustSize();
+                // 只在滑动结束时提交一次属性，避免每个中间刻度挤占撤销历史。
+                if (selectedId_ && !textEdit_ && LOWORD(wparam) != TB_THUMBTRACK &&
+                    LOWORD(wparam) != TB_THUMBPOSITION) ApplyObjectStyle();
+            }
             return 0;
         }
         if (editorMode_ && !lparam) { ScrollEditor(SB_HORZ, LOWORD(wparam)); return 0; }
@@ -427,6 +454,11 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
             return 0;
         }
         break;
+    case WM_LBUTTONDBLCLK:
+        if (!busy_ && !pending_ && !cropping_ && !textEdit_ && drag_ == Drag::None &&
+            tool_ == EditTool::Select && (!editorMode_ || PtInRect(&viewport_.canvas, ClientCursor())) &&
+            !toolbar_.Contains(ClientCursor()) && EditTextAt(MessagePoint())) return 0;
+        [[fallthrough]];
     case WM_LBUTTONDOWN:
         if (!busy_ && !pending_ && drag_ == Drag::None) {
             const auto point = MessagePoint();
@@ -469,6 +501,9 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         if (drag_ != Drag::None) AbortDrag();
         return 0;
     case WM_RBUTTONUP:
+        if (!busy_ && !pending_ && !cropping_ && !textEdit_ && drag_ == Drag::None &&
+            (!editorMode_ || PtInRect(&viewport_.canvas, ClientCursor())) &&
+            !toolbar_.Contains(ClientCursor()) && ObjectMenu(MessagePoint())) return 0;
         CancelCurrent();
         return 0;
     case WM_DISPLAYCHANGE:
@@ -516,6 +551,7 @@ void SelectionOverlay::Command(Shortcut shortcut) noexcept {
     case Shortcut::Pin: PostAction(OverlayAction::Pin); break;
     case Shortcut::Undo:
     case Shortcut::Redo: {
+        selectedId_ = 0;
         const bool undo = shortcut == Shortcut::Undo;
         const RECT previous = selection_;
         std::swprintf(historyStatus_, std::size(historyStatus_), L"%ls%ls",
@@ -551,12 +587,14 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
         style_.color = static_cast<std::size_t>(button) - static_cast<std::size_t>(Button::Red);
         paletteOpen_ = false;
         UpdateTextStyle();
+        if (selectedId_ && !textEdit_) ApplyObjectStyle();
         LayoutPanel();
         if (textEdit_) SetFocus(textEdit_);
         return;
     }
     if (button == Button::Outline || button == Button::Solid) {
         style_.filled = button == Button::Solid;
+        if (selectedId_) ApplyObjectStyle();
         paletteOpen_ = false;
         LayoutPanel();
         return;
@@ -564,6 +602,7 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
     if (!FinishText(true)) return;
     paletteOpen_ = false;
     status_ = nullptr;
+    selectedId_ = 0;
     switch (button) {
     case Button::Select: tool_ = EditTool::Select; break;
     case Button::Shapes: tool_ = shape_; break;
@@ -604,7 +643,7 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
 
 void SelectionOverlay::AdjustSize() noexcept {
     const auto value = toolbar_.SliderValue();
-    if (tool_ == EditTool::Text) {
+    if (VisibleTool() == EditTool::Text) {
         style_.textSize = std::clamp(value, ToolbarStyle::kMinTextSize, ToolbarStyle::kMaxTextSize);
         UpdateTextStyle();
         toolbar_.SetValue(style_.textSize);
@@ -636,6 +675,7 @@ void SelectionOverlay::SelectFullscreen() noexcept {
     }
     const auto previous = selection_;
     selection_ = selected;
+    selectedId_ = 0;
     tool_ = EditTool::Select;
     paletteOpen_ = false;
     status_ = nullptr;
@@ -773,6 +813,7 @@ void SelectionOverlay::BeginDrag(POINT point) noexcept {
         if (GetCapture() != window_) drag_ = Drag::None;
         return;
     }
+    if (!cropping_ && tool_ == EditTool::Select && BeginObject(point)) return;
     if (editorMode_ && (cropping_ || tool_ == EditTool::Select)) {
         drag_ = Drag::Pan;
         panStart_ = ClientCursor();
@@ -812,6 +853,7 @@ void SelectionOverlay::BeginDrag(POINT point) noexcept {
 }
 
 void SelectionOverlay::UpdateDrag(POINT point) noexcept {
+    if (ObjectDragging()) { UpdateObject(point); return; }
     const RECT previous = selection_;
     const POINT delta{point.x - start_.x, point.y - start_.y};
     switch (drag_) {
@@ -874,10 +916,11 @@ void SelectionOverlay::UpdateDrag(POINT point) noexcept {
 
 void SelectionOverlay::EndDrag(POINT point) noexcept {
     UpdateDrag(point);
+    if (ObjectDragging()) { EndObject(true); return; }
     if (IsCropDrag()) { FinishCropDrag(true); return; }
     const auto finished = std::exchange(drag_, Drag::None);
     if (GetCapture() == window_) ReleaseCapture();
-    if (finished == Drag::Pan || finished == Drag::Toolbar) { RefreshCursor(); return; }
+    if (finished == Drag::Pan || finished == Drag::Toolbar) { LayoutPanel(); RefreshCursor(); return; }
     if (finished == Drag::Create) CommitReselection();
     bool contentChanged = false;
     if (finished == Drag::Mark && (draft_.tool == EditTool::Pen || !SamePoint(draft_.first, draft_.last))) {
@@ -892,6 +935,7 @@ void SelectionOverlay::EndDrag(POINT point) noexcept {
 }
 
 void SelectionOverlay::AbortDrag() noexcept {
+    if (ObjectDragging()) { EndObject(false); return; }
     if (IsCropDrag()) { FinishCropDrag(false); return; }
     const RECT previous = selection_;
     const auto aborted = std::exchange(drag_, Drag::None);
@@ -961,8 +1005,24 @@ void SelectionOverlay::PreviewText() noexcept {
     RepaintSelection(selection_, false);
 }
 
-void SelectionOverlay::BeginText(POINT point) noexcept {
-    draft_ = MakeMark(point);
+bool SelectionOverlay::EditTextAt(POINT point) noexcept {
+    if (textEdit_ || !PtInRect(&selection_, point)) return false;
+    const auto* original = history_.HitTest(point, 2);
+    if (!original || original->tool != EditTool::Text) return false;
+    BeginText(original->first, original);
+    return true;
+}
+
+void SelectionOverlay::BeginText(POINT point, const Annotation* original) noexcept {
+    if (original) {
+        try { draft_ = *original; }
+        catch (...) { Status(L"内存不足，原标注已保留。"); return; }
+        selectedId_ = original->id;
+        tool_ = EditTool::Select;
+        const auto found = std::ranges::find(kToolbarColors, original->color);
+        if (found != kToolbarColors.end()) style_.color = static_cast<std::size_t>(found - kToolbarColors.begin());
+        style_.textSize = original->textSize;
+    } else draft_ = MakeMark(point);
     textFont_.reset(CreateAnnotationFont(std::max(draft_.textSize, Dip(14, dpi_))));
     textEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP |
                                 ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL,
@@ -977,6 +1037,10 @@ void SelectionOverlay::BeginText(POINT point) noexcept {
     composingText_ = false;
     if (textFont_) SendMessageW(textEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(textFont_.get()), TRUE);
     SendMessageW(textEdit_, EM_SETLIMITTEXT, kTextLimit, 0);
+    if (original) {
+        SetWindowTextW(textEdit_, original->text.c_str());
+        SendMessageW(textEdit_, EM_SETSEL, 0, -1);
+    }
     SetWindowPos(textEdit_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     Status(L"Ctrl+Enter 提交文字，Esc 取消文字");
     LayoutText();
@@ -1006,6 +1070,9 @@ bool SelectionOverlay::FinishText(bool commit) noexcept {
         const int length = GetWindowTextW(textEdit_, text, static_cast<int>(std::size(text)));
         if (length) {
             Annotation mark = MakeMark(draft_.first);
+            mark.tool = EditTool::Text;
+            mark.id = draft_.id;
+            mark.color = draft_.color;
             mark.clip = draft_.clip;
             mark.textSize = draft_.textSize;
             try {
@@ -1014,12 +1081,22 @@ bool SelectionOverlay::FinishText(bool commit) noexcept {
                 Status(L"无法读取文字，请重试。");
                 return false;
             }
-            if (FAILED(history_.Commit(*frame_, std::move(mark)))) {
+            const auto* old = mark.id ? history_.Find(mark.id) : nullptr;
+            const bool unchanged = old && old->text == mark.text && old->textSize == mark.textSize &&
+                                   old->color == mark.color;
+            const auto result = unchanged ? S_FALSE : mark.id ? history_.Replace(*frame_, std::move(mark), L"修改文字")
+                                                                : history_.Commit(*frame_, std::move(mark));
+            if (FAILED(result)) {
                 Status(L"无法应用文字，请重试。");
                 return false;
             }
+        } else if (draft_.id && FAILED(history_.Remove(*frame_, draft_.id))) {
+            Status(L"无法删除文字，原标注已保留。");
+            return false;
         }
     }
+    if (draft_.id) selectedId_ = 0;
+    objectPreview_ = {};
     DestroyWindow(std::exchange(textEdit_, nullptr));
     textFont_.reset();
     draft_ = {};
@@ -1084,7 +1161,7 @@ void SelectionOverlay::LayoutPanel() noexcept {
     if (!GetMonitorInfoW(monitor, &info) || !IntersectRect(&work, &info.rcWork, &frame_->bounds)) work = frame_->bounds;
     dpi_ = ScreenDpi(monitor, window_);
     toolbar_.HistoryTips(history_.UndoLabel(), history_.RedoLabel());
-    const ToolbarView view{tool_, style_, history_.can_undo(), history_.can_redo() && !textEdit_, paletteOpen_};
+    const ToolbarView view{VisibleTool(), style_, history_.can_undo(), history_.can_redo() && !textEdit_, paletteOpen_};
     const ToolbarArea area{ToClient(work), dpi_};
     toolbar_.Layout(area, selected ? DimensionScreen() : area, ToClient(selection_), view, status_);
     LayoutText();
@@ -1175,9 +1252,10 @@ void SelectionOverlay::PaintSelection(HDC dc) const noexcept {
         if (const int saved = SaveDC(dc)) {
             IntersectClipRect(dc, selected.left, selected.top, selected.right, selected.bottom);
             DrawImage(dc, frame_->image, canvas);
-            const auto& patch = history_.patch();
+            const auto& patch = ObjectPatch();
             DrawImage(dc, patch.image, ToClient(patch.bounds));
-            if (drag_ == Drag::Mark || (textEdit_ && !draft_.text.empty())) PaintDraft(dc);
+            if (drag_ == Drag::Mark || (textEdit_ && !draft_.id && !draft_.text.empty())) PaintDraft(dc);
+            if (selectedId_) PaintObject(dc);
             RestoreDC(dc, saved);
         }
         Border(dc, selected, kAccent);

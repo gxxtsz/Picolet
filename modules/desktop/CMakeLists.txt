@@ -1,6 +1,7 @@
 # 遮罩和长图编辑窗口共用 SelectionOverlay，设置窗口与快捷键、自启动共享保存及回滚逻辑。
 add_library(picolet_desktop STATIC
     "src/overlay.cpp"
+    "src/object_edit.cpp"
     "src/long_editor.cpp"
     "src/long_capture.cpp"
     "src/gif_recording.cpp"

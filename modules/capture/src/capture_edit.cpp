@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -79,9 +80,26 @@ RECT InkBounds(const Annotation& mark) noexcept {
     return rect;
 }
 
-bool DrawMark(HDC dc, const Annotation& mark, POINT origin) noexcept {
+// 绘制与选中外框使用相同的箭头端点，避免短箭头或斜箭头的选择范围偏移。
+std::array<POINT, 3> ArrowHead(const Annotation& mark) noexcept {
+    const double dx = static_cast<double>(mark.last.x) - mark.first.x;
+    const double dy = static_cast<double>(mark.last.y) - mark.first.y;
+    const double length = std::hypot(dx, dy);
+    if (!length) return {mark.last, mark.last, mark.last};
+    const double head = std::min(length * 0.45, static_cast<double>(std::max(12, 4 * mark.width)));
+    const auto endpoint = [&](double side) -> POINT {
+        return {static_cast<LONG>(std::lround(mark.last.x - (dx + side * dy) * head / length)),
+                static_cast<LONG>(std::lround(mark.last.y - (dy - side * dx) * head / length))};
+    };
+    return {endpoint(0.5), mark.last, endpoint(-0.5)};
+}
+
+constexpr UINT kTextFlags = DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX;
+
+bool DrawMark(HDC dc, const Annotation& mark, POINT origin, bool probe = false) noexcept {
     const int saved = SaveDC(dc);
     if (!saved) return false;
+    const auto color = probe ? RGB(255, 255, 255) : mark.color;
     OffsetViewportOrgEx(dc, -origin.x, -origin.y, nullptr);
     const int clip = IntersectClipRect(dc, mark.clip.left, mark.clip.top, mark.clip.right, mark.clip.bottom);
     bool ok = clip != ERROR;
@@ -90,12 +108,11 @@ bool DrawMark(HDC dc, const Annotation& mark, POINT origin) noexcept {
             const FontHandle font(CreateAnnotationFont(mark.textSize));
             if (font && SelectObject(dc, font.get())) {
                 SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, mark.color);
+                SetTextColor(dc, color);
                 RECT rect{mark.first.x, mark.first.y, mark.clip.right, mark.clip.bottom};
                 // 草稿和成品都从实际落点排版。底部不足一行时按像素裁剪，
                 // 不使用会隐藏末尾残行的 DT_EDITCONTROL，否则靠近底边的标注可能整行消失。
-                ok = DrawTextW(dc, mark.text.c_str(), static_cast<int>(mark.text.size()), &rect,
-                               DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX) != 0;
+                ok = DrawTextW(dc, mark.text.c_str(), static_cast<int>(mark.text.size()), &rect, kTextFlags) != 0;
             } else {
                 ok = false;
             }
@@ -103,7 +120,7 @@ bool DrawMark(HDC dc, const Annotation& mark, POINT origin) noexcept {
             return ok;
         }
         if (mark.tool == EditTool::Pen && mark.path.size() <= 1) {
-            const BrushHandle dot(CreateSolidBrush(mark.color));
+            const BrushHandle dot(CreateSolidBrush(color));
             if (dot && SelectObject(dc, dot.get()) && SelectObject(dc, GetStockObject(NULL_PEN))) {
                 const LONG x = mark.first.x - mark.width / 2;
                 const LONG y = mark.first.y - mark.width / 2;
@@ -116,7 +133,7 @@ bool DrawMark(HDC dc, const Annotation& mark, POINT origin) noexcept {
         }
 
         if (SolidShape(mark)) {
-            const BrushHandle fill(CreateSolidBrush(mark.color));
+            const BrushHandle fill(CreateSolidBrush(color));
             const RECT rect = DragBounds(mark.first, mark.last);
             ok = fill && SelectObject(dc, fill.get()) && SelectObject(dc, GetStockObject(NULL_PEN));
             if (ok) {
@@ -128,7 +145,7 @@ bool DrawMark(HDC dc, const Annotation& mark, POINT origin) noexcept {
             return ok;
         }
 
-        const LOGBRUSH style{BS_SOLID, mark.color, 0};
+        const LOGBRUSH style{BS_SOLID, color, 0};
         const PenHandle pen(mark.tool == EditTool::Mosaic
             ? CreatePen(PS_DOT, 1, RGB(245, 245, 245))
             : ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND, mark.width, &style, 0, nullptr));
@@ -152,18 +169,10 @@ bool DrawMark(HDC dc, const Annotation& mark, POINT origin) noexcept {
                 ok = Polyline(dc, mark.path.data(), static_cast<int>(mark.path.size())) != FALSE;
                 break;
             case EditTool::Arrow: {
-                const double dx = static_cast<double>(mark.last.x) - mark.first.x;
-                const double dy = static_cast<double>(mark.last.y) - mark.first.y;
-                const double length = std::hypot(dx, dy);
-                if (length > 0.0) {
-                    const double head = std::min(length * 0.45, static_cast<double>(std::max(12, 4 * mark.width)));
-                    const auto endpoint = [&](double side) -> POINT {
-                        return {static_cast<LONG>(std::lround(mark.last.x - (dx + side * dy) * head / length)),
-                                static_cast<LONG>(std::lround(mark.last.y - (dy - side * dx) * head / length))};
-                    };
+                if (mark.first.x != mark.last.x || mark.first.y != mark.last.y) {
                     const POINT shaft[]{mark.first, mark.last};
-                    const POINT tip[]{endpoint(0.5), mark.last, endpoint(-0.5)};
-                    ok = Polyline(dc, shaft, 2) && Polyline(dc, tip, 3);
+                    const auto tip = ArrowHead(mark);
+                    ok = Polyline(dc, shaft, 2) && Polyline(dc, tip.data(), 3);
                 }
                 break;
             }
@@ -178,6 +187,44 @@ bool DrawMark(HDC dc, const Annotation& mark, POINT origin) noexcept {
     }
     RestoreDC(dc, saved);
     return ok;
+}
+
+// 用同一条 GDI 绘制路径在鼠标附近的小黑底位图上画白色笔画。命中不受底图、笔色影响，
+// 同时保留实际的文字换行、抗锯齿、圆角、箭头尖端和选区裁剪结果。
+bool HitsInk(const Annotation& mark, const RECT& area) noexcept {
+    if (mark.tool == EditTool::Mosaic || (mark.tool == EditTool::Rectangle && mark.filled)) return true;
+    if (mark.tool == EditTool::Pixels) {
+        for (const auto& fragment : mark.fragments) {
+            RECT overlap{};
+            if (!IntersectRect(&overlap, &area, &fragment.bounds)) continue;
+            const auto width = fragment.bounds.right - fragment.bounds.left;
+            for (auto y = overlap.top; y < overlap.bottom; ++y) {
+                const auto start = static_cast<std::size_t>(y - fragment.bounds.top) * width + overlap.left - fragment.bounds.left;
+                for (auto x = overlap.left; x < overlap.right; ++x)
+                    if (fragment.mask[start + x - overlap.left]) return true;
+            }
+        }
+        return false;
+    }
+    const MemoryDc dc(CreateCompatibleDC(nullptr));
+    if (!dc) return false;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = area.right - area.left;
+    info.bmiHeader.biHeight = area.top - area.bottom;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    const BitmapHandle bitmap(CreateDIBSection(dc.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0));
+    if (!bitmap || !bits) return false;
+    const auto old = SelectObject(dc.get(), bitmap.get());
+    if (!old || old == HGDI_ERROR) return false;
+    auto* pixels = static_cast<std::uint32_t*>(bits);
+    const auto count = static_cast<std::size_t>(area.right - area.left) * (area.bottom - area.top);
+    std::fill_n(pixels, count, 0u);
+    const bool drawn = DrawMark(dc.get(), mark, {area.left, area.top}, true) && GdiFlush();
+    SelectObject(dc.get(), old);
+    return drawn && std::any_of(pixels, pixels + count, [](auto pixel) { return pixel != 0; });
 }
 
 void Mosaic(std::uint32_t* pixels, const RECT& patch, RECT rect) noexcept {
@@ -246,28 +293,187 @@ void DrawAnnotationDraft(HDC dc, const Annotation& mark, POINT origin) noexcept 
     DrawMark(dc, mark, origin);
 }
 
-HRESULT AnnotationHistory::Commit(const DesktopFrame& frame, Annotation&& mark) noexcept {
+namespace {
+HRESULT ValidateMark(const DesktopFrame& frame, const Annotation& mark) noexcept {
     if (mark.tool == EditTool::Select || mark.width < 1 || mark.width > 64 ||
         mark.textSize < 1 || mark.textSize > 256 || mark.path.size() > (std::numeric_limits<int>::max)() ||
-        mark.text.size() > (std::numeric_limits<int>::max)()) {
-        return E_INVALIDARG;
-    }
+        mark.text.size() > (std::numeric_limits<int>::max)()) return E_INVALIDARG;
     if (mark.tool == EditTool::Text && mark.text.empty()) return S_FALSE;
+    if (mark.tool == EditTool::Pixels) {
+        for (const auto& fragment : mark.fragments) {
+            const auto& bounds = fragment.bounds;
+            if (IsRectEmpty(&bounds)) return E_INVALIDARG;
+            const auto width = static_cast<std::int64_t>(bounds.right) - bounds.left;
+            const auto height = static_cast<std::int64_t>(bounds.bottom) - bounds.top;
+            if (width > INT_MAX || height > INT_MAX || static_cast<std::size_t>(width * height) != fragment.mask.size() ||
+                fragment.mask.size() != fragment.pixels.size()) return E_INVALIDARG;
+        }
+    }
     const RECT ink = InkBounds(mark);
     RECT visible{};
-    if (!IntersectRect(&visible, &ink, &frame.bounds)) return S_FALSE;
-    if (!ReserveEntry(steps_, cursor_) || !ReserveEntry(marks_, applied_)) return E_OUTOFMEMORY;
-    const auto status = Rebuild(frame, segmentStart_, applied_, &mark);
-    if (SUCCEEDED(status)) {
-        static_assert(std::is_nothrow_move_constructible_v<Annotation>);
-        steps_.resize(cursor_);
-        steps_.push_back({MarkLabel(mark.tool)});
-        ++cursor_;
-        marks_.resize(applied_);
-        marks_.push_back(std::move(mark));
-        ++applied_;
+    return IntersectRect(&visible, &ink, &frame.bounds) ? S_OK : S_FALSE;
+}
+}  // namespace
+
+std::size_t AnnotationHistory::IndexOf(std::uint64_t id) const noexcept {
+    for (std::size_t i = 0; i < marks_.size(); ++i)
+        if (marks_[i]->id == id) return i;
+    return marks_.size();
+}
+
+const Annotation* AnnotationHistory::Find(std::uint64_t id) const noexcept {
+    const auto index = IndexOf(id);
+    return index < marks_.size() ? marks_[index].get() : nullptr;
+}
+
+RECT AnnotationHistory::Bounds(std::uint64_t id) const noexcept {
+    const auto* mark = Find(id);
+    if (!mark) return {};
+    if (mark->tool == EditTool::Pixels || mark->tool == EditTool::Mosaic || SolidShape(*mark)) return InkBounds(*mark);
+    RECT rect = DragBounds(mark->first, mark->last);
+    if (mark->tool == EditTool::Text) {
+        // 选择框只包围排版占用的范围。绘制仍沿用原始换行宽度和裁剪区。
+        const MemoryDc dc(CreateCompatibleDC(nullptr));
+        const FontHandle font(CreateAnnotationFont(mark->textSize));
+        if (!dc || !font) return {};
+        const auto old = SelectObject(dc.get(), font.get());
+        if (!old || old == HGDI_ERROR) return {};
+        rect = {mark->first.x, mark->first.y, mark->clip.right, mark->clip.bottom};
+        const auto measured = DrawTextW(dc.get(), mark->text.c_str(), static_cast<int>(mark->text.size()), &rect,
+                                        kTextFlags | DT_CALCRECT);
+        SelectObject(dc.get(), old);
+        if (!measured) return {};
+    } else {
+        const auto include = [&](POINT point) {
+            const RECT pixel = DragBounds(point, point);
+            UnionRect(&rect, &rect, &pixel);
+        };
+        if (mark->tool == EditTool::Pen) for (const auto point : mark->path) include(point);
+        if (mark->tool == EditTool::Arrow) for (const auto point : ArrowHead(*mark)) include(point);
+        InflateRect(&rect, mark->width / 2, mark->width / 2);
     }
+    IntersectRect(&rect, &rect, &mark->clip);
+    return rect;
+}
+
+const Annotation* AnnotationHistory::HitTest(POINT point, int tolerance) const noexcept {
+    if (tolerance < 0) return nullptr;
+    const auto bound = [](LONG value, std::int64_t delta) {
+        return static_cast<LONG>(std::clamp<std::int64_t>(value + delta, LONG_MIN, LONG_MAX));
+    };
+    const auto end = static_cast<std::int64_t>(tolerance) + 1;
+    const RECT search{bound(point.x, -tolerance), bound(point.y, -tolerance), bound(point.x, end), bound(point.y, end)};
+    for (auto it = marks_.rbegin(); it != marks_.rend(); ++it) {
+        const RECT ink = InkBounds(**it);
+        RECT visible{};
+        if (IntersectRect(&visible, &search, &ink) && HitsInk(**it, visible)) return it->get();
+    }
+    return nullptr;
+}
+
+void AnnotationHistory::Splice(Layers& layers, const Step& step, bool forward) {
+    const auto& remove = forward ? step.removed : step.inserted;
+    const auto& insert = forward ? step.inserted : step.removed;
+    const auto first = layers.begin() + step.index;
+    const auto pos = layers.erase(first, first + remove.size());
+    layers.insert(pos, insert.begin(), insert.end());
+}
+
+HRESULT AnnotationHistory::Apply(const DesktopFrame& frame, const Step& step, bool forward) noexcept {
+    if (step.action == Action::Crop) return S_OK;
+    try {
+        // 在临时引用表上修改顺序。合成或分配失败时原图层、合成片段和游标仍对应同一个版本。
+        Layers candidate = marks_;
+        Splice(candidate, step, forward);
+        const auto status = Rebuild(frame, candidate);
+        if (FAILED(status)) return status;
+        marks_.swap(candidate);
+        return S_OK;
+    } catch (...) { return E_OUTOFMEMORY; }
+}
+
+HRESULT AnnotationHistory::Record(const DesktopFrame& frame, Step&& step) noexcept {
+    if (!ReserveEntry(steps_, cursor_)) return E_OUTOFMEMORY;
+    const auto status = Apply(frame, step, true);
+    if (FAILED(status)) return status;
+    static_assert(std::is_nothrow_move_constructible_v<Step>);
+    steps_.resize(cursor_);
+    steps_.push_back(std::move(step));
+    ++cursor_;
+    return S_OK;
+}
+
+HRESULT AnnotationHistory::Commit(const DesktopFrame& frame, Annotation&& mark) noexcept {
+    const auto valid = ValidateMark(frame, mark);
+    if (valid != S_OK) return valid;
+    try {
+        Step step{MarkLabel(mark.tool)};
+        step.index = marks_.size();
+        auto added = std::make_shared<Annotation>(std::move(mark));
+        added->id = nextId_;
+        step.inserted.push_back(std::move(added));
+        const auto status = Record(frame, std::move(step));
+        if (status == S_OK) mark.id = nextId_++;
+        return status;
+    } catch (...) { return E_OUTOFMEMORY; }
+}
+
+HRESULT AnnotationHistory::Preview(const DesktopFrame& frame, const Annotation& replacement, DesktopFrame& patch) const noexcept {
+    const auto* old = Find(replacement.id);
+    if (!old) return E_INVALIDARG;
+    if (old->tool == EditTool::Pixels) return E_ACCESSDENIED;
+    if (old->tool != replacement.tool) return E_INVALIDARG;
+    const auto valid = ValidateMark(frame, replacement);
+    if (FAILED(valid)) return valid;
+    AnnotationHistory preview;
+    const auto status = preview.Rebuild(frame, marks_, &replacement);
+    if (SUCCEEDED(status)) patch = std::move(preview.patch_);
     return status;
+}
+
+HRESULT AnnotationHistory::Replace(const DesktopFrame& frame, Annotation&& mark, const wchar_t* label) noexcept {
+    const auto index = IndexOf(mark.id);
+    if (index == marks_.size() || !label || !*label) return E_INVALIDARG;
+    if (marks_[index]->tool == EditTool::Pixels) return E_ACCESSDENIED;
+    if (marks_[index]->tool != mark.tool) return E_INVALIDARG;
+    const auto valid = ValidateMark(frame, mark);
+    if (valid != S_OK) return valid;
+    try {
+        Step step{label};
+        step.index = index;
+        step.removed.push_back(marks_[index]);
+        step.inserted.push_back(std::make_shared<const Annotation>(std::move(mark)));
+        return Record(frame, std::move(step));
+    } catch (...) { return E_OUTOFMEMORY; }
+}
+
+HRESULT AnnotationHistory::Remove(const DesktopFrame& frame, std::uint64_t id) noexcept {
+    const auto index = IndexOf(id);
+    if (index == marks_.size()) return E_INVALIDARG;
+    if (marks_[index]->tool == EditTool::Pixels) return E_ACCESSDENIED;
+    try {
+        Step step{L"删除标注"};
+        step.index = index;
+        step.removed.push_back(marks_[index]);
+        return Record(frame, std::move(step));
+    } catch (...) { return E_OUTOFMEMORY; }
+}
+
+HRESULT AnnotationHistory::Reorder(const DesktopFrame& frame, std::uint64_t id, bool front) noexcept {
+    const auto index = IndexOf(id);
+    if (index == marks_.size()) return E_INVALIDARG;
+    if (marks_[index]->tool == EditTool::Pixels) return E_ACCESSDENIED;
+    if (front ? index + 1 == marks_.size() : !index) return S_FALSE;
+    try {
+        Step step{front ? L"置顶" : L"置底"};
+        step.index = front ? index : 0;
+        const auto end = front ? marks_.size() : index + 1;
+        step.removed.assign(marks_.begin() + step.index, marks_.begin() + end);
+        step.inserted = step.removed;
+        auto& layers = step.inserted;
+        std::rotate(layers.begin(), front ? layers.begin() + 1 : layers.end() - 1, layers.end());
+        return Record(frame, std::move(step));
+    } catch (...) { return E_OUTOFMEMORY; }
 }
 
 HRESULT AnnotationHistory::CommitCrop(RECT before, RECT after, bool restore) noexcept {
@@ -275,7 +481,6 @@ HRESULT AnnotationHistory::CommitCrop(RECT before, RECT after, bool restore) noe
     if (EqualRect(&before, &after)) return S_FALSE;
     if (!ReserveEntry(steps_, cursor_)) return E_OUTOFMEMORY;
     steps_.resize(cursor_);
-    marks_.resize(applied_);
     steps_.push_back({restore ? L"恢复整图" : L"裁剪", Action::Crop, before, after});
     ++cursor_;
     return S_OK;
@@ -285,10 +490,9 @@ HRESULT AnnotationHistory::Reselect(RECT before, RECT after) noexcept {
     if (IsRectEmpty(&before) || IsRectEmpty(&after)) return E_INVALIDARG;
     if (!ReserveEntry(steps_, cursor_)) return E_OUTOFMEMORY;
     steps_.resize(cursor_);
-    marks_.resize(applied_);
-    steps_.push_back({L"重选", Action::Reselect, before, after, segmentStart_});
+    steps_.push_back({L"重选", Action::Reselect, before, after});
+    steps_.back().removed.swap(marks_);
     ++cursor_;
-    segmentStart_ = applied_;
     patch_ = {};
     return S_OK;
 }
@@ -304,20 +508,10 @@ const wchar_t* AnnotationHistory::RedoLabel() const noexcept {
 HRESULT AnnotationHistory::Undo(const DesktopFrame& frame, RECT* selection) noexcept {
     if (!can_undo()) return S_FALSE;
     const auto& step = steps_[cursor_ - 1];
-    if (step.action != Action::Mark) {
-        if (!selection) return E_POINTER;
-        if (step.action == Action::Reselect) {
-            // 当前段的笔画均已撤销。上一段的终点就是当前游标，重建成功后再切换可见范围。
-            const auto status = Rebuild(frame, step.previousStart, applied_);
-            if (FAILED(status)) return status;
-            segmentStart_ = step.previousStart;
-        }
-        *selection = step.before;
-    } else {
-        const auto status = Rebuild(frame, segmentStart_, applied_ - 1);
-        if (FAILED(status)) return status;
-        --applied_;
-    }
+    if (step.action != Action::Mark && !selection) return E_POINTER;
+    const auto status = Apply(frame, step, false);
+    if (FAILED(status)) return status;
+    if (step.action != Action::Mark) *selection = step.before;
     --cursor_;
     return S_OK;
 }
@@ -325,18 +519,10 @@ HRESULT AnnotationHistory::Undo(const DesktopFrame& frame, RECT* selection) noex
 HRESULT AnnotationHistory::Redo(const DesktopFrame& frame, RECT* selection) noexcept {
     if (!can_redo()) return S_FALSE;
     const auto& step = steps_[cursor_];
-    if (step.action != Action::Mark) {
-        if (!selection) return E_POINTER;
-        if (step.action == Action::Reselect) {
-            segmentStart_ = applied_;
-            patch_ = {};
-        }
-        *selection = step.after;
-    } else {
-        const auto status = Rebuild(frame, segmentStart_, applied_ + 1);
-        if (FAILED(status)) return status;
-        ++applied_;
-    }
+    if (step.action != Action::Mark && !selection) return E_POINTER;
+    const auto status = Apply(frame, step, true);
+    if (FAILED(status)) return status;
+    if (step.action != Action::Mark) *selection = step.after;
     ++cursor_;
     return S_OK;
 }
@@ -345,24 +531,20 @@ void AnnotationHistory::Clear() noexcept {
     steps_.clear();
     cursor_ = 0;
     marks_.clear();
-    segmentStart_ = 0;
-    applied_ = 0;
+    nextId_ = 1;
     patch_ = {};
 }
 
-HRESULT AnnotationHistory::Rebuild(const DesktopFrame& frame, std::size_t first, std::size_t end,
-                                   const Annotation* pending) noexcept {
-    const auto total = end + (pending ? 1 : 0);
-    if (total == first) {
-        patch_ = {};
-        return S_OK;
-    }
-    const auto markAt = [&](std::size_t i) -> const Annotation& {
-        return i < end ? marks_[i] : *pending;
+HRESULT AnnotationHistory::Rebuild(const DesktopFrame& frame, std::span<const Mark> layers,
+                                   const Annotation* replacement) noexcept {
+    const auto markAt = [&](const Mark& layer) -> const Annotation& {
+        return replacement && layer->id == replacement->id ? *replacement : *layer;
     };
     DesktopFrame patch;
-    for (std::size_t i = first; i < total; ++i) {
-        const RECT ink = InkBounds(markAt(i));
+    for (const auto& layer : layers) {
+        const auto& mark = markAt(layer);
+        if (mark.tool == EditTool::Text && mark.text.empty()) continue;
+        const RECT ink = InkBounds(mark);
         UnionRect(&patch.bounds, &patch.bounds, &ink);
     }
     IntersectRect(&patch.bounds, &patch.bounds, &frame.bounds);
@@ -387,8 +569,10 @@ HRESULT AnnotationHistory::Rebuild(const DesktopFrame& frame, std::size_t first,
     // 马赛克按提交顺序处理已画好的像素。必须先等待 GDI 批处理写入 DIB，再由 CPU 读取。
     bool ok = true;
     const POINT origin{patch.bounds.left, patch.bounds.top};
-    for (std::size_t i = first; ok && i < total; ++i) {
-        const auto& mark = markAt(i);
+    for (const auto& layer : layers) {
+        if (!ok) break;
+        const auto& mark = markAt(layer);
+        if (mark.tool == EditTool::Text && mark.text.empty()) continue;
         if (mark.tool == EditTool::Pixels) {
             ok = GdiFlush() != FALSE;
             for (const auto& fragment : mark.fragments) {
@@ -451,8 +635,8 @@ HRESULT AnnotationHistory::GifMasks(const RECT& selection, std::vector<RECT>& ma
         return E_INVALIDARG;
     try {
         std::vector<RECT> regions;
-        for (std::size_t i = segmentStart_; i < applied_; ++i) {
-            const auto& mark = marks_[i];
+        for (const auto& layer : marks_) {
+            const auto& mark = *layer;
             if (mark.tool != EditTool::Mosaic && !(mark.tool == EditTool::Rectangle && mark.filled)) continue;
             // 两种矩形的墨迹范围均包含反向拖动的末端像素，并受创建时的选区约束。
             const RECT ink = InkBounds(mark);
@@ -487,33 +671,62 @@ HRESULT AnnotationHistory::MapToLongImage(const DesktopFrame& source, const RECT
         placement.fixedTop + placement.fixedBottom >= height || placement.seedBodyTop < placement.fixedTop ||
         placement.seedBodyTop + height - placement.fixedTop - placement.fixedBottom > placement.resultHeight - placement.fixedBottom)
         return E_INVALIDARG;
-    Image before;
-    auto hr = CropImage(source, sourceRect, before);
-    if (FAILED(hr) || before.width() != width || before.height() != height) return FAILED(hr) ? hr : E_INVALIDARG;
+    RECT covered{};
+    if (source.image.empty() || source.bounds.right - source.bounds.left != source.image.width() ||
+        source.bounds.bottom - source.bounds.top != source.image.height() ||
+        !IntersectRect(&covered, &sourceRect, &source.bounds) || !EqualRect(&covered, &sourceRect)) return E_INVALIDARG;
     AnnotationHistory mapped, prefix;
     try {
-        // 找到上次已应用的重选之后的首个动作。后续重做分支中若还有重选，到此为止。
-        std::size_t begin = cursor_;
-        while (begin && steps_[begin - 1].action != Action::Reselect) --begin;
-        for (auto i = begin; i < steps_.size() && steps_[i].action != Action::Reselect; ++i)
-            if (steps_[i].action == Action::Mark) mapped.steps_.push_back(steps_[i]);
-        mapped.cursor_ = applied_ - segmentStart_;
-        mapped.marks_.reserve(mapped.steps_.size());
+        mapped.nextId_ = nextId_;
         const std::array<int, 4> edges{0, placement.fixedTop, height - placement.fixedBottom, height};
         const std::array<int, 3> destinations{0, placement.seedBodyTop, placement.resultHeight - placement.fixedBottom};
-        for (std::size_t i = 0; i < mapped.steps_.size(); ++i) {
-            const auto& original = marks_[segmentStart_ + i];
-            // prefix 始终在原冻结帧中重放，像素差异因此保留了原有裁剪、文字换行和马赛克分块。
-            hr = prefix.Commit(source, Annotation(original));
-            if (FAILED(hr)) return hr;
-            Image after;
-            hr = prefix.Render(source, sourceRect, after);
-            if (FAILED(hr)) return hr;
-            Annotation mark;
-            mark.tool = EditTool::Pixels;
-            mark.clip = target.bounds;
-            RECT ink = InkBounds(original), visible{};
-            if (IntersectRect(&visible, &ink, &sourceRect)) {
+        Layers original, pixels;
+        // 只重放当前重选区间的操作，包含游标后的重做记录。裁剪由长图首帧范围决定。
+        std::size_t begin = cursor_;
+        while (begin && steps_[begin - 1].action != Action::Reselect) --begin;
+        for (auto i = begin; i < steps_.size() && steps_[i].action != Action::Reselect; ++i) {
+            const auto& change = steps_[i];
+            if (change.action != Action::Mark) continue;
+            Splice(original, change, true);
+            Step mappedStep{change.label};
+            mappedStep.index = change.index;
+            // 被改动图层之上的文字或马赛克可能依赖旧底色。只有相交的层才需要重新计算，
+            // 例如移动矩形后覆盖它的马赛克会改变颜色，并可能继续影响更上面的马赛克。
+            RECT dirty{};
+            for (const auto& removed : change.removed) {
+                const auto ink = InkBounds(*removed);
+                UnionRect(&dirty, &dirty, &ink);
+            }
+            auto old = change.index + change.removed.size();
+            const auto end = change.index + change.inserted.size();
+            for (auto j = change.index; j < original.size(); ++j) {
+                const RECT ink = InkBounds(*original[j]);
+                RECT overlap{};
+                if (j >= end && !IntersectRect(&overlap, &dirty, &ink)) continue;
+                if (j >= end) {
+                    const auto same = j - end + change.index + change.removed.size();
+                    mappedStep.inserted.insert(mappedStep.inserted.end(), pixels.begin() + old, pixels.begin() + same);
+                    old = same + 1;
+                }
+                UnionRect(&dirty, &dirty, &ink);
+                auto mark = std::make_shared<Annotation>();
+                mark->id = original[j]->id;
+                mark->tool = EditTool::Pixels;
+                mark->clip = target.bounds;
+                mappedStep.inserted.push_back(mark);
+                RECT visible{};
+                if (!IntersectRect(&visible, &ink, &sourceRect)) continue;
+                // 用首帧的原坐标分别合成这一层前后，只比较墨迹范围内的像素。记录差异而非整张截图。
+                const std::span<const Mark> layers(original);
+                Image before, after;
+                auto hr = prefix.Rebuild(source, layers.first(j));
+                if (FAILED(hr)) return hr;
+                hr = prefix.Render(source, visible, before);
+                if (FAILED(hr)) return hr;
+                hr = prefix.Rebuild(source, layers.first(j + 1));
+                if (FAILED(hr)) return hr;
+                hr = prefix.Render(source, visible, after);
+                if (FAILED(hr)) return hr;
                 OffsetRect(&visible, -sourceRect.left, -sourceRect.top);
                 for (int band = 0; band < 3; ++band) {
                     RECT area{visible.left, std::max(visible.top, static_cast<LONG>(edges[band])),
@@ -528,20 +741,24 @@ HRESULT AnnotationHistory::MapToLongImage(const DesktopFrame& source, const RECT
                     bool changed = false;
                     for (LONG y = area.top; y < area.bottom; ++y)
                         for (LONG x = area.left; x < area.right; ++x) {
-                            const auto index = static_cast<std::size_t>(y) * width + x;
+                            const auto index = static_cast<std::size_t>(y - visible.top) * before.width() + x - visible.left;
                             const bool different = before.pixels()[index] != after.pixels()[index];
                             fragment.pixels.push_back(after.pixels()[index]);
                             fragment.mask.push_back(static_cast<BYTE>(different));
                             changed |= different;
                         }
-                    if (changed) mark.fragments.push_back(std::move(fragment));
+                    if (changed) mark->fragments.push_back(std::move(fragment));
                 }
             }
-            mapped.marks_.push_back(std::move(mark));
-            before = std::move(after);
+            mappedStep.removed.assign(pixels.begin() + change.index, pixels.begin() + old);
+            Splice(pixels, mappedStep, true);
+            mapped.steps_.push_back(std::move(mappedStep));
+            if (i < cursor_) ++mapped.cursor_;
         }
-        mapped.applied_ = mapped.cursor_;
-        hr = mapped.Rebuild(target, 0, mapped.applied_);
+        // 重做分支已经映射完毕，只回退图层引用，最后一次性合成用户当前看到的版本。
+        for (auto i = mapped.steps_.size(); i > mapped.cursor_; --i) Splice(pixels, mapped.steps_[i - 1], false);
+        mapped.marks_ = std::move(pixels);
+        const auto hr = mapped.Rebuild(target, mapped.marks_);
         if (FAILED(hr)) return hr;
         result = std::move(mapped);
         return S_OK;

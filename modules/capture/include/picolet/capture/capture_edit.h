@@ -3,6 +3,8 @@
 #include <picolet/capture/image.h>
 #include <picolet/capture/scroll_stitcher.h>
 
+#include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -45,6 +47,8 @@ struct Annotation {
     std::vector<POINT> path;
     std::wstring text;
     std::vector<AnnotationPixels> fragments;
+    // 0 表示尚未提交。首次提交自动分配会话内唯一编号，修改、调层、撤销和长图迁移都保留编号。
+    std::uint64_t id = 0;
 };
 
 // 在已有像素之上绘制尚未提交的标注；origin 为设备上下文 (0, 0) 对应的桌面坐标。
@@ -54,8 +58,29 @@ void DrawAnnotationDraft(HDC dc, const Annotation& mark, POINT origin) noexcept;
 // 按实际操作顺序保存当前会话的标注、重选和已应用的裁剪。冻结帧由调用方持有，所有方法在同一 UI 线程调用。
 class AnnotationHistory {
 public:
-    // 提交一笔并重建合成图。成功后才丢弃可重做的标注，失败时保留原游标和图像。
+    // 新增一笔，成功后在传入的 mark.id 写回新编号，即使传入旧对象的副本也不会复用其编号。
+    // 成功后才丢弃可重做的标注，失败时保留原游标和图像。
     HRESULT Commit(const DesktopFrame& frame, Annotation&& mark) noexcept;
+
+    // 只查询当前选区已应用的对象。查询结果借用历史内部存储，调用方跨操作只保存编号，
+    // 下次使用前重新查询。对象不存在、已删除或已撤销时返回空指针，Bounds 返回空矩形。
+    const Annotation* Find(std::uint64_t id) const noexcept;
+    RECT Bounds(std::uint64_t id) const noexcept;
+
+    // 从最上层向下检查 point 周围各方向 tolerance 个物理像素。空心形状内部、透明文字背景、
+    // 已裁掉的笔画和迁移片段的透明区域不命中。迁移的 Pixels 能命中，但仅供提示，禁止编辑。
+    const Annotation* HitTest(POINT point, int tolerance) const noexcept;
+
+    // 拖动或改字时在原层级临时替换 replacement.id，输出与 patch() 同坐标系的合成片段。
+    // 空文字仅在预览期间隐藏原文字。调用不修改历史，成功才替换 patch；无可见对象时片段为空。
+    HRESULT Preview(const DesktopFrame& frame, const Annotation& replacement, DesktopFrame& patch) const noexcept;
+
+    // 根据 mark.id 整笔替换位置、内容或样式，保留层级。label 必须是贯穿历史生命周期的静态中文动作名。
+    // 修改、删除、调层均作为一步撤销。编号无效返回 E_INVALIDARG，编辑只读像素返回 E_ACCESSDENIED。
+    HRESULT Replace(const DesktopFrame& frame, Annotation&& mark, const wchar_t* label) noexcept;
+    HRESULT Remove(const DesktopFrame& frame, std::uint64_t id) noexcept;
+    // front 为 true 时置顶，false 时置底。已经处于目标位置返回 S_FALSE，不清除重做分支。
+    HRESULT Reorder(const DesktopFrame& frame, std::uint64_t id, bool front) noexcept;
 
     // 仅在应用裁剪时记录原图坐标中的前后范围，不记录预览拖动，也不复制截图。
     // 调用方保证两个范围均在原图内。restore 表示应用“恢复整图”。空范围返回 E_INVALIDARG，
@@ -77,7 +102,7 @@ public:
     void Clear() noexcept;
 
     // empty 只判断当前选区这一段是否没有已应用的标注，仍可能有可撤销的裁剪或重选。
-    bool empty() const noexcept { return applied_ == segmentStart_; }
+    bool empty() const noexcept { return marks_.empty(); }
     bool can_undo() const noexcept { return cursor_ != 0; }
     bool can_redo() const noexcept { return cursor_ < steps_.size(); }
 
@@ -110,24 +135,29 @@ public:
                            const DesktopFrame& target, AnnotationHistory& result) const noexcept;
 
 private:
-    // 标注按绘制顺序只保存一份。cursor_ 统计已应用的全部动作，applied_ 只统计其中的标注。
+    // 对象各版本只保存一份。当前图层和历史均共享不可变对象，撤销不保存任何冻结帧或合成图副本。
+    using Mark = std::shared_ptr<const Annotation>;
+    using Layers = std::vector<Mark>;
     enum class Action { Mark, Crop, Reselect };
     struct Step {
         const wchar_t* label;
         Action action = Action::Mark;
         RECT before{}, after{};
-        std::size_t previousStart = 0;  // 重选前这一段的首笔索引，撤销重选时用来恢复标注。
+        // 从 index 开始，用 inserted 替换 removed，撤销时反向替换。普通修改各存一个引用，
+        // 调层只保存受影响范围的顺序，重选则移走整个当前图层列表。
+        std::size_t index = 0;
+        Layers removed, inserted;
     };
     std::vector<Step> steps_;
     std::size_t cursor_ = 0;
-
-    // 合成 [first, end) 中的标注和可选的候选笔画。成功后才更新历史索引和重做分支。
-    HRESULT Rebuild(const DesktopFrame& frame, std::size_t first, std::size_t end,
-                    const Annotation* pending = nullptr) noexcept;
-
-    std::vector<Annotation> marks_;
-    std::size_t segmentStart_ = 0;  // 当前选区仅显示 [segmentStart_, applied_) 中的标注。
-    std::size_t applied_ = 0;
+    std::uint64_t nextId_ = 1;
+    std::size_t IndexOf(std::uint64_t id) const noexcept;
+    static void Splice(Layers& layers, const Step& step, bool forward);
+    HRESULT Apply(const DesktopFrame& frame, const Step& step, bool forward) noexcept;
+    HRESULT Record(const DesktopFrame& frame, Step&& step) noexcept;
+    HRESULT Rebuild(const DesktopFrame& frame, std::span<const Mark> layers,
+                    const Annotation* replacement = nullptr) noexcept;
+    Layers marks_;
     DesktopFrame patch_;
 };
 

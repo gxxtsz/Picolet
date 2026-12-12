@@ -311,6 +311,146 @@ void TestReselectHistory() {
           history.empty() && !history.can_redo(), "同范围重选未清除当前标注或未替换旧分支");
 }
 
+void TestAnnotationObjects() {
+    DesktopFrame frame;
+    frame.bounds = {-32, -24, 32, 24};
+    Check(frame.image.Resize(64, 48) == S_OK, "创建对象测试底图失败");
+    AnnotationHistory history;
+    Annotation box;
+    box.tool = EditTool::Rectangle; box.clip = frame.bounds; box.filled = true;
+    box.first = {-24, -16}; box.last = {8, 16}; box.color = RGB(255, 0, 0);
+    Check(history.Commit(frame, std::move(box)) == S_OK && box.id && history.Find(box.id), "新增对象没有分配稳定编号");
+    Annotation outline = *history.Find(box.id);
+    outline.filled = false; outline.color = RGB(0, 0, 0); outline.width = 3;
+    outline.first = {-16, -12}; outline.last = {16, 12};
+    Check(history.Commit(frame, std::move(outline)) == S_OK && outline.id != box.id &&
+          history.HitTest({0, 0}, 0) == history.Find(box.id) && history.HitTest({-16, 0}, 0) == history.Find(outline.id) &&
+          !history.HitTest({11, 0}, 0) && history.HitTest({11, 0}, 6) == history.Find(outline.id) &&
+          !history.HitTest({-16, 0}, -1), "空心笔画命中、同色笔画、顶层优先或物理像素容差错误");
+    const auto bounds = history.Bounds(box.id);
+    const RECT expected{-24, -16, 9, 17};
+    Check(EqualRect(&bounds, &expected), "负坐标实心矩形外框错误");
+    Check(history.Reorder(frame, box.id, true) == S_OK && history.HitTest({-16, 0}, 0) == history.Find(box.id) &&
+          history.Reorder(frame, box.id, false) == S_OK && history.Undo(frame) == S_OK &&
+          history.Reorder(frame, box.id, true) == S_FALSE && history.can_redo() &&
+          history.Redo(frame) == S_OK && history.HitTest({-16, 0}, 0) == history.Find(outline.id),
+          "置顶、置底或调层撤销破坏了对象顺序");
+
+    Annotation changed = *history.Find(box.id);
+    changed.first.x += 2; changed.last.x += 2; changed.color = RGB(0, 255, 0);
+    DesktopFrame draft;
+    const auto* original = history.patch().image.pixels().data();
+    Check(history.Preview(frame, changed, draft) == S_OK && original == history.patch().image.pixels().data() &&
+          history.Find(box.id)->color == RGB(255, 0, 0) && history.Replace(frame, std::move(changed), L"修改样式") == S_OK &&
+          std::ranges::equal(draft.image.pixels(), history.patch().image.pixels()) &&
+          !lstrcmpW(history.UndoLabel(), L"修改样式") && history.Undo(frame) == S_OK &&
+          history.Find(box.id)->first.x == -24 && history.Find(box.id)->color == RGB(255, 0, 0),
+          "改动预览改变原图、未按原层级合成或撤销没有恢复原对象");
+    DesktopFrame broken; broken.bounds = frame.bounds;
+    Check(FAILED(history.Replace(broken, Annotation(*history.Find(box.id)), L"移动标注")) &&
+          history.Remove(frame, 0) == E_INVALIDARG && history.Redo(frame) == S_OK &&
+          history.Find(box.id)->first.x == -22 && history.Find(box.id)->color == RGB(0, 255, 0),
+          "失败操作破坏了重做分支或重做未恢复修改");
+    const RECT crop{-30, -20, 30, 20};
+    RECT selection = frame.bounds;
+    Check(history.CommitCrop(frame.bounds, crop) == S_OK && history.Remove(frame, box.id) == S_OK &&
+          !history.Find(box.id) && !history.HitTest({0, 0}, 0) && history.Reselect(crop, frame.bounds) == S_OK &&
+          history.empty() && history.Undo(frame, &selection) == S_OK && history.Find(outline.id) &&
+          !history.Find(box.id) && history.Undo(frame) == S_OK && history.Find(box.id) &&
+          history.Undo(frame, &selection) == S_OK && EqualRect(&selection, &frame.bounds),
+          "删除、裁剪、重选交错后恢复了错误的对象");
+    Check(history.Undo(frame) == S_OK && history.Undo(frame) == S_OK && history.Undo(frame) == S_OK &&
+          history.Undo(frame) == S_OK && !history.Find(outline.id), "对象撤销次序错误");
+    Annotation copy = *history.Find(box.id);
+    Check(history.Commit(frame, std::move(copy)) == S_OK && copy.id > outline.id && !history.can_redo(),
+          "新分支复用了旧对象编号或未截断重做");
+}
+
+void TestAnnotationInk() {
+    DesktopFrame frame;
+    frame.bounds = {-40, -30, 60, 50};
+    Check(frame.image.Resize(100, 80) == S_OK, "创建命中测试底图失败");
+    for (const auto tool : {EditTool::Line, EditTool::Arrow, EditTool::Pen, EditTool::Ellipse, EditTool::Text}) {
+        AnnotationHistory history;
+        Annotation mark;
+        mark.tool = tool; mark.clip = {-20, -15, 36, 25}; mark.color = RGB(255, 255, 255);
+        mark.first = {-16, -12}; mark.last = {24, 18}; mark.textSize = 16;
+        if (tool == EditTool::Pen) mark.path = {mark.first, {10, -20}, mark.last};
+        if (tool == EditTool::Text) mark.text = L"图 A";
+        Check(history.Commit(frame, std::move(mark)) == S_OK, "准备命中对象失败");
+        Image image;
+        Check(history.Render(frame, frame.bounds, image) == S_OK, "渲染命中测试对象失败");
+        const auto bounds = history.Bounds(mark.id);
+        bool seen = false;
+        // 对照真实合成像素抽样，包括文字留白、箭头端点、椭圆中部和超出 clip 的画笔折线。
+        for (LONG y = -18; y < 28; y += 3) for (LONG x = -24; x < 40; x += 3) {
+            const auto index = static_cast<std::size_t>(y + 30) * image.width() + x + 40;
+            const bool ink = image.pixels()[index] != frame.image.pixels()[index];
+            Check((history.HitTest({x, y}, 0) != nullptr) == ink, "命中检测与绘制的实际笔画不一致");
+            if (ink) {
+                seen = true;
+                Check(PtInRect(&bounds, {x, y}) != FALSE, "选择外框漏掉了笔画");
+            }
+        }
+        Check(seen, "实际笔画抽样没有命中");
+        if (tool == EditTool::Text) {
+            Annotation hidden = *history.Find(mark.id);
+            hidden.text.clear();
+            DesktopFrame preview;
+            Check(history.Preview(frame, hidden, preview) == S_OK && preview.image.empty() &&
+                  !history.patch().image.empty(), "改字时未隐藏旧文字或丢失了原始图层");
+        }
+    }
+}
+
+void TestObjectMigration() {
+    DesktopFrame frame;
+    frame.bounds = {-32, -24, 32, 24};
+    Check(frame.image.Resize(64, 48) == S_OK, "创建对象迁移底图失败");
+    AnnotationHistory history;
+    Annotation base;
+    base.tool = EditTool::Rectangle; base.filled = true; base.clip = frame.bounds;
+    base.first = {-24, -16}; base.last = {6, 16}; base.color = RGB(255, 0, 0);
+    Check(history.Commit(frame, std::move(base)) == S_OK, "创建迁移图层失败");
+    Annotation box = *history.Find(base.id);
+    box.color = RGB(0, 200, 0); box.first = {-16, -10}; box.last = {20, 11};
+    Check(history.Commit(frame, std::move(box)) == S_OK, "创建交叠图层失败");
+    Annotation mosaic;
+    mosaic.tool = EditTool::Mosaic; mosaic.clip = frame.bounds; mosaic.first = {-28, -12}; mosaic.last = {22, 14};
+    Check(history.Commit(frame, std::move(mosaic)) == S_OK, "创建依赖下层的马赛克失败");
+    Annotation moved = *history.Find(base.id);
+    moved.first.x += 8; moved.last.x += 8;
+    Check(history.Replace(frame, std::move(moved), L"移动标注") == S_OK &&
+          history.Reorder(frame, box.id, true) == S_OK && history.Remove(frame, base.id) == S_OK &&
+          history.Undo(frame) == S_OK && history.Undo(frame) == S_OK, "准备对象迁移重做分支失败");
+    DesktopFrame target;
+    target.bounds = {0, 0, 64, 48};
+    AnnotationHistory mapped;
+    Check(CropImage(frame, frame.bounds, target.image) == S_OK &&
+          history.MapToLongImage(frame, frame.bounds, {0, 0, 0, 48, 48}, target, mapped) == S_OK &&
+          mapped.Find(base.id) && mapped.Find(base.id)->tool == EditTool::Pixels &&
+          mapped.Remove(target, base.id) == E_ACCESSDENIED && mapped.Reorder(target, base.id, true) == E_ACCESSDENIED &&
+          mapped.Replace(target, Annotation(*mapped.Find(base.id)), L"修改样式") == E_ACCESSDENIED &&
+          mapped.HitTest({18, 9}, 0) == mapped.Find(base.id) && !mapped.HitTest({9, 9}, 0),
+          "迁移后编号、只读限制或命中区域错误");
+    const auto verify = [&] {
+        Image actual, expected;
+        Check(history.Render(frame, frame.bounds, expected) == S_OK && mapped.Render(target, target.bounds, actual) == S_OK &&
+              std::ranges::equal(actual.pixels(), expected.pixels()) && !lstrcmpW(history.UndoLabel(), mapped.UndoLabel()) &&
+              !lstrcmpW(history.RedoLabel(), mapped.RedoLabel()), "迁移后修改、调层或删除的像素或动作名称改变");
+    };
+    verify();
+    while (history.can_redo()) {
+        Check(history.Redo(frame) == S_OK && mapped.Redo(target) == S_OK, "迁移丢失重做操作");
+        verify();
+    }
+    while (history.can_undo()) {
+        Check(history.Undo(frame) == S_OK && mapped.Undo(target) == S_OK, "迁移丢失撤销操作");
+        verify();
+    }
+    Check(mapped.empty(), "撤销迁移图层后仍有对象");
+}
+
 void TestMosaicDraft() {
     DesktopFrame frame;
     frame.bounds = {-20, -14, 8, 10};
@@ -798,6 +938,9 @@ int main() {
         TestSelectionAdjustments();
         TestPinShadow();
         TestAnnotations();
+        TestAnnotationObjects();
+        TestAnnotationInk();
+        TestObjectMigration();
         TestReselectHistory();
         TestMosaicDraft();
         TestTextNearBottom();

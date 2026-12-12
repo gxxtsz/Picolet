@@ -1041,6 +1041,207 @@ struct PaintTestAccess {
         editor.Close();
     }
 
+    // 从工具栏提交标注，再经选择工具、真实键盘分发及文字编辑框修改。长图故意滚到中段，
+    // 使视口坐标和原图坐标不同。所有检查使用独立的模拟底图，合成图中不应带有选择框或手柄。
+    static void TestObjectEditing(HINSTANCE instance) {
+        const UniqueHandle<HWND, DestroyWindow> owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"标注编辑测试",
+            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
+        Check(bool(owner), "无法创建标注编辑测试窗口");
+        for (const bool document : {false, true}) {
+            using Button = ToolbarButton;
+            using Drag = SelectionOverlay::Drag;
+            constexpr std::uint32_t paper = 0xfff5f8fbu, red = 0xffef4444u, blue = 0xff3b82f6u, green = 0xff4ade80u;
+            DesktopFrame frame;
+            frame.bounds = {0, 0, 1200, document ? 2400 : 850};
+            Check(frame.image.Resize(frame.bounds.right, frame.bounds.bottom) == S_OK, "创建标注测试底图失败");
+            std::ranges::fill(frame.image.pixels(), paper);
+            SelectionOverlay editor;
+            struct CloseEditor {
+                SelectionOverlay& overlay;
+                ~CloseEditor() { overlay.Close(); }
+            } cleanup{editor};
+            const RECT area{120, 105, 1040, 560};
+            const auto opened = document
+                ? editor.OpenEditor(instance, owner.get(), frame, area, DefaultShortcuts(), AnnotationHistory{})
+                : editor.Open(instance, owner.get(), frame, {120, 105}, DefaultShortcuts());
+            Check(opened == S_OK, "打开标注编辑窗口失败");
+            if (document) editor.CenterDocumentRow(1250);
+            else {
+                editor.BeginDrag({area.left, area.top});
+                editor.EndDrag({area.right - 1, area.bottom - 1});
+            }
+            const auto at = [document](LONG x, LONG y) { return POINT{x, y + (document ? 950 : 0)}; };
+            const RECT bounds = document ? frame.bounds : area;
+            const auto draw = [&](Button tool, Button color, POINT first, POINT last) {
+                editor.PressButton(tool);
+                if (tool == Button::Rectangle) editor.PressButton(Button::Solid);
+                editor.PressButton(color);
+                editor.BeginDrag(first);
+                editor.EndDrag(last);
+            };
+            const auto evidence = [&](const wchar_t* name) {
+                RECT client{};
+                GetClientRect(editor.window_, &client);
+                Surface screen(client.right, client.bottom);
+                if (document) editor.PaintEditor(screen.dc());
+                else editor.PaintSelection(screen.dc());
+                const auto file = std::wstring(document ? L"12-长图-" : L"12-普通-") + name + L".png";
+                screen.SaveEvidence(editor.window_, file.c_str());
+            };
+            const auto key = [&](UINT code, bool ctrl = false) {
+                BYTE state[256]{};
+                if (ctrl) state[VK_CONTROL] = 0x80;
+                MSG msg{};
+                msg.hwnd = editor.window_;
+                msg.message = WM_KEYDOWN;
+                msg.wParam = code;
+                Check(SetKeyboardState(state) && editor.HandleKey(msg), "对象编辑按键未处理");
+                state[VK_CONTROL] = 0;
+                SetKeyboardState(state);
+            };
+            Image output;
+            const auto render = [&] {
+                Check(EqualRect(&editor.selection_, &bounds) && editor.Render(output) == S_OK &&
+                      output.width() == bounds.right - bounds.left && output.height() == bounds.bottom - bounds.top,
+                      "编辑标注改变了选区或输出尺寸");
+            };
+            const auto pixel = [&](POINT point) {
+                return output.pixels()[static_cast<std::size_t>(point.y - bounds.top) * output.width() + point.x - bounds.left];
+            };
+            const auto select = [&](POINT point) {
+                editor.PressButton(Button::Select);
+                editor.BeginDrag(point);
+                Check(editor.drag_ == Drag::Object, "已提交的标注被当作选区或长图平移");
+                editor.EndDrag(point);
+                Check(editor.selectedId_ && editor.history_.Find(editor.selectedId_), "点选后未保留对象");
+                return editor.selectedId_;
+            };
+            const auto overlap = at(395, 290), body = at(265, 257);
+            draw(Button::Rectangle, Button::Red, at(220, 220), at(430, 310));
+            draw(Button::Rectangle, Button::Blue, at(360, 270), at(560, 355));
+            draw(Button::Arrow, Button::Black, at(790, 345), at(598, 245));
+            editor.PressButton(Button::Text);
+            editor.BeginDrag(at(245, 410));
+            Check(editor.textEdit_ && SetWindowTextW(editor.textEdit_, L"待确认") && editor.FinishText(true),
+                  "提交初始文字标注失败");
+            render();
+            Check(pixel(body) == red && pixel(overlap) == blue, "矩形实际层级或填充颜色错误");
+            Image baseline;
+            Check(editor.Render(baseline) == S_OK, "无法生成编辑前的合成像素");
+            const auto restored = [&] {
+                render();
+                Check(std::ranges::equal(output.pixels(), baseline.pixels()), "撤销后像素、叠放次序或文字未精确还原");
+            };
+
+            // 选中下层红块，置顶后应覆盖蓝块，置底后恢复。单击本身不能占用撤销步数。
+            const auto lower = select(body);
+            restored();
+            key(VK_HOME);
+            render();
+            Check(pixel(overlap) == red, "置顶后重叠区没有显示所选对象");
+            evidence(L"置顶");
+            select(body);
+            key(VK_END);
+            restored();
+            key('Z', true);
+            render();
+            Check(pixel(overlap) == red, "撤销置底没有恢复置顶效果");
+            key('Y', true);
+            restored();
+            Check(select(overlap) != lower, "重叠区没有优先命中最上层");
+            key(VK_DELETE);
+            render();
+            Check(pixel(overlap) == red && pixel(at(495, 327)) == paper, "删除对象没有露出下层标注与原图");
+            key('Z', true);
+            restored();
+
+            // 单独调整颜色与填充，各自可撤销。拖动途中按 Esc 只取消位移，提交后应能重做。
+            select(body);
+            editor.PressButton(Button::Green);
+            render();
+            Check(pixel(body) == green && pixel(overlap) == blue, "改色影响了错误的对象或层级");
+            editor.PressButton(Button::Outline);
+            render();
+            Check(pixel(body) == paper, "改为空心后仍覆盖内部像素");
+            key('Z', true);
+            render();
+            Check(pixel(body) == green, "撤销填充同时撤销了颜色");
+            key('Z', true);
+            restored();
+            const auto moved = at(330, 190);
+            select(body);
+            editor.BeginDrag(body);
+            editor.UpdateDrag(moved);
+            key(VK_ESCAPE);
+            restored();
+            editor.BeginDrag(body);
+            editor.UpdateDrag(moved);
+            editor.EndDrag(moved);
+            render();
+            Check(pixel(body) == paper && pixel(moved) == red && editor.selectedId_ == lower, "移动后原位残留或对象编号改变");
+            key('Z', true);
+            restored();
+            key('Y', true);
+            render();
+            Check(pixel(moved) == red && pixel(body) == paper, "重做没有恢复位移");
+            evidence(L"移动矩形");
+            key('Z', true);
+            restored();
+
+            // 选择箭身后分别调节两端，始终通过稳定编号重新查询当前版本，避免复用历史内部指针。
+            const auto arrow = select(at(694, 295));
+            editor.BeginDrag(at(598, 245));
+            Check(editor.drag_ == Drag::Last, "箭头尖端未独立命中");
+            editor.EndDrag(at(555, 190));
+            editor.BeginDrag(at(790, 345));
+            Check(editor.drag_ == Drag::First, "箭尾未独立命中");
+            editor.EndDrag(at(730, 405));
+            const auto* changed = editor.history_.Find(arrow);
+            Check(changed && changed->first.x == 730 && changed->first.y == at(730, 405).y &&
+                  changed->last.x == 555 && changed->last.y == at(555, 190).y, "调整箭头端点时移动了另一端");
+            evidence(L"箭头端点");
+            key('Z', true);
+            key('Z', true);
+            restored();
+
+            // 只在实际字形上触发双击入口。Esc 放弃新草稿，重新修改后以同一编号替换原文。
+            POINT ink{};
+            for (int y = 410; y < 455 && !ink.x; ++y)
+                for (int x = 245; x < 335; ++x)
+                    if (pixel(at(x, y)) != paper) { ink = at(x, y); break; }
+            Check(ink.x != 0, "未找到原文字像素");
+            const auto text = select(ink);
+            const auto editText = [&] {
+                Check(editor.EditTextAt(ink) && editor.textEdit_ && editor.draft_.text == L"待确认",
+                      "双击未打开原文字内容");
+                SendMessageW(editor.textEdit_, EM_SETSEL, 0, -1);
+                SendMessageW(editor.textEdit_, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"请在周五确认"));
+            };
+            editText();
+            SendMessageW(editor.textEdit_, WM_KEYDOWN, VK_ESCAPE, 0);
+            restored();
+            editText();
+            evidence(L"双击修改文字");
+            Check(editor.FinishText(true), "无法确认改字");
+            const auto* replacement = editor.history_.Find(text);
+            Check(replacement && replacement->text == L"请在周五确认", "文字未原位替换");
+            key('Z', true);
+            restored();
+            // 撤销后双击查看原文，未改字就离开，不应新增空操作或破坏待重做的真实改字。
+            Check(editor.history_.can_redo() && editor.EditTextAt(ink) && editor.textEdit_ &&
+                  editor.FinishText(true) && editor.history_.can_redo(), "未改文字就提交仍占用历史并清除了重做");
+            key('Y', true);
+            const auto* redone = editor.history_.Find(text);
+            Check(redone && redone->text == L"请在周五确认", "查看文字后不能重做原来的改字操作");
+            key('Z', true);
+            restored();
+            editor.PressButton(Button::Select);
+            editor.BeginDrag(at(895, 443));
+            Check(editor.drag_ == (document ? Drag::Pan : Drag::Move), "点击空白处不再能移动选区或平移长图");
+            editor.AbortDrag();
+        }
+    }
+
     // Open 和 Resume 会尝试激活编辑窗口，在独立桌面运行这组用例，避免抢占用户焦点。
     // 创建失败时直接报错。测试线程退出后再关闭桌面，始终不切换用户的输入桌面。
     static void TestRecoveryOnPrivateDesktop(HINSTANCE instance) {
@@ -1057,6 +1258,7 @@ struct PaintTestAccess {
                 TestToolbarPlacement(instance);
                 TestSaveAndCopy(instance);
                 TestPartialEditor(instance);
+                TestObjectEditing(instance);
             } catch (...) { failure = std::current_exception(); }
         });
         thread.join();

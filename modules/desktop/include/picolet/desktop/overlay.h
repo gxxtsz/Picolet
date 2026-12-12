@@ -68,7 +68,7 @@ public:
 private:
     // 仅仓库内的绘制回归测试读取窗口脏区域和缓存状态，不向应用调用方增加接口。
     friend struct PaintTestAccess;
-    enum class Drag { None, Create, Move, Resize, Mark, Pan, CropTop, CropBottom, Toolbar };
+    enum class Drag { None, Create, Move, Resize, Mark, Pan, CropTop, CropBottom, Toolbar, Object, First, Last };
     struct CropGuides {
         RECT image{};
         LONG top = 0, bottom = 0;
@@ -100,7 +100,27 @@ private:
     unsigned HitEdges(POINT point) const noexcept;
     Annotation MakeMark(POINT point) const noexcept;
     // point 始终是用户点击的原图坐标。独立输入区仅用于编辑，不参与输出坐标及换行计算。
-    void BeginText(POINT point) noexcept;
+    // original 非空时加载已提交文字；所有输入仍作为草稿，提交前不改动原对象与历史。
+    void BeginText(POINT point, const Annotation* original = nullptr) noexcept;
+    // point 是原图坐标，仅当命中可编辑文字时启动原位编辑并返回 true。
+    bool EditTextAt(POINT point) noexcept;
+    // 对象命中从顶层向下查找。拖动全程保留初始笔画，以原图位移或箭头端点生成候选。
+    // 未命中返回 false，交由普通选区调整或长图平移。取消时保留原图及重做分支。
+    bool BeginObject(POINT point) noexcept;
+    void UpdateObject(POINT point) noexcept;
+    void EndObject(bool commit) noexcept;
+    bool ObjectDragging() const noexcept { return drag_ == Drag::Object || drag_ == Drag::First || drag_ == Drag::Last; }
+    // 绘制选中轮廓与抓手。预览仅临时替换当前层，在所有上层遮挡之前合成，绝不写入历史。
+    void PaintObject(HDC dc) const noexcept;
+    const DesktopFrame& ObjectPatch() const noexcept;
+    // 操作已选对象。置顶为 true，置底为 false。每次成功修改都单独进入撤销时间线。
+    void RemoveObject() noexcept;
+    void ReorderObject(bool front) noexcept;
+    void ApplyObjectStyle() noexcept;
+    // 在原图坐标 point 命中对象时显示操作菜单，返回 true 表示已消费右键。
+    bool ObjectMenu(POINT point) noexcept;
+    // 对象选中时显示对应工具参数，画布仍处于选择模式，避免拖动时创建新标注。
+    EditTool VisibleTool() const noexcept;
     // 按实际显示器工作区或长图画布安放输入框，尽量避开落点、选区和工具栏。
     void LayoutText() noexcept;
     // 从原生编辑控件同步文字草稿并刷新落点预览。组合输入期间不允许提交或销毁输入框。
@@ -185,6 +205,8 @@ private:
     Image dark_;
     AnnotationHistory history_;
     Annotation draft_;
+    std::uint64_t selectedId_ = 0;  // 只保存稳定编号，撤销重做或切换工具时取消选择。
+    mutable DesktopFrame objectPreview_;
     FontHandle textFont_;
     UniqueHandle<HCURSOR, DestroyCursor> crosshair_;
     UniqueHandle<HCURSOR, DestroyCursor> selectionCursor_;
