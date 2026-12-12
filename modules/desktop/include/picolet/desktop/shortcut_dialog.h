@@ -20,6 +20,8 @@ bool ShouldShowGuide(bool autostart) noexcept;
 GuideAction ShowCaptureGuide(HWND owner, const ShortcutBindings& keys, ShortcutResult result, bool first) noexcept;
 
 // 打开通用及快捷键设置对话框。调用前暂停全局键，返回后由调用方恢复注册。
+// 根据目标显示器工作区限制尺寸，顶部设置内容可滚动。提示、保存、取消和版本信息固定在底部。
+// 使用 Tab 导航时自动显示焦点控件。录制期间由录制按钮接收翻页等按键，不滚动设置页。
 // 只有点击保存才写入；快捷键提交失败时恢复原启动项，恢复失败会显示实际状态并保持对话框。
 // 取消会丢弃未保存草稿。registration 及其借用根键必须活到模态对话框返回；测试可传隔离注册表。
 // 返回 -1 表示无法打开对话框，其余值为结束对话框的控件编号。

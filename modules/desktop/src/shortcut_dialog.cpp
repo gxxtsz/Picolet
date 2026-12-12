@@ -5,6 +5,7 @@
 #include <picolet/resources/picolet_version.h>
 
 #include <commctrl.h>
+#include "settings_layout.h"
 
 #include <cstring>
 #include <cwchar>
@@ -42,6 +43,26 @@ public:
             self->Refresh();
             self->LoadStartup();
             self->LoadPinPreference();
+            // 由模板重新计算布局。旧系统若不提供此接口，仍通过 WM_DPICHANGED 手动适配。
+            if (const auto procedure = GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetDialogDpiChangeBehavior")) {
+                using DisableAutomaticLayout = BOOL (WINAPI*)(HWND, DWORD, DWORD);
+                DisableAutomaticLayout disable{};
+                static_assert(sizeof(disable) == sizeof(procedure));
+                std::memcpy(&disable, &procedure, sizeof(disable));
+                constexpr DWORD disableAll = 1;
+                disable(dialog, disableAll, disableAll);
+            }
+            if (!self->layout_.Initialize(dialog, self->WorkArea())) {
+                EndDialog(dialog, -1);
+                return TRUE;
+            }
+            for (HWND child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+                if ((GetWindowLongPtrW(child, GWL_STYLE) & WS_TABSTOP) &&
+                    !SetWindowSubclass(child, Navigate, 2, reinterpret_cast<DWORD_PTR>(self))) {
+                    EndDialog(dialog, -1);
+                    return TRUE;
+                }
+            }
             return TRUE;
         }
         auto* self = reinterpret_cast<SettingsDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
@@ -49,6 +70,36 @@ public:
     }
 
 private:
+    // 使用显示器工作区排除任务栏。跨屏移动时优先使用系统建议窗口所在的显示器。
+    RECT WorkArea(const RECT* suggested = nullptr) const noexcept {
+        const auto monitor = suggested ? MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST)
+                                       : MonitorFromWindow(dialog_, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (GetMonitorInfoW(monitor, &info)) return info.rcWork;
+        RECT work{};
+        if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) GetWindowRect(dialog_, &work);
+        return work;
+    }
+
+    // 先让 Tab、Shift+Tab 沿用对话框默认顺序。焦点进入被裁掉的控件时再把该行滚入视窗。
+    // 正在录制快捷键时，翻页键和 Home、End 仍由按键录制控件接收。
+    static LRESULT CALLBACK Navigate(HWND window, UINT msg, WPARAM wp, LPARAM lp,
+                                     UINT_PTR id, DWORD_PTR data) noexcept {
+        auto& self = *reinterpret_cast<SettingsDialog*>(data);
+        if (msg == WM_SETFOCUS) self.layout_.Reveal(window);
+        if (msg == WM_KEYDOWN && self.recording_ == kShortcutCount && !CurrentModifiers()) {
+            switch (wp) {
+            case VK_PRIOR: self.layout_.Scroll(SB_PAGEUP); return 0;
+            case VK_NEXT: self.layout_.Scroll(SB_PAGEDOWN); return 0;
+            case VK_HOME: self.layout_.Scroll(SB_TOP); return 0;
+            case VK_END: self.layout_.Scroll(SB_BOTTOM); return 0;
+            }
+        }
+        if (msg == WM_NCDESTROY) RemoveWindowSubclass(window, Navigate, id);
+        return DefSubclassProc(window, msg, wp, lp);
+    }
+
     // 前台 Raw Input 是实际录制来源。保留按钮的消息入口，以接收辅助输入设备发来的普通键消息。
     static LRESULT CALLBACK RecordButton(HWND window, UINT msg, WPARAM wp, LPARAM lp,
                                          UINT_PTR id, DWORD_PTR data) noexcept {
@@ -288,6 +339,33 @@ private:
 
     INT_PTR Handle(UINT msg, WPARAM wparam, LPARAM lparam) noexcept {
         switch (msg) {
+        case WM_MOUSEWHEEL:
+            layout_.Wheel(GET_WHEEL_DELTA_WPARAM(wparam));
+            return TRUE;
+        case WM_VSCROLL:
+            layout_.Scroll(LOWORD(wparam));
+            return TRUE;
+        case WM_DPICHANGED: {
+            const auto suggested = reinterpret_cast<const RECT*>(lparam);
+            if (!suggested || !HIWORD(wparam)) return FALSE;
+            const auto work = WorkArea(suggested);
+            // 跨屏时建议矩形可能只有很小一段落在目标屏内，平移而非按交集挤压按钮。
+            const LONG width = std::clamp(suggested->right - suggested->left, 1L, work.right - work.left);
+            const LONG height = std::clamp(suggested->bottom - suggested->top, 1L, work.bottom - work.top);
+            const LONG left = std::clamp(suggested->left, work.left, work.right - width);
+            const LONG top = std::clamp(suggested->top, work.top, work.bottom - height);
+            const RECT bounds{left, top, left + width, top + height};
+            layout_.Fit(bounds, HIWORD(wparam));
+            layout_.Reveal(GetFocus());
+            return TRUE;
+        }
+        case WM_DISPLAYCHANGE:
+        case WM_SETTINGCHANGE:
+            if (msg == WM_DISPLAYCHANGE || wparam == SPI_SETWORKAREA) {
+                layout_.Fit(WorkArea(), GetDpiForWindow(dialog_));
+                layout_.Reveal(GetFocus());
+            }
+            return FALSE;
         case WM_INPUT:
             ReadRawInput(reinterpret_cast<HRAWINPUT>(lparam));
             DefWindowProcW(dialog_, msg, wparam, lparam);
@@ -338,6 +416,7 @@ private:
         }
     }
 
+    SettingsLayout layout_;
     Hotkeys& hotkeys_;
     const StartupRegistration& registration_;
     ShortcutBindings draft_;

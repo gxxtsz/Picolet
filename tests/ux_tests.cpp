@@ -7,6 +7,7 @@
 #include <picolet/desktop/pins.h>
 #include <picolet/desktop/settings.h>
 #include <picolet/desktop/shortcut_dialog.h>
+#include <picolet/resources/resources.h>
 #include <picolet/win32.h>
 
 #include <commctrl.h>
@@ -70,9 +71,42 @@ DesktopFrame MakeFrame(RECT bounds, std::uint32_t color) {
     return frame;
 }
 
+// 系统的 PRF_CHILDREN 会忽略子窗口裁剪区域，使本应隐藏的快捷键行印在底栏上。
+// 按模板顺序先画分组框，再画组内控件，逐一应用生产窗口实际设置的区域。
+// footer 只作为断言的边界，不参与裁剪。若布局本身发生重叠，必须报告失败。
+void PrintSettingsControls(HWND dialog, HDC dc, LONG footer) {
+    SendMessageW(dialog, WM_ERASEBKGND, reinterpret_cast<WPARAM>(dc), 0);
+    const UniqueHandle<HRGN, DeleteObject> region(CreateRectRgn(0, 0, 0, 0));
+    Check(bool(region), "无法创建设置控件裁剪区域");
+    for (HWND child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(child)) continue;
+        RECT box{};
+        Check(GetWindowRect(child, &box) != FALSE, "无法定位设置控件");
+        MapWindowPoints(nullptr, dialog, reinterpret_cast<POINT*>(&box), 2);
+        const int shape = GetWindowRgn(child, region.get());
+        if (shape == NULLREGION) continue;
+        // 未使用 SetWindowRgn 的完整控件返回 ERROR，此时整个窗口矩形均会参与绘制。
+        if (shape == ERROR)
+            Check(SetRectRgn(region.get(), 0, 0, box.right - box.left, box.bottom - box.top) != FALSE,
+                  "无法取得设置控件完整区域");
+        Check(OffsetRgn(region.get(), box.left, box.top) != ERROR, "无法换算设置控件可见区域");
+        RECT visible{};
+        Check(GetRgnBox(region.get(), &visible) != ERROR, "无法读取设置控件可见边界");
+        const int id = GetDlgCtrlID(child);
+        const bool fixed = id == IDC_SHORTCUT_STATUS || id == IDC_SHORTCUT_RESTORE ||
+                           id == IDOK || id == IDCANCEL || id == IDC_APP_VERSION;
+        Check(fixed ? visible.top >= footer : visible.bottom <= footer, "滚动设置内容与固定底栏重叠");
+        const int state = SaveDC(dc);
+        Check(state && SelectClipRgn(dc, region.get()) != ERROR &&
+              SetViewportOrgEx(dc, box.left, box.top, nullptr), "无法设置子控件绘制位置");
+        SendMessageW(child, WM_PRINT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT | PRF_ERASEBKGND | PRF_NONCLIENT);
+        Check(RestoreDC(dc, state) != FALSE, "无法还原设置绘制表面");
+    }
+}
+
 // 只打印目标窗口的客户区和子控件。让窗口过程自己处理 WM_PRINTCLIENT，
 // 因此测试结果包含实际按钮、字体和预览绘制，且不依赖窗口是否被其他窗口遮挡。
-Image PrintClient(HWND window, bool systemDialog = false) {
+Image PrintClient(HWND window, bool systemDialog = false, LONG settingsFooter = 0) {
     RECT rect{};
     Image image;
     Check(GetClientRect(window, &rect) && SUCCEEDED(image.Resize(rect.right, rect.bottom)),
@@ -86,7 +120,13 @@ Image PrintClient(HWND window, bool systemDialog = false) {
     Check(previous && previous != HGDI_ERROR, "无法选择离屏位图");
     // 系统任务对话框用 DirectUI 绘制，子元素不一定各有 HWND，由系统统一输出客户区。
     const bool printed = !systemDialog || PrintWindow(window, dc.get(), PW_CLIENTONLY);
-    if (!systemDialog)
+    if (settingsFooter) {
+        try { PrintSettingsControls(window, dc.get(), settingsFooter); }
+        catch (...) {
+            SelectObject(dc.get(), previous);
+            throw;
+        }
+    } else if (!systemDialog)
         SendMessageW(window, WM_PRINT, reinterpret_cast<WPARAM>(dc.get()), PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN);
     const BOOL flushed = GdiFlush();
     SelectObject(dc.get(), previous);
@@ -361,6 +401,118 @@ void TestCaptureGuide(HWND owner) {
     open(ShortcutError::None, false, 1102, GuideAction::Settings, L"08-输入单键风险提醒.png");
 }
 
+// 通过真实资源对话框验证 DPI 变化、滚动和焦点跟随。传入的建议矩形始终位于测试
+// 桌面的工作区内，只缩小对话框可用区域，不修改系统缩放、显示器分辨率或任务栏。
+struct SettingsProbe {
+    static constexpr UINT_PTR timer = 0x5354;
+    bool visited = false;
+    std::exception_ptr failure;
+
+    static void Inspect(HWND dialog, RECT work, UINT dpi, LONG height) {
+        work.right = std::min(work.right, work.left + 1366);
+        work.bottom = std::min(work.bottom, work.top + height);
+        const auto item = [dialog](int id) { return GetDlgItem(dialog, id); };
+        const auto bounds = [&](int id) {
+            RECT rect{};
+            Check(IsWindowVisible(item(id)) && GetWindowRect(item(id), &rect) && !IsRectEmpty(&rect),
+                  "设置控件缺失或不可见");
+            MapWindowPoints(nullptr, dialog, reinterpret_cast<POINT*>(&rect), 2);
+            return rect;
+        };
+        SendMessageW(dialog, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(item(IDC_STARTUP_ENABLE)), TRUE);
+        SendMessageW(dialog, WM_DPICHANGED, MAKELONG(dpi, dpi), reinterpret_cast<LPARAM>(&work));
+        SendMessageW(dialog, WM_VSCROLL, SB_TOP, 0);
+        RECT window{}, client{};
+        Check(GetWindowRect(dialog, &window) && GetClientRect(dialog, &client) &&
+              window.left >= work.left && window.top >= work.top &&
+              window.right <= work.right && window.bottom <= work.bottom,
+              "设置对话框超出模拟工作区");
+        const RECT save = bounds(IDOK), cancel = bounds(IDCANCEL), status = bounds(IDC_SHORTCUT_STATUS);
+        const auto fixed = [&] {
+            const RECT currentSave = bounds(IDOK), currentCancel = bounds(IDCANCEL), currentStatus = bounds(IDC_SHORTCUT_STATUS);
+            Check(EqualRect(&save, &currentSave) && EqualRect(&cancel, &currentCancel) &&
+                  EqualRect(&status, &currentStatus) && status.top > 0 &&
+                  save.left >= 0 && status.bottom <= save.top && save.right <= cancel.left &&
+                  cancel.right <= client.right && cancel.bottom <= client.bottom && save.bottom <= client.bottom &&
+                  IsWindowEnabled(item(IDOK)) && IsWindowEnabled(item(IDCANCEL)), "保存、取消或状态栏被滚走或遮住");
+        };
+        fixed();
+        const RECT start = bounds(IDC_STARTUP_ENABLE);
+        Check(start.top >= 0 && start.bottom <= status.top && GetScrollPos(dialog, SB_VERT) == 0,
+              "设置页首项不可见");
+        const auto name = L"09-设置-" + std::to_wstring(dpi) + L"DPI-";
+        SaveEvidence((name + L"顶部.png").c_str(), PrintClient(dialog, false, status.top));
+        UINT lines = 3;
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+        SendMessageW(dialog, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), MAKELPARAM(work.left + 20, work.top + 70));
+        if (lines)
+            Check(GetScrollPos(dialog, SB_VERT) > 0 && bounds(IDC_STARTUP_ENABLE).top < start.top, "设置滚轮未移动内容");
+        else
+            Check(GetScrollPos(dialog, SB_VERT) == 0, "系统已禁用滚轮，设置页仍在滚动");
+        fixed();
+        SendMessageW(dialog, WM_VSCROLL, SB_TOP, 0);
+        Check(bounds(IDC_STARTUP_ENABLE).top == start.top, "滚动后不能回到开头");
+
+        // 交给原生对话框管理器逐次选择下一项，与 Tab 同序。末行在滚动前位于视口外，
+        // 获得焦点后应完整地落在状态栏之上，且清除按钮也必须能通过键盘继续访问。
+        const int last = static_cast<int>(ShortcutIndex(Shortcut::LongCapture));
+        const HWND target = item(IDC_SHORTCUT_FIRST + last);
+        for (unsigned step = 0; GetFocus() != target && step < 32; ++step)
+            SendMessageW(dialog, WM_NEXTDLGCTL, FALSE, FALSE);
+        const RECT row = bounds(IDC_SHORTCUT_FIRST + last);
+        const UniqueHandle<HRGN, DeleteObject> region(CreateRectRgn(0, 0, 0, 0));
+        Check(GetFocus() == target && GetScrollPos(dialog, SB_VERT) > 0 && row.top >= 0 && row.bottom <= status.top,
+              "Tab 导航未将末行快捷键滚入可见区");
+        Check(region && GetWindowRgn(target, region.get()) != NULLREGION, "末行快捷键获得焦点后仍被完全裁掉");
+        SendMessageW(dialog, WM_NEXTDLGCTL, FALSE, FALSE);
+        const RECT clear = bounds(IDC_CLEAR_FIRST + last);
+        Check(GetFocus() == item(IDC_CLEAR_FIRST + last) && clear.top >= 0 && clear.bottom <= status.top &&
+              clear.right <= client.right && clear.left >= row.right, "末行清除按钮无法访问或显示不完整");
+        fixed();
+        SaveEvidence((name + L"Tab至末行.png").c_str(), PrintClient(dialog, false, status.top));
+    }
+
+    static LRESULT CALLBACK OwnerProc(HWND owner, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) noexcept {
+        if (msg != WM_TIMER || wp != timer) return DefSubclassProc(owner, msg, wp, lp);
+        const HWND dialog = FindWindowW(L"#32770", L"Picolet 设置");
+        if (!dialog || !IsWindowVisible(dialog) || GetWindowThreadProcessId(dialog, nullptr) != GetCurrentThreadId())
+            return 0;
+        KillTimer(owner, timer);
+        auto& self = *reinterpret_cast<SettingsProbe*>(data);
+        try {
+            MONITORINFO monitor{};
+            monitor.cbSize = sizeof(monitor);
+            Check(GetMonitorInfoW(MonitorFromWindow(dialog, MONITOR_DEFAULTTONEAREST), &monitor) != FALSE,
+                  "无法读取设置窗口工作区");
+            // Hotkeys 不调用 Start。只在对话框内恢复默认草稿，以便检查已启用的清除按钮。
+            SendDlgItemMessageW(dialog, IDC_SHORTCUT_RESTORE, BM_CLICK, 0, 0);
+            Inspect(dialog, monitor.rcWork, 96, 550);
+            Inspect(dialog, monitor.rcWork, 120, 680);
+            Inspect(dialog, monitor.rcWork, 144, 728);
+            Inspect(dialog, monitor.rcWork, 192, 728);
+            self.visited = true;
+        } catch (...) {
+            self.failure = std::current_exception();
+        }
+        PostMessageW(dialog, WM_COMMAND, IDCANCEL, reinterpret_cast<LPARAM>(GetDlgItem(dialog, IDCANCEL)));
+        return 0;
+    }
+};
+
+void TestSettingsLayout(HINSTANCE instance, HWND owner) {
+    SettingsProbe probe;
+    Hotkeys hotkeys;
+    Check(SetWindowSubclass(owner, SettingsProbe::OwnerProc, 1, reinterpret_cast<DWORD_PTR>(&probe)) != FALSE,
+          "无法监测设置对话框");
+    const auto timer = SetTimer(owner, SettingsProbe::timer, 100, nullptr);
+    const auto result = timer ? ShowSettingsDialog(instance, owner, hotkeys) : -1;
+    KillTimer(owner, SettingsProbe::timer);
+    RemoveWindowSubclass(owner, SettingsProbe::OwnerProc, 1);
+    if (probe.failure) std::rethrow_exception(probe.failure);
+    Check(probe.visited && result == IDCANCEL && !hotkeys.enabled() && hotkeys.bindings() == ShortcutBindings{},
+          "未打开设置窗口或取消后仍应用了快捷键草稿");
+}
+
 void RunWindowTests(const fs::path& temporary) {
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
@@ -373,6 +525,7 @@ void RunWindowTests(const fs::path& temporary) {
     TestGifPreview(instance, owner.get(), temporary);
     TestPinMenu(instance);
     TestCaptureGuide(owner.get());
+    TestSettingsLayout(instance, owner.get());
 }
 
 // 在新线程创建任何窗口或 COM 对象之前绑定桌面。所有窗口和 COM 资源均在本线程内销毁，
