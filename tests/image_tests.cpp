@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
@@ -1002,6 +1003,99 @@ void TestGif() {
     CheckGifFrames(bytes, image, colors, delays);
 }
 
+// 首、中、尾三帧分别使用不同底色和保护区内容。预期矩形均在测试中直接列出，
+// 避免和实现共用换算公式而漏掉奇数尺寸、右下角单像素、向外取整等错误。
+void TestGifScaleAndSave() {
+    constexpr SIZE original{13, 9};
+    constexpr std::array masks{RECT{2, 1, 6, 5}, RECT{12, 8, 13, 9}};
+    constexpr std::array colors{0xffff0000u, 0xff00ff00u, 0xff0000ffu};
+    constexpr std::array<USHORT, 3> delays{6, 11, 21};
+    Check(!GifFrameSize(original, 80).cx && !GifFrameSize({0, 10}, 75).cy && !GifFrameSize({65536, 2}, 100).cx &&
+          GifFrameSize({1, 1}, 50).cx == 1 && GifFrameSize({1, 1}, 50).cy == 1, "GIF 缩放尺寸校验错误");
+    Image raw, output;
+    Check(raw.Resize(original.cx, original.cy) == S_OK && output.Resize(1, 1) == S_OK, "创建缩放帧失败");
+    std::ranges::fill(raw.pixels(), 0xffff00ffu);
+    output.pixels().front() = 0xff223344u;
+    const std::array invalid{masks[0], RECT{12, 8, 14, 9}};
+    Check(PrepareGifFrame(raw, invalid, 50, output) == E_INVALIDARG &&
+          PrepareGifFrame(raw, masks, 20, output) == E_INVALIDARG &&
+          std::ranges::all_of(raw.pixels(), [](auto p) { return p == 0xffff00ffu; }) &&
+          output.width() == 1 && output.pixels().front() == 0xff223344u,
+          "非法遮挡或缩放档位破坏了原始帧或旧输出");
+    Image tiny;
+    Check(tiny.Resize(2, 2) == S_OK, "创建微型录制帧失败");
+    tiny.pixels().front() = 0xffffffffu;
+    Check(PrepareGifFrame(tiny, {}, 50) == S_OK && tiny.width() == 1 && tiny.height() == 1 &&
+          tiny.pixels()[0] == 0xff404040u, "缩放丢失单像素线条或通道顺序错误");
+
+    GUID unique{};
+    wchar_t token[39]{};
+    Check(SUCCEEDED(CoCreateGuid(&unique)) && StringFromGUID2(unique, token, static_cast<int>(std::size(token))) > 0,
+          "生成 GIF 测试目录名失败");
+    const auto directory = std::filesystem::current_path() / (std::wstring(L"录制测试 ") + token);
+    Check(std::filesystem::create_directory(directory), "创建 GIF 中文目录失败");
+    const TempDirectory cleanup{directory};
+    const auto file = directory / L"录制结果.gif";
+    const auto read = [&] {
+        std::ifstream input(file, std::ios::binary);
+        Check(input.good(), "无法读取已保存的 GIF");
+        return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(input), {});
+    };
+    std::vector<std::uint8_t> previous;
+    struct ScaleCase { int percent; SIZE size; RECT mask; };
+    for (const auto& item : {ScaleCase{100, original, masks[0]}, ScaleCase{75, {10, 7}, {1, 0, 5, 4}},
+                             ScaleCase{50, {7, 5}, {1, 0, 4, 3}}}) {
+        const auto size = GifFrameSize(original, item.percent);
+        Check(size.cx == item.size.cx && size.cy == item.size.cy, "GIF 奇数宽高缩放结果错误");
+        GifEncoder encoder;
+        Check(encoder.Open(size.cx, size.cy) == S_OK, "打开缩放 GIF 编码器失败");
+        std::array<std::vector<std::uint32_t>, 3> expected;
+        const std::uint32_t* buffer = nullptr;
+        for (std::size_t i = 0; i < colors.size(); ++i) {
+            const auto fill = [&](Image& image, std::uint32_t secret) {
+                std::ranges::fill(image.pixels(), colors[i]);
+                for (const auto& area : masks)
+                    for (LONG y = area.top; y < area.bottom; ++y) for (LONG x = area.left; x < area.right; ++x)
+                        image.pixels()[static_cast<std::size_t>(y) * original.cx + x] = secret;
+            };
+            fill(raw, 0xff123400u + static_cast<std::uint32_t>(i));
+            Check(PrepareGifFrame(raw, masks, item.percent, output) == S_OK && raw.pixels().back() == 0xff000000u &&
+                  output.width() == size.cx && output.height() == size.cy && (!buffer || output.pixels().data() == buffer),
+                  "缩放未先保护原始像素、输出尺寸错误或没有复用已有缓冲");
+            buffer = output.pixels().data();
+            for (LONG y = 0; y < size.cy; ++y) for (LONG x = 0; x < size.cx; ++x) {
+                const bool hidden = PtInRect(&item.mask, {x, y}) || (x == size.cx - 1 && y == size.cy - 1);
+                expected[i].push_back(hidden ? 0xff000000u : colors[i]);
+            }
+            Image alternate;
+            Check(alternate.Resize(original.cx, original.cy) == S_OK, "分配替换素材失败");
+            fill(alternate, 0xffabcdefu);
+            Check(PrepareGifFrame(alternate, masks, item.percent) == S_OK &&
+                  std::ranges::equal(alternate.pixels(), expected[i]) && std::ranges::equal(output.pixels(), expected[i]) &&
+                  encoder.AppendFrame(output, delays[i]) == S_OK, "不同保护内容经缩放泄露到边缘或无法编码");
+        }
+        std::vector<std::uint8_t> bytes;
+        Check(encoder.Finish(bytes) == S_OK, "完成缩放 GIF 失败");
+        if (!previous.empty()) {
+            Check(FAILED(SaveGifFile(file.c_str(), bytes, false)) && read() == previous,
+                  "未经确认覆盖了已有 GIF");
+            const HANDLE lock = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(lock != INVALID_HANDLE_VALUE, "独占测试 GIF 失败");
+            const auto status = SaveGifFile(file.c_str(), bytes, true);
+            CloseHandle(lock);
+            Check(FAILED(status) && read() == previous, "目标被占用时错误报告成功或破坏了原文件");
+        }
+        Check(SaveGifFile(file.c_str(), bytes, !previous.empty()) == S_OK, "保存或替换内存 GIF 失败");
+        previous = read();
+        Check(previous == bytes && SaveGifFile(file.c_str(), {}, true) == E_INVALIDARG &&
+              SaveGifFile(file.c_str(), std::span(bytes).first(bytes.size() - 1), true) == E_INVALIDARG &&
+              SaveGifFile(nullptr, bytes, false) == E_INVALIDARG && read() == bytes, "保存改变了字节或用残缺 GIF 覆盖了成品");
+        CheckGifFrames(previous, output, expected, delays);
+        Check(std::distance(std::filesystem::directory_iterator(directory), std::filesystem::directory_iterator{}) == 1,
+              "GIF 保存或重试后遗留临时文件");
+    }
+}
+
 void TestGifMasks() {
     DesktopFrame frame;
     frame.bounds = {-12, -8, 8, 8};
@@ -1100,6 +1194,7 @@ int main() {
         TestSaveAndCopy();
         TestGif();
         TestGifMasks();
+        TestGifScaleAndSave();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         status = 1;

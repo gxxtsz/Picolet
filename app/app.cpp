@@ -4,6 +4,7 @@
 #include <picolet/desktop/export.h>
 #include <picolet/desktop/gif_clipboard.h>
 #include <picolet/desktop/gif_recording.h>
+#include <picolet/desktop/gif_options.h>
 #include <picolet/desktop/hotkeys.h>
 #include <picolet/desktop/long_capture.h>
 #include <picolet/desktop/overlay.h>
@@ -398,6 +399,7 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
         AppendMenuW(menu.get(), MF_STRING, TrayDiscard, L"丢弃上次编辑…");
     }
     AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+    AppendGifOptions(menu.get(), ReadGifOptions());
     AppendMenuW(menu.get(), MF_STRING, TrayGuide, L"截图使用引导…");
     AppendMenuW(menu.get(), MF_STRING, TraySettings, L"设置…");
     if (!elevated_) AppendMenuW(menu.get(), MF_STRING, TrayRestartElevated, L"以管理员身份重新启动…");
@@ -413,6 +415,11 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
     menuOpen_ = false;
     if (operation_ == Operation::Exiting) return;
     if (sessionLocked_) { ResumeHotkeys(); return; }
+    if (command >= GifNow && command <= GifPreviewFirst) {
+        if (FAILED(ApplyGifOption(command))) Notify(L"无法保存 GIF 录制设置，已保留原配置。");
+        ResumeHotkeys();
+        return;
+    }
     switch (command) {
     case TrayCapture: RequestCapture(); break;
     case TrayRestore: RestoreCapture(); break;
@@ -763,7 +770,7 @@ void App::StartGifRecording() noexcept {
     active_->overlay.Suspend();
     const HRESULT flushed = DwmFlush();
     if (operation_ != Operation::RecordingGif) return;
-    const HRESULT opened = FAILED(flushed) ? flushed : gifRecording_.Open(instance_, window_, area, seed, preview, masks);
+    const HRESULT opened = FAILED(flushed) ? flushed : gifRecording_.Open(instance_, window_, area, seed, preview, masks, ReadGifOptions());
     if (operation_ != Operation::RecordingGif) {
         gifRecording_.Close();
         return;
@@ -781,15 +788,20 @@ void App::StartGifRecording() noexcept {
 
 void App::UpdateGifRecording() noexcept {
     const auto result = gifRecording_.Tick();
-    if (result == GifRecordingResult::Pending) return;
+    // 另存窗口可能嵌套处理锁屏或显示器切换。旧会话已关闭时丢弃本次返回值。
+    if (operation_ != Operation::RecordingGif || result == GifRecordingResult::Pending) return;
     if (result == GifRecordingResult::DisplayChanged) {
         StopGifForDisplayChange();
         return;
     }
-    if (result == GifRecordingResult::Copied) {
+    if (result == GifRecordingResult::Copied || result == GifRecordingResult::Saved) {
+        const bool copied = result == GifRecordingResult::Copied;
+        wchar_t message[220]{};
+        std::swprintf(message, std::size(message), L"%ls    %ls", copied ? L"GIF 已复制" : L"GIF 已保存",
+                      gifRecording_.Summary());
         EndCapture();
-        Notify(L"GIF 已复制");
-        CleanupGifClipboardFiles();
+        Notify(message);
+        if (copied) CleanupGifClipboardFiles();
         return;
     }
     KillTimer(window_, kGifRecordingTimer);

@@ -167,6 +167,123 @@ std::wstring WindowText(HWND window) {
     return text;
 }
 
+// 独立倒计时入口复用正式浮窗，不注册系统热键，不启动取帧线程。即使测试暂停到倒数
+// 结束，此入口也只能取消。F8 消息仅发送到本次测试窗口，不向系统注入键盘输入。
+void TestGifCountdown(HINSTANCE instance, HWND owner, const fs::path& temporary) {
+    GifRecordingSession session;
+    for (const bool available : {true, false}) {
+        const GifOptions options = available ? GifOptions{3, 75, false, false} : GifOptions{5, 50, true, false};
+        Check(session.OpenCountdown(instance, owner, options, available) == S_OK, "无法显示 GIF 倒计时");
+        const HWND panel = session.window();
+        const HWND finish = GetDlgItem(panel, 6101), cancel = GetDlgItem(panel, 6102), preview = GetDlgItem(panel, 6106);
+        const auto status = WindowText(GetDlgItem(panel, 6107));
+        const auto hint = WindowText(GetDlgItem(panel, 6108));
+        Check(status.find(available ? L"3 秒后开始录制" : L"5 秒后开始录制") != std::wstring::npos &&
+              status.find(available ? L"75%" : L"50%") != std::wstring::npos &&
+              status.find(available ? L"隐藏指针" : L"显示指针") != std::wstring::npos,
+              "GIF 倒计时没有显示当前秒数、编码比例和指针设置");
+        Check(hint.find(available ? L"F8 可取消" : L"F8 不可用") != std::wstring::npos &&
+              WindowText(cancel) == L"取消" && IsWindowEnabled(cancel) && finish && !IsWindowEnabled(finish) &&
+              WindowText(preview) == L"停止并预览" && !IsWindowEnabled(preview), "倒计时按键说明或可用操作不正确");
+        SaveEvidence(available ? L"15-GIF-倒计时.png" : L"15-GIF-F8不可用.png", PrintClient(panel));
+        SendMessageW(panel, WM_HOTKEY, 6109, MAKELPARAM(MOD_NOREPEAT, VK_F8));
+        if (!available) {
+            Check(session.Tick() == GifRecordingResult::Pending && IsWindowVisible(panel), "F8 不可用时仍取消了倒计时");
+            SendMessageW(cancel, BM_CLICK, 0, 0);
+        }
+        Check(session.Tick() == GifRecordingResult::Cancelled, "倒计时未按用户要求取消");
+        session.Close();
+        Check(!IsWindow(panel) && !fs::exists(temporary / L"Picolet-GifClipboard"), "取消后遗留录制窗口或文件");
+    }
+}
+
+// 两个输出动作都接到内存探针。计数和逐字节比较只在同步回调内进行，不保存会话借出的指针。
+// expected 借用测试调用方持有的原始编码结果，寿命长于整个预览窗口。
+struct GifOutputProbe {
+    std::span<const std::uint8_t> expected;
+    HWND panel = nullptr;
+    unsigned saves = 0, copies = 0;
+    bool intact = true;
+    HRESULT result = E_FAIL;
+    GifRecordingSession* interrupt = nullptr;
+
+    template<bool copy>
+    static HRESULT Receive(void* context, HWND sender, std::span<const std::uint8_t> bytes) noexcept {
+        auto& self = *static_cast<GifOutputProbe*>(context);
+        if constexpr (copy) ++self.copies;
+        else ++self.saves;
+        if (self.interrupt && self.saves == 1) {
+            // 模拟另存系统窗口内部再次分派定时器，紧接着会话被关闭。不能重复打开另存窗口，
+            // 原回调在返回之前仍应能读取同一份字节。只在第一次触发，重入保护失效时也能报告错误。
+            if (self.interrupt->Tick() != GifRecordingResult::Pending) self.intact = false;
+            self.interrupt->Close();
+        }
+        if (sender != self.panel || !std::ranges::equal(bytes, self.expected)) self.intact = false;
+        return self.result;
+    }
+};
+
+// 通过实际按钮请求输出，核对取消保存、失败重试、成功后再次输出与关闭返回值。
+// 不调用系统保存对话框、临时文件准备逻辑或剪贴板，输出的字节应与用户检查过的成品一致。
+void TestGifPreviewActions(HINSTANCE instance, HWND owner, std::span<const std::uint8_t> bytes) {
+    for (const bool alsoCopy : {false, true}) {
+        GifOutputProbe probe{bytes};
+        const GifPreviewActions actions{&probe, GifOutputProbe::Receive<false>, GifOutputProbe::Receive<true>};
+        GifRecordingSession session;
+        Check(session.OpenPreview(instance, owner, bytes, actions) == S_OK, "无法打开 GIF 输出预览");
+        const HWND panel = probe.panel = session.window();
+        const HWND save = GetDlgItem(panel, 6106), copy = GetDlgItem(panel, 6101), close = GetDlgItem(panel, 6102);
+        const HWND label = GetDlgItem(panel, 6107);
+        const auto failed = [label] {
+            const auto text = WindowText(label);
+            return text.find(L"失败") != std::wstring::npos || text.find(L"无法") != std::wstring::npos;
+        };
+        const auto summary = WindowText(GetDlgItem(panel, 6108));
+        Check(summary.find(L"400 × 200") != std::wstring::npos && summary.find(L"2 帧") != std::wstring::npos &&
+              (summary.find(L"KiB") != std::wstring::npos || summary.find(L"MiB") != std::wstring::npos),
+              "预览未显示编码尺寸、帧数或文件大小");
+        Check(WindowText(save) == L"另存为 GIF…" && IsWindowEnabled(save) && WindowText(copy) == L"确认复制" &&
+              WindowText(close) == L"放弃" && !probe.saves && !probe.copies, "预览提前输出或缺少另存入口");
+        const auto request = [&](HWND target, HRESULT result) {
+            const auto saves = probe.saves, copies = probe.copies;
+            probe.result = result;
+            SendMessageW(target, BM_CLICK, 0, 0);
+            Check(session.Tick() == GifRecordingResult::Pending && IsWindowVisible(panel) && probe.intact &&
+                  probe.saves == saves + (target == save) && probe.copies == copies + (target == copy),
+                  "预览操作调用次数、接收窗口或 GIF 字节不正确");
+            Check(IsWindowEnabled(save) && IsWindowEnabled(copy) && IsWindowEnabled(close),
+                  "预览输出后未恢复重试及关闭入口");
+        };
+        request(save, S_FALSE);
+        Check(WindowText(close) == L"放弃", "取消另存被误报为成功");
+        request(save, E_FAIL);
+        Check(failed() && WindowText(close) == L"放弃", "另存失败没有保留原预览及错误提示");
+        if (!alsoCopy) SaveEvidence(L"15-GIF-另存失败可重试.png", PrintClient(panel));
+        request(save, S_OK);
+        Check(WindowText(close) == L"关闭" && probe.copies == 0, "另存成功后未更新关闭操作或意外复制");
+        if (alsoCopy) {
+            request(copy, E_FAIL);
+            Check(failed(), "复制失败没有保留重试提示");
+            request(copy, S_OK);
+            Check(WindowText(copy) == L"重新复制", "确认复制后没有再次复制入口");
+            request(copy, S_OK);
+            SaveEvidence(L"15-GIF-另存后重新复制.png", PrintClient(panel));
+        } else SaveEvidence(L"15-GIF-仅另存成功.png", PrintClient(panel));
+        SendMessageW(close, BM_CLICK, 0, 0);
+        Check(session.Tick() == (alsoCopy ? GifRecordingResult::Copied : GifRecordingResult::Saved),
+              "关闭预览时未区分只另存和已复制的结果");
+    }
+    GifOutputProbe interrupted{bytes};
+    GifRecordingSession session;
+    interrupted.interrupt = &session;
+    Check(session.OpenPreview(instance, owner, bytes, {&interrupted, GifOutputProbe::Receive<false>,
+                                                      GifOutputProbe::Receive<true>}) == S_OK, "无法打开中断测试预览");
+    interrupted.panel = session.window();
+    SendDlgItemMessageW(interrupted.panel, 6106, BM_CLICK, 0, 0);
+    Check(session.Tick() == GifRecordingResult::Pending && !session.window() && !IsWindow(interrupted.panel) &&
+          interrupted.saves == 1 && !interrupted.copies && interrupted.intact, "另存期间关闭会话导致重入或预览字节失效");
+}
+
 // 通过生产标注历史取得遮挡区，使用两种不同颜色模拟桌面内容改变。
 // 编码后的字节直接交给预览窗口，跳过实时桌面采集，不启动录制工作线程。
 void TestGifPreview(HINSTANCE instance, HWND owner, const fs::path& temporary) {
@@ -233,6 +350,8 @@ void TestGifPreview(HINSTANCE instance, HWND owner, const fs::path& temporary) {
     Check(session.Tick() == GifRecordingResult::Cancelled, "放弃预览后未返回取消状态");
     session.Close();
     Check(!IsWindow(panel) && !fs::exists(temporary / L"Picolet-GifClipboard"), "放弃后遗留预览或文件");
+    TestGifPreviewActions(instance, owner, bytes);
+    Check(!fs::exists(temporary / L"Picolet-GifClipboard"), "模拟预览输出不应创建剪贴板临时文件");
 }
 
 // 在当前线程内观察真实贴图菜单和重新编辑请求。复制与另存只检查菜单项，
@@ -942,6 +1061,7 @@ void RunWindowTests(const fs::path& temporary) {
     const Window owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"界面验证", WS_POPUP,
                                       0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
     Check(bool(owner), "创建测试所有者窗口失败");
+    TestGifCountdown(instance, owner.get(), temporary);
     TestGifPreview(instance, owner.get(), temporary);
     TestPinMenu(instance);
     TestPinReader(instance);

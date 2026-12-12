@@ -1,6 +1,7 @@
 // 测试进程将 HKCU 重定向到临时子键。真实 Run 项、用户快捷键和贴图偏好始终不参与写入。
 #include <picolet/resources/resources.h>
 #include <picolet/desktop/settings.h>
+#include <picolet/desktop/gif_options.h>
 #include <picolet/desktop/shortcut_dialog.h>
 
 #include <commctrl.h>
@@ -266,6 +267,31 @@ void TestPermissionFailures(HKEY root) {
           !result.succeeded() && ReadValue(registration).type == REG_SZ,
           "回滚被拒绝后没有交付错误或无法查询实际状态");
     Check(denial.Restore() == S_OK && registration.Restore(original) == S_OK, "无法清理权限测试");
+}
+
+// 只在重定向的当前用户下验证真实托盘子菜单的命令、复选状态和异常数据回退。
+void TestGifPreference() {
+    const auto initial = ReadGifOptions();
+    Check(initial.cursor && !initial.preview && initial.countdown == 0 && initial.scale == 100,
+          "首次录制改变了原有行为");
+    Check(ApplyGifOption(GifThree) == S_OK && ApplyGifOption(GifMedium) == S_OK &&
+          ApplyGifOption(GifCursor) == S_OK && ApplyGifOption(GifPreviewFirst) == S_OK &&
+          ApplyGifOption(0) == E_INVALIDARG, "录制设置命令异常");
+    const auto options = ReadGifOptions();
+    Check(!options.cursor && options.preview && options.scale == 75 && options.countdown == 3,
+          "不同录制参数相互覆盖");
+    MenuHandle parent(CreatePopupMenu());
+    Check(AppendGifOptions(parent.get(), options), "无法建立录制设置菜单");
+    const auto child = GetSubMenu(parent.get(), 0);
+    for (UINT id = GifNow; id <= GifPreviewFirst; ++id) {
+        const auto state = GetMenuState(child, id, MF_BYCOMMAND);
+        Check(state != UINT(-1) && bool(state & MF_CHECKED) == (id == GifThree || id == GifMedium || id == GifPreviewFirst),
+              "录制菜单状态和实际设置不一致");
+    }
+    Check(ApplyGifOption(GifFive) == S_OK && ApplyGifOption(GifHalf) == S_OK &&
+          ReadGifOptions().scale == 50 && ReadGifOptions().countdown == 5 &&
+          WritePreference(L"GifOptions", 0xffffffff) == S_OK && ReadGifOptions().scale == 100 &&
+          ReadGifOptions().cursor && !ReadPinRightClickClose(), "损坏配置回退或隔离异常");
 }
 
 void TestPinPreference(HKEY root) {
@@ -646,6 +672,7 @@ int RunStartupVerification(int argc, wchar_t** argv) {
             TestCommit(sandbox.root());
             TestPermissionFailures(sandbox.root());
             TestPinPreference(sandbox.root());
+            TestGifPreference();
             TestTrayRetry();
             TestHotkeyRegistration();
             TestDialogs(sandbox.root());
