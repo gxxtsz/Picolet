@@ -630,6 +630,13 @@ int CaptureToolbar::Bottom() const noexcept {
     return std::max({main_.bottom, options_.bottom, palette_.bottom, dimension_.bottom, status_.bottom});
 }
 
+bool CaptureToolbar::Overlaps(const RECT& box) const noexcept {
+    RECT hit{};
+    for (const auto& panel : {main_, options_, palette_, dimension_, status_})
+        if (IntersectRect(&hit, &panel, &box)) return true;
+    return false;
+}
+
 bool CaptureToolbar::Contains(POINT client) const noexcept {
     return PtInRect(&main_, client) || PtInRect(&options_, client) || PtInRect(&palette_, client) ||
            PtInRect(&dimension_, client) || PtInRect(&status_, client);

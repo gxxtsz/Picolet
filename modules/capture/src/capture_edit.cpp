@@ -92,8 +92,10 @@ bool DrawMark(HDC dc, const Annotation& mark, POINT origin) noexcept {
                 SetBkMode(dc, TRANSPARENT);
                 SetTextColor(dc, mark.color);
                 RECT rect{mark.first.x, mark.first.y, mark.clip.right, mark.clip.bottom};
+                // 草稿和成品都从实际落点排版。底部不足一行时按像素裁剪，
+                // 不使用会隐藏末尾残行的 DT_EDITCONTROL，否则靠近底边的标注可能整行消失。
                 ok = DrawTextW(dc, mark.text.c_str(), static_cast<int>(mark.text.size()), &rect,
-                               DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL) != 0;
+                               DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX) != 0;
             } else {
                 ok = false;
             }

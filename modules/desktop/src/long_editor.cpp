@@ -173,13 +173,7 @@ void SelectionOverlay::LayoutEditor() noexcept {
     overview_ = FitImage(viewport_.image, space);
     if (overview_.right - overview_.left != oldOverview.right - oldOverview.left ||
         overview_.bottom - overview_.top != oldOverview.bottom - oldOverview.top) overviewImage_ = {};
-    if (textEdit_) {
-        RECT box = viewport_.ToClient({draft_.first.x, draft_.first.y, draft_.clip.right, draft_.first.y + 100});
-        box.right = std::min(box.right, viewport_.canvas.right);
-        box.bottom = std::min(viewport_.canvas.bottom, std::max(box.bottom, box.top + Dip(70, dpi_)));
-        SetWindowPos(textEdit_, nullptr, box.left, box.top, std::max(1L, box.right - box.left),
-                     std::max(1L, box.bottom - box.top), SWP_NOZORDER | SWP_NOACTIVATE);
-    }
+    LayoutText();
     UpdateScrollbars();
     if (!EqualRect(&oldCanvas, &viewport_.canvas) || !EqualRect(&oldOverview, &overview_))
         InvalidateRect(window_, nullptr, FALSE);
@@ -461,7 +455,7 @@ void SelectionOverlay::PaintEditor(HDC dc) noexcept {
             SetBrushOrgEx(dc, 0, 0, nullptr);
             DrawDocumentImage(dc, frame_->image, frame_->bounds);
             DrawDocumentImage(dc, patch.image, patch.bounds);
-            if (drag_ == Drag::Mark) PaintDraft(dc);
+            if (drag_ == Drag::Mark || (textEdit_ && !draft_.text.empty())) PaintDraft(dc);
             if (cropping_) PaintCropGuides(dc, false);
             RestoreDC(dc, saved);
         }

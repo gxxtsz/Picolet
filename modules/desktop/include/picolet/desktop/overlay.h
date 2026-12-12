@@ -96,7 +96,12 @@ private:
     void AbortDrag() noexcept;
     unsigned HitEdges(POINT point) const noexcept;
     Annotation MakeMark(POINT point) const noexcept;
+    // point 始终是用户点击的原图坐标。独立输入区仅用于编辑，不参与输出坐标及换行计算。
     void BeginText(POINT point) noexcept;
+    // 按实际显示器工作区或长图画布安放输入框，尽量避开落点、选区和工具栏。
+    void LayoutText() noexcept;
+    // 从原生编辑控件同步文字草稿并刷新落点预览。组合输入期间不允许提交或销毁输入框。
+    void PreviewText() noexcept;
     bool FinishText(bool commit) noexcept;
     void UpdateTextStyle() noexcept;
 

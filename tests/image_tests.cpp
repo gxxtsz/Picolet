@@ -363,6 +363,45 @@ void TestMosaicDraft() {
           "马赛克预览与提交后的边缘块像素不一致");
 }
 
+void TestTextNearBottom() {
+    DesktopFrame frame;
+    frame.bounds = {-200, -110, 0, 10};
+    Check(frame.image.Resize(200, 120) == S_OK, "创建负坐标文字测试底图失败");
+    const RECT selection{-195, -105, -15, -15};  // 180 × 90，落点下方只剩 15 像素。
+    const POINT anchor{-75, -30};
+    const auto render = [&](LONG bottom, Image& output) {
+        Annotation text;
+        text.tool = EditTool::Text;
+        text.clip = selection;
+        text.clip.bottom = bottom;
+        text.first = text.last = anchor;
+        text.textSize = 24;
+        text.color = RGB(255, 255, 255);
+        text.text = L"A&中";
+        AnnotationHistory history;
+        Check(history.Commit(frame, std::move(text)) == S_OK && history.Render(frame, frame.bounds, output) == S_OK,
+              "贴近底边的文字无法提交或渲染");
+    };
+    // 对照组只向下扩展裁剪范围，让第一行完整显示。两组在原选区内应逐像素一致。
+    Image reference, clipped;
+    render(frame.bounds.bottom, reference);
+    render(selection.bottom, clipped);
+    bool visible = false, truncated = false;
+    for (LONG y = frame.bounds.top; y < frame.bounds.bottom; ++y) {
+        for (LONG x = frame.bounds.left; x < frame.bounds.right; ++x) {
+            const auto index = static_cast<std::size_t>(y - frame.bounds.top) * frame.image.width() +
+                               static_cast<std::size_t>(x - frame.bounds.left);
+            const auto source = frame.image.pixels()[index];
+            const bool inside = x >= anchor.x && x < selection.right && y >= anchor.y && y < selection.bottom;
+            const auto expected = inside ? reference.pixels()[index] : source;
+            Check(clipped.pixels()[index] == expected, "文字落点偏移、整行消失或越过裁剪边界");
+            visible |= inside && expected != source;
+            truncated |= y >= selection.bottom && reference.pixels()[index] != source;
+        }
+    }
+    Check(visible && truncated, "样例未覆盖字形横跨选区底边的情况");
+}
+
 void TestShapeAnnotations() {
     DesktopFrame frame;
     frame.bounds = {-16, -14, 16, 16};
@@ -707,6 +746,7 @@ int main() {
         TestAnnotations();
         TestReselectHistory();
         TestMosaicDraft();
+        TestTextNearBottom();
         TestShapeAnnotations();
         TestShortcuts();
         TestPng();

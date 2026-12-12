@@ -76,6 +76,8 @@ public:
     // 隐藏两级工具栏、色板和所有标签。拖动选区时可再单独调用 LayoutDimension。
     void Hide() noexcept;
     bool Contains(POINT client) const noexcept;
+    // 检查客户区中的候选输入框是否盖住可操作的面板和提示，供文字编辑浮窗避让。
+    bool Overlaps(const RECT& box) const noexcept;
 
     // 文档模式下工具栏和状态标签的最低边缘，供编辑器把画布放在控件下方。
     int Bottom() const noexcept;

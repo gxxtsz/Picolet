@@ -655,6 +655,122 @@ struct PaintTestAccess {
         checkRestored();
     }
 
+    // 在与恢复测试相同的隔离桌面核对文字落点。DPI 只作为布局输入，无需改变系统缩放，
+    // 输入法候选状态只在测试对象内模拟，不切换用户输入法，也不向系统注入按键。
+    static void TestTextAnchor(HINSTANCE instance) {
+        const UniqueHandle<HWND, DestroyWindow> owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"文字测试",
+            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
+        Check(bool(owner), "无法创建文字测试窗口");
+        for (const bool document : {false, true}) {
+            DesktopFrame frame;
+            frame.bounds = {0, 0, 1200, document ? 2400 : 850};
+            Check(frame.image.Resize(frame.bounds.right, frame.bounds.bottom) == S_OK, "创建文字测试帧失败");
+            constexpr std::uint32_t paper = 0xfff8fafcu;
+            std::ranges::fill(frame.image.pixels(), paper);
+            SelectionOverlay editor;
+            struct CloseEditor {
+                SelectionOverlay& overlay;
+                ~CloseEditor() { overlay.Close(); }
+            } cleanup{editor};
+            const RECT anchor{260, 215, 660, 415};
+            const auto opened = document
+                ? editor.OpenEditor(instance, owner.get(), frame, anchor, DefaultShortcuts(), AnnotationHistory{})
+                : editor.Open(instance, owner.get(), frame, {260, 215}, DefaultShortcuts());
+            Check(opened == S_OK, "无法打开文字测试编辑器");
+            editor.PressButton(ToolbarButton::Text);
+            const auto snapshot = [&](const wchar_t* file) {
+                if (!file) return;
+                RECT client{};
+                GetClientRect(editor.window_, &client);
+                Surface screen(client.right, client.bottom);
+                if (document) editor.PaintEditor(screen.dc());
+                else editor.PaintSelection(screen.dc());
+                screen.SaveEvidence(editor.window_, file);
+            };
+            const auto checkAt = [&](UINT dpi, POINT point, const wchar_t* draftFile, const wchar_t* outputFile) {
+                editor.dpi_ = dpi;
+                editor.BeginText(point);
+                const HWND edit = editor.textEdit_;
+                Check(edit && editor.draft_.first.x == point.x && editor.draft_.first.y == point.y,
+                      "文字输入框避让时挪动了标注落点");
+                // 普通截图的状态更新会按真实显示器刷新 DPI，重新指定本次要验证的缩放参数。
+                editor.dpi_ = dpi;
+                editor.LayoutText();
+                RECT box{}, client{}, visible{};
+                Check(GetWindowRect(edit, &box) && GetClientRect(editor.window_, &client), "未能获取输入框位置");
+                MapWindowPoints(nullptr, editor.window_, reinterpret_cast<POINT*>(&box), 2);
+                const RECT allowed = document ? editor.viewport_.canvas : client;
+                Check(IntersectRect(&visible, &allowed, &box) && EqualRect(&box, &visible),
+                      "输入框超出了可见画布");
+                // 多行 EDIT 对 WM_SETTEXT 不保证发送 EN_CHANGE，使用实际编辑操作触发预览。
+                SendMessageW(edit, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"注意"));
+                Check(editor.draft_.text == L"注意" && editor.draft_.first.x == point.x &&
+                      editor.draft_.first.y == point.y, "输入后预览文字或落点发生变化");
+                snapshot(draftFile);
+                // 组合输入未结束时，Esc 和 Ctrl+Enter 均不能让截图工具提前取消或提交草稿。
+                editor.composingText_ = true;
+                SendMessageW(edit, WM_KEYDOWN, VK_ESCAPE, 0);
+                BYTE state[256]{};
+                state[VK_CONTROL] = 0x80;
+                Check(SetKeyboardState(state) != FALSE, "无法设置测试线程修饰键");
+                SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
+                Check(editor.textEdit_ == edit && IsWindow(edit) && editor.history_.empty() && !editor.pending_,
+                      "组合输入尚未结束时提交或丢弃了草稿");
+                editor.composingText_ = false;
+                SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
+                state[VK_CONTROL] = 0;
+                SetKeyboardState(state);
+                Check(!editor.textEdit_ && editor.HasAnnotations(), "候选确认后 Ctrl+Enter 未能提交");
+                snapshot(outputFile);
+
+                // 从正式输出反推首个字形的起点，不把编辑框左上角当作文字像素。
+                // 中文字体本身有少量留白，允许半个字号的字面边距，但不允许向左上方偏移。
+                Image output;
+                Check(editor.Render(output) == S_OK, "文字提交后无法生成输出");
+                LONG left = output.width(), top = output.height();
+                for (LONG y = 0; y < output.height(); ++y) {
+                    const auto* row = output.pixels().data() + static_cast<std::size_t>(y) * output.width();
+                    for (LONG x = 0; x < output.width(); ++x) {
+                        if (row[x] == paper) continue;
+                        left = std::min(left, x);
+                        top = std::min(top, y);
+                    }
+                }
+                const LONG dx = left + editor.selection_.left - point.x;
+                const LONG dy = top + editor.selection_.top - point.y;
+                Check(left < output.width() && top < output.height() && dx >= 0 && dy >= 0 &&
+                      dx <= editor.style_.textSize / 2 && dy <= editor.style_.textSize / 2,
+                      "输出字形与点击位置不符");
+                editor.Command(Shortcut::Undo);
+                Check(editor.history_.empty(), "文字未作为单独一步撤销");
+            };
+            for (const UINT dpi : {96u, 120u, 144u, 192u}) {
+                if (!document) {
+                    // 复用体验评估的三个点击位置。小选区的两个点原先都会被挤到左上角。
+                    editor.selection_ = {260, 215, 440, 305};
+                    editor.LayoutPanel();
+                    checkAt(dpi, {380, 265}, dpi == 144 ? L"05-小选区输入.png" : nullptr,
+                            dpi == 144 ? L"05-小选区提交.png" : nullptr);
+                    checkAt(dpi, {315, 242}, nullptr, nullptr);
+                    editor.selection_ = anchor;
+                    editor.LayoutPanel();
+                    checkAt(dpi, {570, 355}, nullptr, nullptr);
+                } else {
+                    editor.dpi_ = dpi;
+                    editor.LayoutEditor();
+                    editor.viewport_.ZoomAt(1.25, {editor.viewport_.canvas.left, editor.viewport_.canvas.top});
+                    editor.viewport_.scrollX = editor.viewport_.scrollY = 10000;
+                    editor.viewport_.Clamp();
+                    editor.UpdateScrollbars();
+                    const auto click = editor.viewport_.ToImage({editor.viewport_.canvas.right - 85,
+                                                                  editor.viewport_.canvas.bottom - 60});
+                    checkAt(dpi, click, dpi == 144 ? L"05-长图缩放输入.png" : nullptr,
+                            dpi == 144 ? L"05-长图缩放提交.png" : nullptr);
+                }
+            }
+        }
+    }
+
     // Open 和 Resume 会尝试激活编辑窗口，在独立桌面运行这组用例，避免抢占用户焦点。
     // 创建失败时直接报错。测试线程退出后再关闭桌面，始终不切换用户的输入桌面。
     static void TestRecoveryOnPrivateDesktop(HINSTANCE instance) {
@@ -667,6 +783,7 @@ struct PaintTestAccess {
             try {
                 Check(SetThreadDesktop(desktop.get()) != FALSE, "无法绑定恢复测试桌面");
                 TestInterruptedSelection(instance);
+                TestTextAnchor(instance);
             } catch (...) { failure = std::current_exception(); }
         });
         thread.join();
