@@ -217,6 +217,8 @@ void SelectionOverlay::Close() noexcept {
     selectionCursorDpi_ = 0;
     textEdit_ = nullptr;
     textFont_.reset();
+    textDpi_ = 0;
+    textPanel_ = textBadge_ = textGuide_ = {};
     frame_ = nullptr;
     dark_ = {};
     history_.Clear();
@@ -482,17 +484,6 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
             return 0;
         }
         break;
-    case WM_CTLCOLOREDIT:
-        if (textEdit_ && reinterpret_cast<HWND>(lparam) == textEdit_) {
-            // 让白色及亮色标注在输入时仍然可读，草稿最终只导出文字本身。
-            const auto color = draft_.color;
-            const bool light = GetRValue(color) * 299 + GetGValue(color) * 587 + GetBValue(color) * 114 >= 155000;
-            const auto dc = reinterpret_cast<HDC>(wparam);
-            SetTextColor(dc, color);
-            SetBkColor(dc, light ? RGB(0, 0, 0) : RGB(255, 255, 255));
-            return reinterpret_cast<LRESULT>(GetStockObject(light ? BLACK_BRUSH : WHITE_BRUSH));
-        }
-        break;
     case WM_ENTERMENULOOP: menuActive_ = true; break;
     case WM_EXITMENULOOP: menuActive_ = false; break;
     case WM_ACTIVATE:
@@ -547,6 +538,10 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         if (!busy_ && !pending_ && drag_ == Drag::None) {
             const auto point = MessagePoint();
             const POINT client = editorMode_ ? ClientCursor() : POINT{point.x - frame_->bounds.left, point.y - frame_->bounds.top};
+            if (textEdit_ && PtInRect(&textPanel_, client)) {
+                SetFocus(textEdit_);
+                return 0;
+            }
             if (cropping_) {
                 const auto hit = HitCropGrip(client);
                 if (hit.edge != Drag::None) {
@@ -966,6 +961,10 @@ void SelectionOverlay::SetSelectionCursor(POINT point) noexcept {
 }
 
 void SelectionOverlay::SetCanvasCursor(POINT point) noexcept {
+    if (textEdit_ && PtInRect(&textPanel_, ClientCursor())) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return;
+    }
     if (editorMode_) {
         const auto client = ClientCursor();
         if (cropping_ && !busy_) {
@@ -1259,52 +1258,12 @@ void SelectionOverlay::AbortDrag() noexcept {
     RefreshCursor();
 }
 
-void SelectionOverlay::LayoutText() noexcept {
-    if (!textEdit_ || composingText_) return;
-    RECT work = viewport_.canvas;
-    if (!editorMode_) {
-        MONITORINFO screen{};
-        screen.cbSize = sizeof(screen);
-        RECT bounds = frame_->bounds;
-        if (GetMonitorInfoW(MonitorFromPoint(draft_.first, MONITOR_DEFAULTTONEAREST), &screen))
-            IntersectRect(&bounds, &frame_->bounds, &screen.rcWork);
-        if (IsRectEmpty(&bounds)) bounds = frame_->bounds;
-        work = ToClient(bounds);
-    }
-    if (IsRectEmpty(&work)) return;
-    const LONG gap = Dip(10, dpi_);
-    const LONG w = std::min<LONG>(Dip(300, dpi_), work.right - work.left);
-    const LONG h = std::min<LONG>(std::max(Dip(84, dpi_), draft_.textSize + Dip(22, dpi_)), work.bottom - work.top);
-    const RECT text = ToClient({draft_.first.x, draft_.first.y, draft_.clip.right, draft_.clip.bottom});
-    const RECT selected = ToClient(selection_);
-    RECT best{};
-    int lowest = INT_MAX;
-    const auto consider = [&](LONG x, LONG y) {
-        x = std::clamp(x, work.left, work.right - w);
-        y = std::clamp(y, work.top, work.bottom - h);
-        const RECT box{x, y, x + w, y + h};
-        RECT hit{};
-        int score = toolbar_.Overlaps(box) ? 10 : 0;
-        if (IntersectRect(&hit, &box, &text)) score += 4;
-        if (IntersectRect(&hit, &box, &selected)) ++score;
-        if (PtInRect(&box, {text.left, text.top})) score += 20;
-        if (score < lowest) { lowest = score; best = box; }
-    };
-    consider(text.left, text.top - h - gap);
-    consider(text.left, selected.bottom + gap);
-    consider(selected.right + gap, text.top);
-    consider(selected.left - w - gap, text.top);
-    consider(text.left, text.top + gap + draft_.textSize);
-    consider(work.left, work.top);
-    consider(work.right - w, work.bottom - h);
-    SetWindowPos(textEdit_, HWND_TOP, best.left, best.top, w, h, SWP_NOACTIVATE);
-}
-
 void SelectionOverlay::PreviewText() noexcept {
     wchar_t text[kTextLimit + 1]{};
     GetWindowTextW(textEdit_, text, static_cast<int>(std::size(text)));
     try { draft_.text = text; }
     catch (...) { draft_.text.clear(); }
+    LayoutText();
     RepaintSelection(selection_, false);
 }
 
@@ -1326,8 +1285,8 @@ void SelectionOverlay::BeginText(POINT point, const Annotation* original) noexce
         if (found != kToolbarColors.end()) style_.color = static_cast<std::size_t>(found - kToolbarColors.begin());
         style_.textSize = original->textSize;
     } else draft_ = MakeMark(point);
-    textFont_.reset(CreateAnnotationFont(std::max(draft_.textSize, Dip(14, dpi_))));
-    textEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+    // 文字输入框采用系统文字颜色和字号。实际标注颜色和大小只在蓝色角标内预览。
+    textEdit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP |
                                 ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL,
                                 0, 0, 1, 1,
                                 window_, nullptr, nullptr, nullptr);
@@ -1338,29 +1297,22 @@ void SelectionOverlay::BeginText(POINT point, const Annotation* original) noexce
         return;
     }
     composingText_ = false;
-    if (textFont_) SendMessageW(textEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(textFont_.get()), TRUE);
     SendMessageW(textEdit_, EM_SETLIMITTEXT, kTextLimit, 0);
     if (original) {
         SetWindowTextW(textEdit_, original->text.c_str());
         SendMessageW(textEdit_, EM_SETSEL, 0, -1);
     }
-    SetWindowPos(textEdit_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    Status(L"Ctrl+Enter 提交文字，Esc 取消文字");
-    LayoutText();
+    // 提示放在输入面板内，长图顶部不会因新增提示行而向下推走刚点击的落点。
+    Status(nullptr);
     SetFocus(textEdit_);
+    RepaintSelection(selection_, false);
+    UpdateWindow(window_);
 }
 
 void SelectionOverlay::UpdateTextStyle() noexcept {
     if (!textEdit_) return;
     draft_.color = kToolbarColors[style_.color];
-    if (style_.textSize != draft_.textSize) {
-        if (const HFONT font = CreateAnnotationFont(std::max(style_.textSize, Dip(14, dpi_)))) {
-            SendMessageW(textEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
-            textFont_.reset(font);
-            draft_.textSize = style_.textSize;
-        }
-    }
-    InvalidateRect(textEdit_, nullptr, TRUE);
+    draft_.textSize = style_.textSize;
     LayoutText();
     RepaintSelection(selection_, false);
 }
@@ -1400,8 +1352,11 @@ bool SelectionOverlay::FinishText(bool commit) noexcept {
     }
     if (draft_.id) selectedId_ = 0;
     objectPreview_.clear();
+    InvalidateTextPanel();
     DestroyWindow(std::exchange(textEdit_, nullptr));
     textFont_.reset();
+    textDpi_ = 0;
+    textPanel_ = textBadge_ = textGuide_ = {};
     draft_ = {};
     composingText_ = false;
     paletteOpen_ = false;
@@ -1415,6 +1370,12 @@ bool SelectionOverlay::FinishText(bool commit) noexcept {
 LRESULT CALLBACK SelectionOverlay::TextProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
                                            UINT_PTR id, DWORD_PTR data) noexcept {
     auto& self = *reinterpret_cast<SelectionOverlay*>(data);
+    if (message == WM_SETTEXT) {
+        // 多行 EDIT 由程序填入旧文字时可能不发 EN_CHANGE，仍需同步原位预览。
+        const auto result = DefSubclassProc(window, message, wparam, lparam);
+        if (result && self.textEdit_ == window) self.PreviewText();
+        return result;
+    }
     if (message == WM_IME_STARTCOMPOSITION) self.composingText_ = true;
     if (message == WM_IME_ENDCOMPOSITION) {
         self.composingText_ = false;
@@ -1522,6 +1483,11 @@ void SelectionOverlay::PaintDraft(HDC dc) const noexcept {
         }
     }
     if (editorMode_) {
+        // 直接缩放 GDI 字体会改变字距、换行和字形。先用原图排版再缩放预览块，使编辑与提交一致。
+        if (draft_.tool == EditTool::Text && !draft_.id && history_.Preview(*frame_, draft_, objectPreview_) == S_OK) {
+            for (const auto& patch : objectPreview_) DrawDocumentImage(dc, patch.image, patch.bounds);
+            return;
+        }
         const int saved = SaveDC(dc);
         const auto origin = viewport_.Origin();
         SetGraphicsMode(dc, GM_ADVANCED);
@@ -1593,6 +1559,7 @@ void SelectionOverlay::PaintSelection(HDC dc) const noexcept {
         }
     }
     toolbar_.Paint(dc);
+    PaintTextGuide(dc);
     PaintLens(dc);
 }
 

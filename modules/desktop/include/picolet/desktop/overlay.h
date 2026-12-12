@@ -161,11 +161,19 @@ private:
     bool ObjectMenu(POINT point) noexcept;
     // 对象选中时显示对应工具参数，画布仍处于选择模式，避免拖动时创建新标注。
     EditTool VisibleTool() const noexcept;
-    // 按实际显示器工作区或长图画布安放输入框，尽量避开落点、选区和工具栏。
+    // 按成品的物理像素排版后，换算为普通截图或长图画布坐标。输入面板优先避开实际落点、
+    // 首行和工具栏。输入法组词时只更新预览范围，不移动原生编辑框及候选窗口。
     void LayoutText() noexcept;
+    // 在画布上标出真实文字起点或排版边界，再绘制独立输入面板的标题。仅用于窗口重绘，
+    // 不改草稿内容、图层像素、撤销历史或输出。编辑结束后连同面板一起清除。
+    void PaintTextGuide(HDC dc) const noexcept;
+    // 输入面板和文字起点提示可能伸出截图选区。移动、提交及取消前后均须刷新这些区域。
+    void InvalidateTextPanel() const noexcept;
     // 从原生编辑控件同步文字草稿并刷新落点预览。组合输入期间不允许提交或销毁输入框。
     void PreviewText() noexcept;
+    // commit 决定提交还是放弃。组合输入未结束或提交失败时保留原生编辑器和定位提示。
     bool FinishText(bool commit) noexcept;
+    // 字号和颜色只影响画布与最终成品，参数更新后同步重新测量定位角标。
     void UpdateTextStyle() noexcept;
 
     // 等待框选或拖动创建选区时，用桌面物理坐标 point 查找鼠标所在显示器。
@@ -253,6 +261,8 @@ private:
     std::uint64_t selectedId_ = 0;  // 只保存稳定编号，撤销重做或切换工具时取消选择。
     mutable std::vector<DesktopFrame> objectPreview_;
     FontHandle textFont_;
+    UINT textDpi_ = 0;
+    RECT textPanel_{}, textBadge_{}, textGuide_{};  // 均为客户区坐标，仅编辑文字时有效。
     UniqueHandle<HCURSOR, DestroyCursor> crosshair_;
     UniqueHandle<HCURSOR, DestroyCursor> selectionCursor_;
     HMONITOR selectionCursorMonitor_ = nullptr;

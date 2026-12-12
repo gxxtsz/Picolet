@@ -2,6 +2,7 @@
 add_library(picolet_desktop STATIC
     "src/overlay.cpp"
     "src/object_edit.cpp"
+    "src/text_guide.cpp"
     "src/long_editor.cpp"
     "src/long_capture.cpp"
     "src/gif_recording.cpp"

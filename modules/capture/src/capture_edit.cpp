@@ -74,19 +74,33 @@ bool ReserveEntry(std::vector<T>& entries, std::size_t index) noexcept {
     }
 }
 
-// 与成品使用完全相同的字体和换行宽度。即使文字位于数万行长图的开头，也只为实际排版区域分配像素。
-RECT TextBounds(const Annotation& mark) noexcept {
-    if (mark.text.empty()) return {};
+// 定位提示和成品共用排版规则。只在界面定位时测量空草稿的首字，历史中的空文字仍然没有笔画。
+RECT TextBounds(const Annotation& mark, bool locate = false) noexcept {
+    if (mark.text.empty() && !locate) return {};
     RECT rect{mark.first.x, mark.first.y, mark.clip.right, mark.clip.bottom};
-    const MemoryDc dc(CreateCompatibleDC(nullptr));
-    const FontHandle font(CreateAnnotationFont(mark.textSize));
-    if (!dc || !font) return rect;
-    const auto old = SelectObject(dc.get(), font.get());
-    if (!old || old == HGDI_ERROR) return rect;
+    if (IsRectEmpty(&rect) || IsRectEmpty(&mark.clip)) return {};
+    // 必须先用从落点到右边界的完整宽度排版，再按 clip 裁剪，否则移动到左边界外会改变换行。
     RECT measured = rect;
-    if (DrawTextW(dc.get(), mark.text.c_str(), static_cast<int>(mark.text.size()), &measured, kTextFlags | DT_CALCRECT))
+    const int size = std::clamp(mark.textSize, 1, 256);
+    bool valid = false;
+    const MemoryDc dc(CreateCompatibleDC(nullptr));
+    const FontHandle font(CreateAnnotationFont(size));
+    if (dc && font && mark.text.size() <= static_cast<std::size_t>(INT_MAX)) {
+        const auto old = SelectObject(dc.get(), font.get());
+        if (old && old != HGDI_ERROR) {
+            const auto* text = mark.text.empty() ? L"中" : mark.text.c_str();
+            const int count = mark.text.empty() ? 1 : static_cast<int>(mark.text.size());
+            valid = DrawTextW(dc.get(), text, count, &measured, kTextFlags | DT_CALCRECT) != 0;
+            SelectObject(dc.get(), old);
+        }
+    }
+    if (valid && (!locate || !IsRectEmpty(&measured))) {
         rect = measured;
-    SelectObject(dc.get(), old);
+    } else if (locate) {
+        // 测量失败时只提示约一个字的位置。历史重绘仍保留完整候选范围，避免漏掉后续笔画。
+        rect.right = ShiftEdge(rect.left, size, rect.left, rect.right);
+        rect.bottom = ShiftEdge(rect.top, size, rect.top, rect.bottom);
+    }
     IntersectRect(&rect, &rect, &mark.clip);
     return rect;
 }
@@ -402,6 +416,10 @@ HFONT CreateAnnotationFont(int pixelSize) noexcept {
                        DEFAULT_PITCH, L"Microsoft YaHei UI");
 }
 
+RECT AnnotationTextBounds(const Annotation& mark) noexcept {
+    return TextBounds(mark, true);
+}
+
 void DrawAnnotationDraft(HDC dc, const Annotation& mark, POINT origin) noexcept {
     DrawMark(dc, mark, origin);
 }
@@ -528,6 +546,19 @@ HRESULT AnnotationHistory::Commit(const DesktopFrame& frame, Annotation&& mark) 
 
 HRESULT AnnotationHistory::Preview(const DesktopFrame& frame, const Annotation& replacement,
                                    std::vector<DesktopFrame>& patches) const noexcept {
+    if (!replacement.id && replacement.tool == EditTool::Text) {
+        const auto valid = ValidateMark(frame, replacement);
+        if (valid != S_OK) return valid;
+        try {
+            // 只复制原有图层的共享指针。按实际提交的分块规则排版，不产生编号或修改重做分支。
+            auto layers = marks_;
+            layers.push_back(std::make_shared<const Annotation>(replacement));
+            std::vector<DesktopFrame> changes;
+            const auto status = BuildChanges(frame, layers, 0, nullptr, changes);
+            if (SUCCEEDED(status)) patches.swap(changes);
+            return status;
+        } catch (...) { return E_OUTOFMEMORY; }
+    }
     const auto* old = Find(replacement.id);
     if (!old) return E_INVALIDARG;
     if (old->tool == EditTool::Pixels) return E_ACCESSDENIED;

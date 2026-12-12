@@ -592,6 +592,7 @@ void SelectionOverlay::PaintEditor(HDC dc) noexcept {
     }
     if (oldFont) SelectObject(dc, oldFont);
     toolbar_.Paint(dc);
+    PaintTextGuide(dc);
     PaintLens(dc);
 }
 

@@ -57,6 +57,12 @@ struct Annotation {
     int number = 0;
 };
 
+// 返回文字草稿在原图上的排版外框，使用与成品相同的字号、换行宽度和裁剪范围。
+// 坐标是与 first、clip 一致的半开物理像素范围，允许负坐标，未应用视口滚动、缩放或 DPI 转换。
+// 外框包含字体自身的留白。空文字用一个“中”字标示首行起点，无法测量时按一个字号估算宽高，
+// 完全落在 clip 外则返回空矩形。起点提示仅供界面定位，不参与标注提交、命中检测或导出。
+RECT AnnotationTextBounds(const Annotation& mark) noexcept;
+
 // 在已有像素之上绘制尚未提交的标注；origin 为设备上下文 (0, 0) 对应的桌面坐标。
 // 马赛克通常使用像素预览，无法生成预览时可用本函数画出虚线边界。
 void DrawAnnotationDraft(HDC dc, const Annotation& mark, POINT origin) noexcept;
@@ -82,6 +88,7 @@ public:
     const Annotation* HitTest(POINT point, int tolerance) const noexcept;
 
     // 拖动或改字时在原层级临时替换 replacement.id。只输出受影响区域，包含擦去旧笔画的底图块。
+    // 编号为零的文字代表首次输入，在最上层试排，按提交时的原图字号换行，供长图按当前缩放显示。
     // 调用方先绘制 patches() 再覆盖这些预览块。空文字临时隐藏原文字，成功才替换输出，不修改历史。
     HRESULT Preview(const DesktopFrame& frame, const Annotation& replacement, std::vector<DesktopFrame>& patches) const noexcept;
 

@@ -5,6 +5,7 @@
 #include <picolet/desktop/export.h>
 #include <picolet/desktop/gif_clipboard.h>
 #include <picolet/desktop/hotkeys.h>
+#include <picolet/desktop/image_view.h>
 #include "hdr_color.h"
 #include "magnifier.h"
 #include "pin_shadow.h"
@@ -946,6 +947,81 @@ void TestRedact() {
     }
 }
 
+void TestAnnotationTextBounds() {
+    DesktopFrame frame;
+    frame.bounds = {-320, -160, -60, 64};
+    Check(frame.image.Resize(260, 224) == S_OK, "无法分配文字定位测试底图");
+    Annotation mark;
+    mark.tool = EditTool::Text;
+    mark.first = mark.last = {-300, -150};
+    mark.clip = frame.bounds;
+    const RECT anchor = AnnotationTextBounds(mark);
+    Check(anchor.left == mark.first.x && anchor.top == mark.first.y &&
+          anchor.right > anchor.left && anchor.bottom > anchor.top, "空文字未标出负坐标下的首行起点");
+    AnnotationHistory history;
+    Check(history.Commit(frame, Annotation(mark)) == S_FALSE && history.empty() && !history.can_undo() &&
+          history.patches().empty() && !history.HitTest(mark.first, 2), "空文字起点被当作正式标注");
+    mark.text = L"中";
+    const RECT first = AnnotationTextBounds(mark);
+    Check(EqualRect(&anchor, &first), "空文字起点与真实中文字的排版大小不符");
+    mark.text = L"中\r\n中";
+    const RECT two = AnnotationTextBounds(mark);
+    Check(two.left == first.left && two.top == first.top && two.bottom > first.bottom,
+          "手动换行后未从原起点向下扩展");
+    mark.clip.right = mark.first.x + 2 * (first.right - first.left);
+    mark.text = L"中 中 中 中";
+    const RECT wrapped = AnnotationTextBounds(mark);
+    std::vector<DesktopFrame> preview;
+    Check(history.Preview(frame, mark, preview) == S_OK && !preview.empty() && !mark.id &&
+          history.empty() && !history.can_undo(), "试排新文字不应提交历史或分配标注编号");
+    Annotation stored = mark;
+    Check(wrapped.bottom > first.bottom && wrapped.right <= mark.clip.right &&
+          history.Commit(frame, std::move(stored)) == S_OK, "窄选区文字未按成品行宽自动折行");
+    const auto committed = history.Bounds(stored.id);
+    Check(EqualRect(&committed, &wrapped), "文字定位外框与提交后的排版不符");
+    Check(preview.size() == history.patches().size(), "换行预览与成品分块数量不同");
+    for (std::size_t i = 0; i < preview.size(); ++i) {
+        const auto& patch = history.patches()[i];
+        Check(EqualRect(&preview[i].bounds, &patch.bounds) &&
+              std::ranges::equal(preview[i].image.pixels(), patch.image.pixels()), "换行预览与成品像素不符");
+    }
+    mark.clip.left = mark.first.x + 3;
+    mark.clip.top = mark.first.y + 2;
+    const RECT partial = AnnotationTextBounds(mark);
+    Check(partial.left == mark.clip.left && partial.top == mark.clip.top &&
+          partial.right == wrapped.right && partial.bottom == wrapped.bottom, "左上角被裁剪改变了原有文字的排版");
+    mark.clip.left = frame.bounds.left;
+    mark.clip.top = frame.bounds.top;
+
+    // 将相同文字平移到裁剪后长图的正文深处。接口只返回原图范围，视口单独应用缩放和滚动。
+    OffsetRect(&mark.clip, 600, 50200);
+    mark.first = mark.last = {300, 50050};
+    RECT expected = wrapped;
+    OffsetRect(&expected, 600, 50200);
+    ImageViewport view;
+    view.canvas = {10, 30, 410, 330};
+    view.image = {1200, 12000};
+    view.sourceOrigin = {200, 50000};
+    view.scrollX = 8;
+    view.scrollY = 12;
+    for (const double zoom : {0.5, 2.0}) {
+        view.zoom = zoom;
+        const auto original = AnnotationTextBounds(mark);
+        const auto shown = view.ToClient(original);
+        Check(EqualRect(&original, &expected) && shown.left == 2 + static_cast<LONG>(100 * zoom) &&
+              shown.top == 18 + static_cast<LONG>(50 * zoom), "长图文字范围已提前缩放或错误扣除了裁剪原点");
+    }
+
+    mark.clip = {300, 50050, 302, 50053};
+    const RECT clipped = AnnotationTextBounds(mark);
+    mark.text.clear();
+    const RECT tiny = AnnotationTextBounds(mark);
+    Check(EqualRect(&clipped, &mark.clip) && EqualRect(&tiny, &mark.clip), "极小选区的定位提示越界或消失");
+    mark.first.x = mark.clip.right;
+    const RECT outside = AnnotationTextBounds(mark);
+    Check(IsRectEmpty(&outside), "右侧半开边界外不应再有文字定位提示");
+}
+
 void TestTextNearBottom() {
     DesktopFrame frame;
     frame.bounds = {-200, -110, 0, 10};
@@ -1757,6 +1833,7 @@ int main() {
         TestNumberAnnotations();
         TestHighlighter();
         TestRedact();
+        TestAnnotationTextBounds();
         TestTextNearBottom();
         TestShapeAnnotations();
         TestShortcuts();

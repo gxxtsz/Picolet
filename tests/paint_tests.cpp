@@ -729,6 +729,89 @@ struct PaintTestAccess {
         checkRestored();
     }
 
+    // 只检查原图文字外框对应的客户区，不把工具栏图标、编辑框自身的光标当成画布提示。
+    // 空草稿要求落点旁有连续竖线，输入后逐角检查蓝色标记与白色描边，并检查真实输入框
+    // 的窗口矩形。传入已结束的草稿时，在同一区域确认蓝色定位提示已消失。
+    static void CheckTextMarker(SelectionOverlay& editor, const Annotation& mark, bool editing,
+                                const wchar_t* evidence = nullptr) {
+        constexpr std::uint32_t blue = 0x001d5bdbu, white = 0x00ffffffu;
+        RECT client{}, floating{};
+        Check(GetClientRect(editor.window_, &client) && bool(editor.textEdit_) == editing, "文字编辑状态异常");
+        if (editing) {
+            Check(GetWindowRect(editor.textEdit_, &floating), "无法定位文字输入框");
+            MapWindowPoints(nullptr, editor.window_, reinterpret_cast<POINT*>(&floating), 2);
+        }
+        Surface screen(client.right, client.bottom);
+        if (editor.editorMode_) editor.PaintEditor(screen.dc());
+        else editor.PaintSelection(screen.dc());
+        Check(GdiFlush() != FALSE, "文字提示绘制未完成");
+        if (evidence) screen.SaveEvidence(editor.window_, evidence);
+        const auto rect = editor.ToClient(AnnotationTextBounds(mark));
+        const auto allowed = editor.editorMode_ ? editor.viewport_.canvas : client;
+        if (editing) {
+            RECT overlap{}, protectedText = rect;
+            InflateRect(&protectedText, Dip(4, editor.dpi_), Dip(4, editor.dpi_));
+            Check(EqualRect(&rect, &editor.textGuide_) && !IsRectEmpty(&editor.textPanel_) &&
+                  !IntersectRect(&overlap, &protectedText, &editor.textPanel_) &&
+                  IntersectRect(&overlap, &editor.textPanel_, &floating) && EqualRect(&overlap, &floating),
+                  "浮窗标题或输入框遮住了文字外框，或落点没有随缩放更新");
+            // 这几组模拟画面在落点旁都留有足够空间。无字时应有提示牌，输入后只保留角标。
+            if (mark.text.empty()) {
+                const auto& badge = editor.textBadge_;
+                Check(!IsRectEmpty(&badge) && IntersectRect(&overlap, &badge, &allowed) && EqualRect(&badge, &overlap) &&
+                      !IntersectRect(&overlap, &badge, &editor.textPanel_), "空草稿的文字起点提示牌缺失或被浮窗遮住");
+                int ink = 0, caption = 0;
+                for (LONG y = badge.top; y < badge.bottom; ++y) {
+                    for (LONG x = badge.left; x < badge.right; ++x) {
+                        const auto pixel = screen.Pixel(x, y);
+                        if (pixel == blue) ++ink;
+                        if (pixel == white) ++caption;
+                    }
+                }
+                Check(ink > 100 && caption > 8, "文字起点提示牌没有显示蓝底白字");
+            } else Check(IsRectEmpty(&editor.textBadge_), "输入后仍保留空白文字提示牌");
+        } else {
+            Check(IsRectEmpty(&editor.textGuide_) && IsRectEmpty(&editor.textBadge_) && IsRectEmpty(&editor.textPanel_),
+                  "结束文字编辑后仍保留提示区域");
+        }
+        const LONG margin = Dip(9, editor.dpi_);
+        RECT sample = rect;
+        InflateRect(&sample, margin, margin);
+        Check(!IsRectEmpty(&rect) && IntersectRect(&sample, &sample, &allowed), "文字落点不在可见画布内");
+        int line = 0;
+        for (LONG x = sample.left; x < sample.right; ++x) {
+            int run = 0;
+            for (LONG y = sample.top; y < sample.bottom; ++y) {
+                if (screen.Pixel(x, y) != blue) { run = 0; continue; }
+                Check(editing, "提交或取消后仍有文字定位提示");
+                Check(!PtInRect(&floating, {x, y}), "文字浮窗遮住了画布上的定位提示");
+                if (std::abs(x - rect.left) <= Dip(4, editor.dpi_)) line = std::max(line, ++run);
+            }
+        }
+        if (!editing) return;
+        const auto corner = [&](LONG x, LONG y) {
+            RECT area{x - margin, y - margin, x + margin + 1, y + margin + 1};
+            if (!IntersectRect(&area, &area, &sample)) return;
+            int ink = 0, border = 0;
+            for (LONG row = area.top; row < area.bottom; ++row) {
+                for (LONG column = area.left; column < area.right; ++column) {
+                    const auto pixel = screen.Pixel(column, row);
+                    if (pixel == blue) ++ink;
+                    if (pixel == white) ++border;
+                }
+            }
+            Check(ink >= 3 && border >= 3, "文字定位提示缺少蓝色标记或白色描边");
+        };
+        corner(rect.left, rect.top);
+        if (mark.text.empty()) {
+            Check(line >= 8, "输入前未在点击位置显示连续的蓝色竖线");
+        } else {
+            corner(rect.right, rect.top);
+            corner(rect.left, rect.bottom);
+            corner(rect.right, rect.bottom);
+        }
+    }
+
     // 在与恢复测试相同的隔离桌面核对文字落点。DPI 只作为布局输入，无需改变系统缩放，
     // 输入法候选状态只在测试对象内模拟，不切换用户输入法，也不向系统注入按键。
     static void TestTextAnchor(HINSTANCE instance) {
@@ -763,7 +846,7 @@ struct PaintTestAccess {
             };
             const auto checkAt = [&](UINT dpi, POINT point, const wchar_t* draftFile, const wchar_t* outputFile) {
                 editor.dpi_ = dpi;
-                editor.BeginText(point);
+                editor.BeginDrag(point);
                 const HWND edit = editor.textEdit_;
                 Check(edit && editor.draft_.first.x == point.x && editor.draft_.first.y == point.y,
                       "文字输入框避让时挪动了标注落点");
@@ -776,10 +859,46 @@ struct PaintTestAccess {
                 const RECT allowed = document ? editor.viewport_.canvas : client;
                 Check(IntersectRect(&visible, &allowed, &box) && EqualRect(&box, &visible),
                       "输入框超出了可见画布");
+                const bool isSmall = !document && editor.selection_.right - editor.selection_.left == 180;
+                const bool sample = dpi == 144 && (!isSmall || point.x == 380);
+                if (sample && isSmall)
+                    Check(editor.textPanel_.left <= point.x && editor.textPanel_.right >= point.x &&
+                          editor.textPanel_.top > 0 && !editor.toolbar_.Overlaps(editor.textPanel_),
+                          "尺寸标签把输入面板推到了屏幕角落");
+                CheckTextMarker(editor, editor.draft_, true, !sample ? nullptr : document ? L"27-长图文字起点.png" :
+                                isSmall ? L"27-小选区文字起点.png" : L"27-普通文字起点.png");
+                if (sample) {
+                    // 候选尚未选定，EDIT 里没有任何已上屏文字。这时同样需要看见落点。
+                    editor.composingText_ = true;
+                    CheckTextMarker(editor, editor.draft_, true);
+                    editor.composingText_ = false;
+                    Image empty;
+                    Check(editor.Render(empty) == S_OK && std::ranges::all_of(empty.pixels(),
+                          [=](auto pixel) { return pixel == paper; }), "空白草稿的定位竖线混入输出");
+                }
                 // 多行 EDIT 对 WM_SETTEXT 不保证发送 EN_CHANGE，使用实际编辑操作触发预览。
                 SendMessageW(edit, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"注意"));
                 Check(editor.draft_.text == L"注意" && editor.draft_.first.x == point.x &&
                       editor.draft_.first.y == point.y, "输入后预览文字或落点发生变化");
+                CheckTextMarker(editor, editor.draft_, true, !sample ? nullptr : document ? L"27-长图缩放输入.png" :
+                                isSmall ? L"27-小选区输入.png" : L"27-普通输入.png");
+                if (sample && !isSmall) {
+                    // 经由真实轨道控件改变字号。角标须跟着字形外框变化，原图落点保持不变。
+                    const auto slider = editor.toolbar_.controls_[static_cast<std::size_t>(ToolbarButton::Size)];
+                    const int previous = editor.draft_.textSize;
+                    const auto initial = AnnotationTextBounds(editor.draft_);
+                    const auto adjust = [&](int size) {
+                        SendMessageW(slider, TBM_SETPOS, TRUE, size);
+                        SendMessageW(editor.window_, WM_HSCROLL, TB_THUMBTRACK, reinterpret_cast<LPARAM>(slider));
+                        Check(editor.draft_.textSize == size && editor.draft_.first.x == point.x &&
+                              editor.draft_.first.y == point.y, "调整字号改变了文字落点或未更新字号");
+                    };
+                    adjust(previous + 6);
+                    const auto enlarged = AnnotationTextBounds(editor.draft_);
+                    Check(!EqualRect(&initial, &enlarged), "调整字号后外框没有变化");
+                    CheckTextMarker(editor, editor.draft_, true, document ? L"27-长图调大字号.png" : L"27-普通调大字号.png");
+                    adjust(previous);
+                }
                 snapshot(draftFile);
                 // 组合输入未结束时，Esc 和 Ctrl+Enter 均不能让截图工具提前取消或提交草稿。
                 editor.composingText_ = true;
@@ -790,11 +909,30 @@ struct PaintTestAccess {
                 SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
                 Check(editor.textEdit_ == edit && IsWindow(edit) && editor.history_.empty() && !editor.pending_,
                       "组合输入尚未结束时提交或丢弃了草稿");
+                if (sample) CheckTextMarker(editor, editor.draft_, true);
+                const auto committed = editor.draft_;
+                // 长图按原图字号排版后再随画布缩放。比较字框内每个屏幕像素，
+                // 防止编辑过程中按缩放字号另行排版，导致提交后字距或换行发生变化。
+                const auto textPixels = [&]() {
+                    std::vector<std::uint32_t> pixels;
+                    Surface surface(client.right, client.bottom);
+                    editor.PaintEditor(surface.dc());
+                    Check(GdiFlush() != FALSE, "读取长图文字像素失败");
+                    RECT area{}, bounds = editor.ToClient(AnnotationTextBounds(committed));
+                    Check(IntersectRect(&area, &bounds, &editor.viewport_.canvas), "文字落点超出长图视窗");
+                    for (LONG y = area.top; y < area.bottom; ++y)
+                        for (LONG x = area.left; x < area.right; ++x) pixels.push_back(surface.Pixel(x, y));
+                    return pixels;
+                };
+                const auto preview = document ? textPixels() : std::vector<std::uint32_t>{};
                 editor.composingText_ = false;
                 SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
                 state[VK_CONTROL] = 0;
                 SetKeyboardState(state);
                 Check(!editor.textEdit_ && editor.HasAnnotations(), "候选确认后 Ctrl+Enter 未能提交");
+                if (document) Check(preview == textPixels(), "长图输入时的文字预览与提交后不一致");
+                CheckTextMarker(editor, committed, false, !sample ? nullptr : document ? L"27-长图提交.png" :
+                                isSmall ? L"27-小选区提交.png" : L"27-普通提交.png");
                 snapshot(outputFile);
 
                 // 从正式输出反推首个字形的起点，不把编辑框左上角当作文字像素。
@@ -802,10 +940,12 @@ struct PaintTestAccess {
                 Image output;
                 Check(editor.Render(output) == S_OK, "文字提交后无法生成输出");
                 LONG left = output.width(), top = output.height();
+                POINT ink{};
                 for (LONG y = 0; y < output.height(); ++y) {
                     const auto* row = output.pixels().data() + static_cast<std::size_t>(y) * output.width();
                     for (LONG x = 0; x < output.width(); ++x) {
                         if (row[x] == paper) continue;
+                        if (!ink.x) ink = {x + editor.selection_.left, y + editor.selection_.top};
                         left = std::min(left, x);
                         top = std::min(top, y);
                     }
@@ -815,8 +955,36 @@ struct PaintTestAccess {
                 Check(left < output.width() && top < output.height() && dx >= 0 && dy >= 0 &&
                       dx <= editor.style_.textSize / 2 && dy <= editor.style_.textSize / 2,
                       "输出字形与点击位置不符");
+                if (sample) {
+                    // 单独用底层文字渲染器合成一份无界面的参考，逐像素排除竖线、白边和角标。
+                    AnnotationHistory plain;
+                    Image expected;
+                    Check(plain.Commit(frame, Annotation(committed)) == S_OK &&
+                          plain.Render(frame, editor.selection_, expected) == S_OK &&
+                          std::ranges::equal(output.pixels(), expected.pixels()), "文字定位提示被写入最终图片");
+                    Check(editor.EditTextAt(ink) && editor.draft_.text == committed.text,
+                          "双击已提交文字未恢复原有内容");
+                    CheckTextMarker(editor, editor.draft_, true, document ? L"27-长图双击改字.png" : nullptr);
+                    SendMessageW(editor.textEdit_, EM_SETSEL, 0, -1);
+                    SendMessageW(editor.textEdit_, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"改"));
+                    Check(editor.draft_.text == L"改", "双击改字后没有同步草稿");
+                    CheckTextMarker(editor, editor.draft_, true);
+                    SendMessageW(editor.textEdit_, WM_KEYDOWN, VK_ESCAPE, 0);
+                    CheckTextMarker(editor, committed, false);
+                    Check(editor.Render(output) == S_OK && std::ranges::equal(output.pixels(), expected.pixels()),
+                          "取消改字改变了此前的标注");
+                    editor.PressButton(ToolbarButton::Text);
+                }
                 editor.Command(Shortcut::Undo);
                 Check(editor.history_.empty(), "文字未作为单独一步撤销");
+                if (sample) {
+                    editor.BeginDrag(point);
+                    Check(editor.textEdit_ != nullptr, "无法再次输入文字");
+                    SendMessageW(editor.textEdit_, WM_KEYDOWN, VK_ESCAPE, 0);
+                    CheckTextMarker(editor, committed, false, isSmall ? L"27-小选区取消.png" : nullptr);
+                    Check(editor.history_.empty() && editor.Render(output) == S_OK && std::ranges::all_of(output.pixels(),
+                          [=](auto pixel) { return pixel == paper; }), "空草稿取消后仍残留标注或定位提示");
+                }
             };
             for (const UINT dpi : {96u, 120u, 144u, 192u}) {
                 if (!document) {
