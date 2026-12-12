@@ -125,7 +125,7 @@ void SelectionOverlay::EndObject(bool commit) noexcept {
     if (GetCapture() == window_) ReleaseCapture();
     const auto* original = history_.Find(selectedId_);
     bool changed = false;
-    objectPreview_ = {};
+    objectPreview_.clear();
     if (commit && original && draft_.id == selectedId_ &&
         (!Same(original->first, draft_.first) || !Same(original->last, draft_.last))) {
         const auto label = operation == Drag::Object ? L"移动标注" : L"调整端点";
@@ -140,13 +140,13 @@ void SelectionOverlay::EndObject(bool commit) noexcept {
 
 // 拖动和改字期间按原图层顺序替换，不把草稿再次画在成品最上层。每次只在实际绘制时
 // 生成一次预览，鼠标移动不产生历史记录。临时图像不参与输出，也不进入已提交的缩略图。
-const DesktopFrame& SelectionOverlay::ObjectPatch() const noexcept {
+std::span<const DesktopFrame> SelectionOverlay::ObjectPatches() const noexcept {
     const auto* original = draft_.id ? history_.Find(draft_.id) : nullptr;
     if (!original || (!textEdit_ && Same(original->first, draft_.first) && Same(original->last, draft_.last)))
-        return history_.patch();
-    objectPreview_ = {};
+        return {};
+    objectPreview_.clear();
     if (history_.Preview(*frame_, draft_, objectPreview_) == S_OK) return objectPreview_;
-    return history_.patch();
+    return {};
 }
 
 void SelectionOverlay::PaintObject(HDC dc) const noexcept {

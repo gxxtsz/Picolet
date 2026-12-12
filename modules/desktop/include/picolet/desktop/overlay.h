@@ -112,7 +112,9 @@ private:
     bool ObjectDragging() const noexcept { return drag_ == Drag::Object || drag_ == Drag::First || drag_ == Drag::Last; }
     // 绘制选中轮廓与抓手。预览仅临时替换当前层，在所有上层遮挡之前合成，绝不写入历史。
     void PaintObject(HDC dc) const noexcept;
-    const DesktopFrame& ObjectPatch() const noexcept;
+    // 按已提交分块叠绘后，再覆盖拖动或修改文字影响的分块。未变化的分块不在预览时复制。
+    // 返回的视图只在下一次预览请求或结束编辑之前有效。
+    std::span<const DesktopFrame> ObjectPatches() const noexcept;
     // 操作已选对象。置顶为 true，置底为 false。每次成功修改都单独进入撤销时间线。
     void RemoveObject() noexcept;
     void ReorderObject(bool front) noexcept;
@@ -206,7 +208,7 @@ private:
     AnnotationHistory history_;
     Annotation draft_;
     std::uint64_t selectedId_ = 0;  // 只保存稳定编号，撤销重做或切换工具时取消选择。
-    mutable DesktopFrame objectPreview_;
+    mutable std::vector<DesktopFrame> objectPreview_;
     FontHandle textFont_;
     UniqueHandle<HCURSOR, DestroyCursor> crosshair_;
     UniqueHandle<HCURSOR, DestroyCursor> selectionCursor_;

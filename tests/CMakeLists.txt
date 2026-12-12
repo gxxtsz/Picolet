@@ -9,6 +9,12 @@ target_include_directories(picolet_image_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/modules/desktop/src" "${PROJECT_SOURCE_DIR}/modules/capture/src")
 add_test(NAME picolet.image COMMAND picolet_image_tests)
 
+# 随测试目标一起构建，手动运行。长图标注基准需要较多内存，且计时容易受并行任务影响，
+# 因此不加入常规 CTest。新旧版本可使用同一份源文件和相同工具链比较操作耗时。
+add_executable(picolet_annotation_benchmark annotation_benchmark.cpp)
+picolet_configure_target(picolet_annotation_benchmark)
+target_link_libraries(picolet_annotation_benchmark PRIVATE Picolet::capture)
+
 add_executable(picolet_scroll_tests scroll_tests.cpp)
 picolet_configure_target(picolet_scroll_tests)
 target_link_libraries(picolet_scroll_tests PRIVATE

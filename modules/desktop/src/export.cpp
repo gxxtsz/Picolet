@@ -1,18 +1,104 @@
 #include <picolet/desktop/export.h>
 
-#include <picolet/capture/png_export.h>
 #include <picolet/win32.h>
 
 #include <commctrl.h>
 #include <objbase.h>
 #include <shobjidl.h>
 
+#include <atomic>
 #include <cstring>
 #include <cwchar>
 #include <iterator>
+#include <thread>
 
 namespace picolet {
 namespace {
+
+// 文件选择器、覆盖确认和编码进度均会嵌套分派窗口消息。用线程内的计数区分进入这些窗口
+// 前后的会话，锁屏后即便文件已提交，也不能再自动把内容写入剪贴板。
+thread_local std::uint64_t exportGeneration = 0;
+
+struct PngJob {
+    enum class Phase { Encoding, Cancelling, Committing };
+    const wchar_t* path;
+    const Image& image;
+    bool replaceExisting;
+    PngProgress observer;
+    PngJob* previous;
+    std::atomic<Phase> phase{Phase::Encoding};
+    std::atomic<UINT> rows{0};
+    std::atomic<bool> done{false};
+    HRESULT result = E_PENDING;
+    std::thread worker{};
+
+    // 取消和最终提交竞争同一个状态。即使点击发生在最后一行与文件移动之间，
+    // 只要取消先成功，编码器就会放弃其临时文件，绝不会替换目标。
+    void Cancel() noexcept {
+        auto expected = Phase::Encoding;
+        phase.compare_exchange_strong(expected, Phase::Cancelling);
+    }
+
+    static bool Progress(void* context, UINT written, bool committing) noexcept {
+        auto& job = *static_cast<PngJob*>(context);
+        job.rows = written;
+        if (!job.observer.Continue(written, committing)) return false;
+        if (!committing) return job.phase == Phase::Encoding;
+        auto expected = Phase::Encoding;
+        return job.phase.compare_exchange_strong(expected, Phase::Committing);
+    }
+
+    // WIC 对象从创建到释放均在工作线程完成，只借用原图只读像素。窗口代码不在此线程执行。
+    void Encode() noexcept {
+        result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (SUCCEEDED(result)) {
+            result = SavePngFile(path, image, replaceExisting, {this, Progress});
+            CoUninitialize();
+        }
+        done = true;
+    }
+
+    static HRESULT CALLBACK Callback(HWND dialog, UINT notification, WPARAM, LPARAM, LONG_PTR data) noexcept {
+        auto& job = *reinterpret_cast<PngJob*>(data);
+        switch (notification) {
+        case TDN_CREATED:
+            // 先确认进度窗口已创建，再开始写入。创建线程失败时仍由定时回调关闭窗口。
+            try { job.worker = std::thread(&PngJob::Encode, &job); }
+            catch (...) { job.result = E_OUTOFMEMORY; job.done = true; }
+            break;
+        case TDN_BUTTON_CLICKED:
+            if (job.done) return S_OK;
+            job.Cancel();
+            // 取消、Esc 和关闭按钮走相同路径，等 WIC 关闭流、清理文件后才允许窗口退出。
+            return S_FALSE;
+        case TDN_TIMER: {
+            if (job.done) {
+                SendMessageW(dialog, TDM_ENABLE_BUTTON, IDCANCEL, TRUE);
+                SendMessageW(dialog, TDM_CLICK_BUTTON, IDCANCEL, 0);
+                break;
+            }
+            const auto phase = job.phase.load();
+            const auto written = job.rows.load();
+            const auto percent = static_cast<UINT>(100ull * written / job.image.height());
+            wchar_t progress[96]{};
+            std::swprintf(progress, std::size(progress), L"已编码 %u%%（%u / %d 行）", percent, written, job.image.height());
+            const auto* label = phase == Phase::Cancelling ? L"正在取消保存并清理临时文件…" :
+                                phase == Phase::Committing ? L"编码已完成，正在写入目标文件…" : progress;
+            SendMessageW(dialog, TDM_SET_PROGRESS_BAR_POS, percent, 0);
+            SendMessageW(dialog, TDM_UPDATE_ELEMENT_TEXT, TDE_CONTENT, reinterpret_cast<LPARAM>(label));
+            if (phase != Phase::Encoding) SendMessageW(dialog, TDM_ENABLE_BUTTON, IDCANCEL, FALSE);
+            break;
+        }
+        case TDN_DESTROYED:
+            job.Cancel();
+            break;
+        }
+        return S_OK;
+    }
+};
+
+// 进度窗口可能嵌套另一张贴图的输出，锁屏时按调用顺序向前遍历，所有任务均需失效。
+thread_local PngJob* activeJob = nullptr;
 
 bool AskRetryCopy(HWND owner) noexcept {
     const TASKDIALOG_BUTTON actions[]{{IDRETRY, L"重试复制"}, {IDCANCEL, L"仅保留文件"}};
@@ -35,6 +121,39 @@ bool AskRetryCopy(HWND owner) noexcept {
 }
 
 }  // namespace
+
+void CancelPngExport() noexcept {
+    ++exportGeneration;
+    for (auto* job = activeJob; job; job = job->previous) job->Cancel();
+}
+
+HRESULT detail::SavePngWithProgress(HWND owner, const wchar_t* path, const Image& image, bool replaceExisting,
+                                    PngProgress observer) noexcept {
+    if (!path || !*path || image.empty()) return E_INVALIDARG;
+    const auto generation = exportGeneration;
+    PngJob job{path, image, replaceExisting, observer, activeJob};
+    const TASKDIALOG_BUTTON cancel{IDCANCEL, L"取消保存"};
+    TASKDIALOGCONFIG dialog{};
+    dialog.cbSize = sizeof(dialog);
+    dialog.hwndParent = owner;
+    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW |
+                     TDF_SHOW_PROGRESS_BAR | TDF_CALLBACK_TIMER;
+    dialog.pszWindowTitle = L"Picolet · 保存 PNG";
+    dialog.pszMainInstruction = L"正在保存 PNG 图片";
+    dialog.pszContent = L"正在准备编码，取消后不会替换原文件。";
+    dialog.cButtons = 1;
+    dialog.pButtons = &cancel;
+    dialog.pfCallback = PngJob::Callback;
+    dialog.lpCallbackData = reinterpret_cast<LONG_PTR>(&job);
+    activeJob = &job;
+    const auto shown = TaskDialogIndirect(&dialog, nullptr, nullptr, nullptr);
+    activeJob = job.previous;
+    // 所有者关闭或系统强制结束模态循环时也必须收回线程，避免借用的路径和像素失效。
+    if (!job.done) job.Cancel();
+    if (job.worker.joinable()) job.worker.join();
+    if (generation != exportGeneration || (owner && !IsWindow(owner))) return S_FALSE;
+    return FAILED(shown) ? shown : job.result;
+}
 
 HRESULT CopyImageToClipboard(HWND owner, const Image& image) noexcept {
     if (!owner || image.empty()) {
@@ -78,6 +197,7 @@ HRESULT CopyImageToClipboard(HWND owner, const Image& image) noexcept {
 }
 
 HRESULT SavePngWithDialog(HWND owner, const Image& image) noexcept {
+    const auto generation = exportGeneration;
     ComPtr<IFileSaveDialog> dialog;
     HRESULT status = CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
                                       IID_PPV_ARGS(dialog.put()));
@@ -110,6 +230,7 @@ HRESULT SavePngWithDialog(HWND owner, const Image& image) noexcept {
 
     for (;;) {
         status = dialog->Show(owner);
+        if (generation != exportGeneration || (owner && !IsWindow(owner))) return S_FALSE;
         if (status == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return S_FALSE;
         if (FAILED(status)) return status;
 
@@ -131,19 +252,24 @@ HRESULT SavePngWithDialog(HWND owner, const Image& image) noexcept {
             return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
         } else if (MessageBoxW(owner, L"同名文件已存在。要替换它吗？", L"确认覆盖",
                                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+            if (generation != exportGeneration || (owner && !IsWindow(owner))) return S_FALSE;
             continue;
         }
+        if (generation != exportGeneration || (owner && !IsWindow(owner))) return S_FALSE;
         // 桌面层负责取得覆盖授权，再交给 capture 完成编码和文件提交。
         // 选择路径时文件不存在，则编码期间新出现的同名文件也会由写入接口保护。
+        if (image.byte_size() >= 8u * 1024u * 1024u || image.height() >= 4096)
+            return detail::SavePngWithProgress(owner, path.get(), image, exists);
         return SavePngFile(path.get(), image, exists);
     }
 }
 
 HRESULT CopyAfterSave(HWND owner, const Image& image) noexcept {
     if (!owner || image.empty()) return E_INVALIDARG;
+    const auto generation = exportGeneration;
     return detail::RunCopyAfterSave(image,
         [owner](const Image& source) noexcept { return CopyImageToClipboard(owner, source); },
-        [owner]() noexcept { return AskRetryCopy(owner); });
+        [owner, generation]() noexcept { return AskRetryCopy(owner) && generation == exportGeneration && IsWindow(owner); });
 }
 
 HRESULT SaveAndCopy(HWND owner, const Image& image) noexcept {

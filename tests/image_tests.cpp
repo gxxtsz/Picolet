@@ -219,11 +219,12 @@ void TestAnnotations() {
     // 先打码后裁剪。第一次撤销只能恢复范围，不能让原来的敏感像素重新出现。
     const RECT cropped{-4, -2, 2, 2};
     RECT selection = cropped;
-    const auto* patch = history.patch().image.pixels().data();
+    Check(history.patches().size() == 1, "小图不应分配多个合成块");
+    const auto* patch = history.patches().front().image.pixels().data();
     Check(history.CommitCrop(frame.bounds, cropped) == S_OK && lstrcmpW(history.UndoLabel(), L"裁剪") == 0 &&
           history.Undo(frame) == E_POINTER && history.Undo(frame, &selection) == S_OK &&
           EqualRect(&selection, &frame.bounds) && lstrcmpW(history.UndoLabel(), L"马赛克") == 0 &&
-          lstrcmpW(history.RedoLabel(), L"裁剪") == 0 && history.patch().image.pixels().data() == patch &&
+          lstrcmpW(history.RedoLabel(), L"裁剪") == 0 && history.patches().front().image.pixels().data() == patch &&
           history.Render(frame, selection, composed) == S_OK && composed.pixels()[0] == average,
           "撤销裁剪未恢复完整范围或误撤了马赛克");
     Check(history.CommitCrop(selection, selection) == S_FALSE && history.CommitCrop(selection, {}) == E_INVALIDARG &&
@@ -275,7 +276,7 @@ void TestReselectHistory() {
     Check(history.Render(frame, frame.bounds, original) == S_OK &&
           history.Reselect(frame.bounds, {}) == E_INVALIDARG && !history.empty() &&
           history.Reselect(frame.bounds, second) == S_OK && history.empty() &&
-          history.GifMasks(second, masks) == S_OK && masks.empty() && history.patch().image.empty(),
+          history.GifMasks(second, masks) == S_OK && masks.empty() && history.patches().empty(),
           "取消或完成重选后，标注及录制遮挡状态错误");
     add(second, {5, 5}, {9, 8});
     Image middle;
@@ -338,11 +339,15 @@ void TestAnnotationObjects() {
 
     Annotation changed = *history.Find(box.id);
     changed.first.x += 2; changed.last.x += 2; changed.color = RGB(0, 255, 0);
-    DesktopFrame draft;
-    const auto* original = history.patch().image.pixels().data();
-    Check(history.Preview(frame, changed, draft) == S_OK && original == history.patch().image.pixels().data() &&
+    std::vector<DesktopFrame> draft;
+    const auto* original = history.patches().front().image.pixels().data();
+    Check(history.Preview(frame, changed, draft) == S_OK && original == history.patches().front().image.pixels().data() &&
           history.Find(box.id)->color == RGB(255, 0, 0) && history.Replace(frame, std::move(changed), L"修改样式") == S_OK &&
-          std::ranges::equal(draft.image.pixels(), history.patch().image.pixels()) &&
+          draft.size() == 1 && history.PixelAt(frame, {-24, 0}) == 0xff000000u,
+          "移动预览没有清除旧位置或提前改变原图");
+    Image committed;
+    Check(history.Render(frame, draft.front().bounds, committed) == S_OK &&
+          std::ranges::equal(draft.front().image.pixels(), committed.pixels()) &&
           !lstrcmpW(history.UndoLabel(), L"修改样式") && history.Undo(frame) == S_OK &&
           history.Find(box.id)->first.x == -24 && history.Find(box.id)->color == RGB(255, 0, 0),
           "改动预览改变原图、未按原层级合成或撤销没有恢复原对象");
@@ -396,9 +401,10 @@ void TestAnnotationInk() {
         if (tool == EditTool::Text) {
             Annotation hidden = *history.Find(mark.id);
             hidden.text.clear();
-            DesktopFrame preview;
-            Check(history.Preview(frame, hidden, preview) == S_OK && preview.image.empty() &&
-                  !history.patch().image.empty(), "改字时未隐藏旧文字或丢失了原始图层");
+            std::vector<DesktopFrame> preview;
+            Check(history.Preview(frame, hidden, preview) == S_OK && preview.size() == 1 &&
+                  std::ranges::all_of(preview.front().image.pixels(), [](auto pixel) { return pixel == 0xff000000u; }) &&
+                  !history.patches().empty(), "改字时未隐藏旧文字或丢失了原始图层");
         }
     }
 }
@@ -502,6 +508,117 @@ void TestMosaicDraft() {
     Check(history.Commit(frame, std::move(mosaic)) == S_OK && !history.can_redo() &&
           history.Render(frame, area, after) == S_OK && std::ranges::equal(preview.pixels(), after.pixels()),
           "马赛克预览与提交后的边缘块像素不一致");
+}
+
+void TestSparsePatches() {
+    DesktopFrame frame;
+    frame.bounds = {-80, -31, 80, 19969};
+    Check(frame.image.Resize(160, 20000) == S_OK, "创建稀疏分块测试底图失败");
+    AnnotationHistory history;
+    Annotation text;
+    text.tool = EditTool::Text; text.first = {-65, -20}; text.clip = frame.bounds;
+    text.text = L"短文字"; text.textSize = 16;
+    Check(history.Commit(frame, std::move(text)) == S_OK && history.patches().size() == 1 &&
+          history.patches()[0].image.height() < 64 && history.patches()[0].image.width() < 100,
+          "短文字按长图剩余高度分配了合成像素");
+    const auto* top = history.patches()[0].image.pixels().data();
+    Annotation box;
+    box.tool = EditTool::Rectangle; box.filled = true; box.color = RGB(255, 0, 0);
+    box.clip = frame.bounds; box.first = {-46, 19820}; box.last = {9, 19871};
+    Check(history.Commit(frame, std::move(box)) == S_OK && history.patches().size() == 2 &&
+          history.patches()[0].image.pixels().data() == top && history.patches()[1].image.height() == 52,
+          "远距新增修改了顶部像素，或为中间空白分配了画面");
+    const auto* bottom = history.patches()[1].image.pixels().data();
+    Annotation moved = *history.Find(box.id);
+    moved.first.y -= 12000; moved.last.y -= 12000;
+    std::vector<DesktopFrame> preview;
+    Check(history.Preview(frame, moved, preview) == S_OK && preview.size() == 2 &&
+          preview[0].image.pixels()[0] == 0xffff0000u && preview[1].image.pixels()[0] == 0xff000000u &&
+          history.patches()[1].image.pixels().data() == bottom, "跨区域预览未清理旧位置或改动了已提交像素");
+    DesktopFrame invalid;
+    invalid.bounds = frame.bounds;
+    Check(FAILED(history.Replace(invalid, Annotation(moved), L"移动标注")) &&
+          FAILED(history.Preview(invalid, moved, preview)) && preview.size() == 2 &&
+          history.patches()[1].image.pixels().data() == bottom && history.Find(box.id)->first.y == 19820 &&
+          history.PixelAt(frame, {-45, 19821}) == 0xffff0000u, "重建失败后丢失旧块或原始预览");
+    Check(history.Replace(frame, std::move(moved), L"移动标注") == S_OK && history.patches().size() == 2 &&
+          history.PixelAt(frame, {-45, 7821}) == 0xffff0000u && history.PixelAt(frame, {-45, 19821}) == 0xff000000u &&
+          history.PixelAt(frame, {-81, -31}) == 0 && history.PixelAt(frame, {0, 19969}) == 0 &&
+          history.PixelAt(invalid, {0, 0}) == 0 && history.Undo(frame) == S_OK && history.Redo(frame) == S_OK &&
+          history.Remove(frame, box.id) == S_OK && history.patches().size() == 1 &&
+          history.patches()[0].image.pixels().data() == top, "跨块移动、撤销、重做或删除重建了无关块");
+
+    // 首帧的一笔被拆分到固定头、正文和固定尾，三部分之间没有需要覆盖的像素。
+    DesktopFrame source;
+    source.bounds = {-80, -31, 80, 49};
+    AnnotationHistory original, mapped;
+    Annotation stripe;
+    stripe.tool = EditTool::Rectangle; stripe.filled = true; stripe.clip = source.bounds;
+    stripe.first = {-67, -30}; stripe.last = {-51, 47}; stripe.color = RGB(255, 0, 0);
+    DesktopFrame target;
+    target.bounds = {0, 0, 160, 20000};
+    target.image = std::move(frame.image);
+    Check(source.image.Resize(160, 80) == S_OK && original.Commit(source, std::move(stripe)) == S_OK &&
+          original.MapToLongImage(source, source.bounds, {10, 10, 9800, 80, 20000}, target, mapped) == S_OK &&
+          mapped.patches().size() == 3 && mapped.PixelAt(target, {20, 2}) == 0xffff0000u &&
+          mapped.PixelAt(target, {20, 9810}) == 0xffff0000u && mapped.PixelAt(target, {20, 19997}) == 0xffff0000u &&
+          mapped.PixelAt(target, {20, 9000}) == 0xff000000u && !mapped.HitTest({20, 9000}, 3),
+          "跨段迁移合成了长图空白区或固定区域定位错误");
+}
+
+void TestTiledMosaic() {
+    DesktopFrame frame;
+    frame.bounds = {-340, -301, 195, 228};
+    Check(frame.image.Resize(535, 529) == S_OK, "创建跨块马赛克底图失败");
+    for (std::size_t i = 0; i < frame.image.pixels().size(); ++i)
+        frame.image.pixels()[i] = 0xff000000u | ((static_cast<std::uint32_t>(i) * 71947u) & 0xffffffu);
+    AnnotationHistory history;
+    Annotation box;
+    box.tool = EditTool::Rectangle; box.filled = true; box.clip = frame.bounds;
+    box.first = {-94, -51}; box.last = {-89, -49}; box.color = RGB(255, 0, 0);
+    Check(history.Commit(frame, std::move(box)) == S_OK, "创建跨块打码下方的对象失败");
+    // 两笔马赛克原点不同，12 像素的取样块在横纵方向都跨过 256 像素边界。
+    constexpr RECT masks[]{{-335, -294, 182, 218}, {-339, -298, 193, 226}};
+    for (const auto& area : masks) {
+        Annotation mosaic;
+        mosaic.tool = EditTool::Mosaic; mosaic.clip = frame.bounds;
+        mosaic.first = {area.left, area.top}; mosaic.last = {area.right - 1, area.bottom - 1};
+        Check(history.Commit(frame, std::move(mosaic)) == S_OK, "创建跨块打码失败");
+    }
+    const auto verify = [&] {
+        // 对照组在整块未拆分的画面上按笔画顺序调用原始马赛克运算，逐像素检查所有接缝。
+        AnnotationHistory base, empty;
+        DesktopFrame expected;
+        expected.bounds = frame.bounds;
+        Check(base.Commit(frame, Annotation(*history.Find(box.id))) == S_OK &&
+              base.Render(frame, frame.bounds, expected.image) == S_OK, "创建打码对照图失败");
+        for (const auto& area : masks) {
+            Image mosaic;
+            Check(empty.RenderMosaicDraft(expected, area, mosaic) == S_OK, "计算完整打码对照图失败");
+            for (int y = 0; y < mosaic.height(); ++y) {
+                const auto offset = static_cast<std::size_t>(area.top - frame.bounds.top + y) * frame.image.width() +
+                                    area.left - frame.bounds.left;
+                std::copy_n(mosaic.pixels().begin() + static_cast<std::size_t>(y) * mosaic.width(), mosaic.width(),
+                            expected.image.pixels().begin() + offset);
+            }
+        }
+        Image actual;
+        Check(history.Render(frame, frame.bounds, actual) == S_OK &&
+              std::ranges::equal(actual.pixels(), expected.image.pixels()), "跨块马赛克出现接缝或上层未随底色更新");
+        for (LONG y = -56; y < -28; ++y) for (LONG x = -95; x < -72; ++x) {
+            const auto offset = static_cast<std::size_t>(y - frame.bounds.top) * frame.image.width() + x - frame.bounds.left;
+            Check(history.PixelAt(frame, {x, y}) == actual.pixels()[offset], "缩略图采样和合成图的接缝像素不同");
+        }
+    };
+    verify();
+    const auto* distantPatch = history.patches().back().image.pixels().data();
+    Annotation changed = *history.Find(box.id);
+    changed.color = RGB(0, 255, 0);
+    Check(history.Replace(frame, std::move(changed), L"修改颜色") == S_OK &&
+          history.patches().back().image.pixels().data() == distantPatch, "局部改色重建了远处的马赛克块");
+    verify();
+    Check(history.Undo(frame) == S_OK, "跨块改色无法撤销");
+    verify();
 }
 
 void TestTextNearBottom() {
@@ -943,6 +1060,8 @@ int main() {
         TestObjectMigration();
         TestReselectHistory();
         TestMosaicDraft();
+        TestSparsePatches();
+        TestTiledMosaic();
         TestTextNearBottom();
         TestShapeAnnotations();
         TestShortcuts();

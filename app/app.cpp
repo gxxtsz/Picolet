@@ -291,6 +291,7 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
         return 0;
     case WM_DESTROY:
         operation_ = Operation::Exiting;
+        CancelPngExport();
         if (sessionNotifications_) WTSUnRegisterSessionNotification(window_);
         DiscardInterrupted();
         trayRetry_.Stop();
@@ -592,6 +593,7 @@ void App::HandleSessionChange(WPARAM event) noexcept {
     default:
         return;
     }
+    CancelPngExport();
     DiscardInterrupted();
     if (operation_ == Operation::Selecting || operation_ == Operation::EditingLong || operation_ == Operation::Output) {
         // 原生对话框有自己的消息循环，不能在嵌套回调中销毁仍在使用的编辑器。

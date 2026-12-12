@@ -342,6 +342,40 @@ struct PaintTestAccess {
         editor.dpi_ = 144; editor.LayoutEditor();
         PaintDirty(editor.window_, screen, editor.paintBuffer_, [&](HDC dc) { editor.PaintEditor(dc); });
         editor.PaintEditor(reference.dc()); screen.Equals(reference, "DPI 布局变化后的缓冲画面错误");
+
+        // 在图末端添加跨越多个分块边界的遮挡。图首已有另一笔，两端之间的区域必须仍然使用原图。
+        Annotation block;
+        block.tool = EditTool::Rectangle;
+        block.clip = frame.bounds;
+        block.first = {190, 5550};
+        block.last = {590, 5760};
+        block.filled = true;
+        block.color = RGB(15, 23, 42);
+        Check(editor.history_.Commit(frame, std::move(block)) == S_OK, "无法提交跨块遮挡");
+        editor.viewport_.zoom = 1;
+        editor.viewport_.scrollX = 0;
+        editor.viewport_.scrollY = 5450;
+        editor.viewport_.Clamp();
+        editor.RepaintSelection(editor.selection_);
+        editor.PaintEditor(screen.dc());
+        screen.SaveEvidence(editor.window_, L"13-长图跨块遮挡.png");
+        Image output;
+        Check(editor.Render(output) == S_OK, "分块合成导出失败");
+        for (LONG y = 5552; y < 5759; ++y) for (LONG x = 192; x < 589; ++x) {
+            const auto at = editor.viewport_.ToClient({x, y, x + 1, y + 1});
+            Check(PtInRect(&editor.viewport_.canvas, {at.left, at.top}) &&
+                  screen.Pixel(at.left, at.top) == 0x0f172au &&
+                  output.pixels()[static_cast<std::size_t>(y) * output.width() + x] == 0xff0f172au,
+                  "跨分块时画布和实际导出之间出现缝隙");
+        }
+        const auto& thumb = editor.overviewImage_;
+        Check(!thumb.empty(), "分块长图缺少缩略图");
+        for (int y = 0; y < thumb.height(); ++y) for (int x = 0; x < thumb.width(); ++x) {
+            const auto row = static_cast<std::size_t>(y) * output.height() / thumb.height();
+            const auto col = static_cast<std::size_t>(x) * output.width() / thumb.width();
+            Check(thumb.pixels()[static_cast<std::size_t>(y) * thumb.width() + x] ==
+                  output.pixels()[row * output.width() + col], "分块长图缩略图取样与导出不一致");
+        }
         editor.Close();
     }
 

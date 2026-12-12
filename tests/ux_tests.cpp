@@ -3,6 +3,7 @@
 #include <picolet/capture/capture_edit.h>
 #include <picolet/capture/gif.h>
 #include <picolet/capture/png_export.h>
+#include <picolet/desktop/export.h>
 #include <picolet/desktop/gif_recording.h>
 #include <picolet/desktop/long_capture.h>
 #include <picolet/desktop/pins.h>
@@ -16,9 +17,13 @@
 #include <gdiplus.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -715,6 +720,120 @@ struct LongCaptureTestAccess {
 }  // namespace picolet
 
 namespace {
+// 在实际 WIC 编码线程写到四分之一时暂时等待。UI 线程必须仍能分派定时器和取消动作，
+// 否则超时结束且断言失败。测试由事件控制快慢，不要求特定磁盘吞吐量或假定编码耗时。
+struct ExportProbe {
+    enum class Action { Cancel, Close, EndSession };
+    static constexpr UINT_PTR timer = 0x504e;
+    Action action{};
+    KernelHandle resume{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    std::atomic<ULONGLONG> paused{0};
+    DWORD worker = 0;
+    bool acted = false;
+    Image evidence;
+    std::exception_ptr failure;
+
+    static bool Progress(void* data, UINT rows, bool) noexcept {
+        auto& self = *static_cast<ExportProbe*>(data);
+        if (rows < 1024 || self.paused) return true;
+        self.worker = GetCurrentThreadId();
+        self.paused = GetTickCount64();
+        return WaitForSingleObject(self.resume.get(), 5000) == WAIT_OBJECT_0;
+    }
+
+    static LRESULT CALLBACK OwnerProc(HWND owner, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) noexcept {
+        if (msg != WM_TIMER || wp != timer) return DefSubclassProc(owner, msg, wp, lp);
+        auto& self = *reinterpret_cast<ExportProbe*>(data);
+        const auto paused = self.paused.load();
+        if (!paused || self.acted || GetTickCount64() - paused < 350) return 0;
+        const HWND dialog = FindWindowW(L"#32770", L"Picolet · 保存 PNG");
+        if (!dialog || !IsWindowVisible(dialog) || GetWindowThreadProcessId(dialog, nullptr) != GetCurrentThreadId())
+            return 0;
+        self.acted = true;
+        try {
+            Check(self.worker != GetCurrentThreadId(), "PNG 编码阻塞了界面线程");
+            if (self.action == Action::Cancel) {
+                self.evidence = PrintClient(dialog, true);
+                SendMessageW(dialog, TDM_CLICK_BUTTON, IDCANCEL, 0);
+            } else if (self.action == Action::Close) SendMessageW(dialog, WM_CLOSE, 0, 0);
+            else CancelPngExport();  // 复用应用处理锁屏和注销的取消入口，不改变桌面会话。
+        } catch (...) {
+            self.failure = std::current_exception();
+            CancelPngExport();
+        }
+        SetEvent(self.resume.get());
+        return 0;
+    }
+};
+
+void TestPngProgress(HWND owner, const fs::path& temporary) {
+    const auto directory = temporary / L"进度";
+    Check(fs::create_directory(directory), "无法创建导出测试目录");
+    const auto target = directory / L"已有图片.png";
+    const auto initial = MakeFrame({0, 0, 12, 8}, 0xffcc2233u);
+    Check(SavePngFile(target.c_str(), initial.image, false) == S_OK, "无法准备待覆盖文件");
+    const auto read = [&] {
+        std::ifstream in(target, std::ios::binary);
+        Check(in.good(), "原文件丢失");
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    const auto original = read();
+    const auto unchanged = [&] {
+        Check(!original.empty() && read() == original, "取消或拒绝覆盖后原文件被改写");
+        for (const auto& file : fs::directory_iterator(directory))
+            Check(file.path() == target, "目录内残留编码临时文件");
+    };
+    auto source = MakeFrame({0, 0, 512, 4096}, 0xff000000u);
+    for (std::size_t i = 0; i < source.image.pixels().size(); ++i)
+        source.image.pixels()[i] |= static_cast<std::uint32_t>(i);
+    for (const auto action : {ExportProbe::Action::Cancel, ExportProbe::Action::Close, ExportProbe::Action::EndSession}) {
+        ExportProbe probe;
+        probe.action = action;
+        Check(probe.resume && SetWindowSubclass(owner, ExportProbe::OwnerProc, 1, reinterpret_cast<DWORD_PTR>(&probe)),
+              "无法安装进度观察器");
+        const auto timer = SetTimer(owner, ExportProbe::timer, 30, nullptr);
+        bool copied = false;
+        const auto result = timer ? detail::RunSaveAndCopy(source.image, [&](const Image& image) noexcept {
+            return detail::SavePngWithProgress(owner, target.c_str(), image, true, {&probe, ExportProbe::Progress});
+        }, [&](const Image&) noexcept { copied = true; return S_OK; }) : E_FAIL;
+        KillTimer(owner, ExportProbe::timer);
+        RemoveWindowSubclass(owner, ExportProbe::OwnerProc, 1);
+        if (probe.failure) std::rethrow_exception(probe.failure);
+        Check(probe.acted && result == S_FALSE && !copied, "取消、关窗或锁屏后仍保存或复制");
+        unchanged();
+        if (!probe.evidence.empty()) SaveEvidence(L"13-长图-后台保存进度.png", probe.evidence);
+    }
+    // 最后一批已经写入并关闭编码流，此时撤销提交也必须安全。随后拒绝未授权的覆盖，再成功重试。
+    bool reached = false;
+    const auto cancelCommit = [](void* context, UINT, bool committing) noexcept {
+        if (committing) *static_cast<bool*>(context) = true;
+        return !committing;
+    };
+    Check(SavePngFile(target.c_str(), source.image, true, {&reached, cancelCommit}) == S_FALSE && reached,
+          "文件提交前取消未生效");
+    unchanged();
+    Check(FAILED(detail::SavePngWithProgress(owner, target.c_str(), source.image, false)), "未经授权覆盖了目标文件");
+    unchanged();
+    Check(detail::SavePngWithProgress(owner, target.c_str(), source.image, true) == S_OK, "后台保存重试失败");
+    {
+        Gdiplus::Bitmap decoded(target.c_str());
+        Gdiplus::BitmapData data{};
+        const Gdiplus::Rect area(0, 0, source.image.width(), source.image.height());
+        Check(decoded.GetWidth() == static_cast<UINT>(area.Width) && decoded.GetHeight() == static_cast<UINT>(area.Height) &&
+              decoded.LockBits(&area, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &data) == Gdiplus::Ok,
+              "导出图片尺寸错误或无法解码");
+        bool same = true;
+        for (int y = 0; y < area.Height; ++y) {
+            const auto* row = static_cast<const BYTE*>(data.Scan0) + static_cast<std::ptrdiff_t>(y) * data.Stride;
+            const auto* pixels = reinterpret_cast<const std::uint32_t*>(row);
+            same = same && std::equal(pixels, pixels + area.Width, source.image.pixels().data() + y * area.Width);
+        }
+        decoded.UnlockBits(&data);
+        Check(same, "后台分批编码后的像素与原图不同");
+    }
+    Check(fs::remove(target) && fs::remove(directory), "成功保存后有临时文件残留");
+}
+
 void RunWindowTests(const fs::path& temporary) {
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
@@ -729,6 +848,7 @@ void RunWindowTests(const fs::path& temporary) {
     TestCaptureGuide(owner.get());
     TestSettingsLayout(instance, owner.get());
     LongCaptureTestAccess::Test(instance, owner.get());
+    TestPngProgress(owner.get(), temporary);
 }
 
 // 在新线程创建任何窗口或 COM 对象之前绑定桌面。所有窗口和 COM 资源均在本线程内销毁，

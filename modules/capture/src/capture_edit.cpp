@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 namespace picolet {
 namespace {
@@ -16,6 +17,8 @@ namespace {
 using PenHandle = UniqueHandle<HPEN, DeleteObject>;
 
 constexpr int kMosaicBlock = 12;
+constexpr LONG kTile = 256;
+constexpr UINT kTextFlags = DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX;
 constexpr std::uint32_t kOpaque = 0xff000000u;
 
 LONG ShiftEdge(LONG start, LONG delta, LONG low, LONG high) noexcept {
@@ -57,6 +60,23 @@ bool ReserveEntry(std::vector<T>& entries, std::size_t index) noexcept {
     }
 }
 
+// 与成品使用完全相同的字体和换行宽度。即使文字位于数万行长图的开头，也只为实际排版区域分配像素。
+RECT TextBounds(const Annotation& mark) noexcept {
+    if (mark.text.empty()) return {};
+    RECT rect{mark.first.x, mark.first.y, mark.clip.right, mark.clip.bottom};
+    const MemoryDc dc(CreateCompatibleDC(nullptr));
+    const FontHandle font(CreateAnnotationFont(mark.textSize));
+    if (!dc || !font) return rect;
+    const auto old = SelectObject(dc.get(), font.get());
+    if (!old || old == HGDI_ERROR) return rect;
+    RECT measured = rect;
+    if (DrawTextW(dc.get(), mark.text.c_str(), static_cast<int>(mark.text.size()), &measured, kTextFlags | DT_CALCRECT))
+        rect = measured;
+    SelectObject(dc.get(), old);
+    IntersectRect(&rect, &rect, &mark.clip);
+    return rect;
+}
+
 RECT InkBounds(const Annotation& mark) noexcept {
     if (mark.tool == EditTool::Pixels) {
         RECT bounds{};
@@ -65,7 +85,10 @@ RECT InkBounds(const Annotation& mark) noexcept {
     }
     RECT rect = DragBounds(mark.first, mark.last);
     if (mark.tool == EditTool::Text) {
-        rect = {mark.first.x, mark.first.y, mark.clip.right, mark.clip.bottom};
+        rect = TextBounds(mark);
+        if (IsRectEmpty(&rect)) return {};
+        // 保留字体抗锯齿和斜向笔画可能超出字符宽度的少量边缘，再按原范围裁剪。
+        InflateRect(&rect, 2, 2);
     } else if (mark.tool != EditTool::Mosaic && !SolidShape(mark)) {
         for (const auto point : mark.path) {
             rect.left = std::min(rect.left, point.x);
@@ -93,8 +116,6 @@ std::array<POINT, 3> ArrowHead(const Annotation& mark) noexcept {
     };
     return {endpoint(0.5), mark.last, endpoint(-0.5)};
 }
-
-constexpr UINT kTextFlags = DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX;
 
 bool DrawMark(HDC dc, const Annotation& mark, POINT origin, bool probe = false) noexcept {
     const int saved = SaveDC(dc);
@@ -331,27 +352,14 @@ RECT AnnotationHistory::Bounds(std::uint64_t id) const noexcept {
     if (!mark) return {};
     if (mark->tool == EditTool::Pixels || mark->tool == EditTool::Mosaic || SolidShape(*mark)) return InkBounds(*mark);
     RECT rect = DragBounds(mark->first, mark->last);
-    if (mark->tool == EditTool::Text) {
-        // 选择框只包围排版占用的范围。绘制仍沿用原始换行宽度和裁剪区。
-        const MemoryDc dc(CreateCompatibleDC(nullptr));
-        const FontHandle font(CreateAnnotationFont(mark->textSize));
-        if (!dc || !font) return {};
-        const auto old = SelectObject(dc.get(), font.get());
-        if (!old || old == HGDI_ERROR) return {};
-        rect = {mark->first.x, mark->first.y, mark->clip.right, mark->clip.bottom};
-        const auto measured = DrawTextW(dc.get(), mark->text.c_str(), static_cast<int>(mark->text.size()), &rect,
-                                        kTextFlags | DT_CALCRECT);
-        SelectObject(dc.get(), old);
-        if (!measured) return {};
-    } else {
-        const auto include = [&](POINT point) {
-            const RECT pixel = DragBounds(point, point);
-            UnionRect(&rect, &rect, &pixel);
-        };
-        if (mark->tool == EditTool::Pen) for (const auto point : mark->path) include(point);
-        if (mark->tool == EditTool::Arrow) for (const auto point : ArrowHead(*mark)) include(point);
-        InflateRect(&rect, mark->width / 2, mark->width / 2);
-    }
+    if (mark->tool == EditTool::Text) return TextBounds(*mark);
+    const auto include = [&](POINT point) {
+        const RECT pixel = DragBounds(point, point);
+        UnionRect(&rect, &rect, &pixel);
+    };
+    if (mark->tool == EditTool::Pen) for (const auto point : mark->path) include(point);
+    if (mark->tool == EditTool::Arrow) for (const auto point : ArrowHead(*mark)) include(point);
+    InflateRect(&rect, mark->width / 2, mark->width / 2);
     IntersectRect(&rect, &rect, &mark->clip);
     return rect;
 }
@@ -385,10 +393,7 @@ HRESULT AnnotationHistory::Apply(const DesktopFrame& frame, const Step& step, bo
         // 在临时引用表上修改顺序。合成或分配失败时原图层、合成片段和游标仍对应同一个版本。
         Layers candidate = marks_;
         Splice(candidate, step, forward);
-        const auto status = Rebuild(frame, candidate);
-        if (FAILED(status)) return status;
-        marks_.swap(candidate);
-        return S_OK;
+        return Rebuild(frame, std::move(candidate), step.reordered);
     } catch (...) { return E_OUTOFMEMORY; }
 }
 
@@ -418,17 +423,20 @@ HRESULT AnnotationHistory::Commit(const DesktopFrame& frame, Annotation&& mark) 
     } catch (...) { return E_OUTOFMEMORY; }
 }
 
-HRESULT AnnotationHistory::Preview(const DesktopFrame& frame, const Annotation& replacement, DesktopFrame& patch) const noexcept {
+HRESULT AnnotationHistory::Preview(const DesktopFrame& frame, const Annotation& replacement,
+                                   std::vector<DesktopFrame>& patches) const noexcept {
     const auto* old = Find(replacement.id);
     if (!old) return E_INVALIDARG;
     if (old->tool == EditTool::Pixels) return E_ACCESSDENIED;
     if (old->tool != replacement.tool) return E_INVALIDARG;
     const auto valid = ValidateMark(frame, replacement);
     if (FAILED(valid)) return valid;
-    AnnotationHistory preview;
-    const auto status = preview.Rebuild(frame, marks_, &replacement);
-    if (SUCCEEDED(status)) patch = std::move(preview.patch_);
-    return status;
+    try {
+        std::vector<DesktopFrame> changes;
+        const auto status = BuildChanges(frame, marks_, 0, &replacement, changes);
+        if (SUCCEEDED(status)) patches.swap(changes);
+        return status;
+    } catch (...) { return E_OUTOFMEMORY; }
 }
 
 HRESULT AnnotationHistory::Replace(const DesktopFrame& frame, Annotation&& mark, const wchar_t* label) noexcept {
@@ -466,6 +474,7 @@ HRESULT AnnotationHistory::Reorder(const DesktopFrame& frame, std::uint64_t id, 
     if (front ? index + 1 == marks_.size() : !index) return S_FALSE;
     try {
         Step step{front ? L"置顶" : L"置底"};
+        step.reordered = id;
         step.index = front ? index : 0;
         const auto end = front ? marks_.size() : index + 1;
         step.removed.assign(marks_.begin() + step.index, marks_.begin() + end);
@@ -493,7 +502,7 @@ HRESULT AnnotationHistory::Reselect(RECT before, RECT after) noexcept {
     steps_.push_back({L"重选", Action::Reselect, before, after});
     steps_.back().removed.swap(marks_);
     ++cursor_;
-    patch_ = {};
+    patches_.clear();
     return S_OK;
 }
 
@@ -532,79 +541,250 @@ void AnnotationHistory::Clear() noexcept {
     cursor_ = 0;
     marks_.clear();
     nextId_ = 1;
-    patch_ = {};
+    patches_.clear();
 }
 
-HRESULT AnnotationHistory::Rebuild(const DesktopFrame& frame, std::span<const Mark> layers,
-                                   const Annotation* replacement) noexcept {
-    const auto markAt = [&](const Mark& layer) -> const Annotation& {
-        return replacement && layer->id == replacement->id ? *replacement : *layer;
+namespace {
+// 网格固定在冻结帧的左上角。块内再收缩到墨迹的外框，长图首尾的两笔之间不分配任何像素。
+// 键按先行后列排序，既方便合并新旧块，也能直接二分查找缩略图所需的像素。
+using TileKey = std::pair<LONG, LONG>;
+
+bool ValidFrame(const DesktopFrame& frame) noexcept {
+    return !frame.image.empty() && static_cast<std::int64_t>(frame.bounds.right) - frame.bounds.left == frame.image.width() &&
+           static_cast<std::int64_t>(frame.bounds.bottom) - frame.bounds.top == frame.image.height();
+}
+
+TileKey Key(const RECT& bounds, LONG x, LONG y) noexcept {
+    return {(y - bounds.top) / kTile, (x - bounds.left) / kTile};
+}
+
+TileKey Key(const RECT& bounds, const DesktopFrame& patch) noexcept {
+    return Key(bounds, patch.bounds.left, patch.bounds.top);
+}
+
+const DesktopFrame* Lookup(std::span<const DesktopFrame> patches, const RECT& bounds, TileKey key) noexcept {
+    const auto it = std::lower_bound(patches.begin(), patches.end(), key,
+        [&](const DesktopFrame& patch, TileKey target) { return Key(bounds, patch) < target; });
+    return it != patches.end() && Key(bounds, *it) == key ? &*it : nullptr;
+}
+
+// 像素标注可能分散在长图固定头、正文和固定尾。逐片登记，不能把中间补截的正文当成墨迹。
+struct Ink {
+    const Annotation* mark;
+    RECT bounds;
+    const AnnotationPixels* fragment;
+};
+
+void AddInk(std::vector<Ink>& ink, const Annotation& mark, const RECT& bounds) {
+    const auto add = [&](RECT rect, const AnnotationPixels* fragment) {
+        if (IntersectRect(&rect, &rect, &bounds)) ink.push_back({&mark, rect, fragment});
     };
-    DesktopFrame patch;
-    for (const auto& layer : layers) {
-        const auto& mark = markAt(layer);
-        if (mark.tool == EditTool::Text && mark.text.empty()) continue;
-        const RECT ink = InkBounds(mark);
-        UnionRect(&patch.bounds, &patch.bounds, &ink);
+    if (mark.tool == EditTool::Pixels) {
+        for (const auto& fragment : mark.fragments) add(fragment.bounds, &fragment);
+    } else add(InkBounds(mark), nullptr);
+}
+
+// 马赛克的网格锚定原笔画左上角。向外对齐所有接触的 12×12 块，再裁到整笔的末行、末列。
+// 既用于向上推导一次改动影响的范围，也用于从输出块反推所需的底层采样范围。
+RECT WholeBlocks(const RECT& mosaic, const RECT& overlap) noexcept {
+    const auto start = [](LONG origin, LONG edge) { return edge - (edge - origin) % kMosaicBlock; };
+    const auto end = [](LONG origin, LONG edge, LONG limit) {
+        const LONG pad = (kMosaicBlock - (edge - origin) % kMosaicBlock) % kMosaicBlock;
+        return edge + std::min(pad, limit - edge);
+    };
+    return {start(mosaic.left, overlap.left), start(mosaic.top, overlap.top),
+            end(mosaic.left, overlap.right, mosaic.right), end(mosaic.top, overlap.bottom, mosaic.bottom)};
+}
+
+void DrawPixels(std::uint32_t* pixels, const RECT& patch, const AnnotationPixels& fragment) noexcept {
+    RECT overlap{};
+    if (!IntersectRect(&overlap, &fragment.bounds, &patch)) return;
+    const auto width = fragment.bounds.right - fragment.bounds.left;
+    for (LONG y = overlap.top; y < overlap.bottom; ++y) {
+        for (LONG x = overlap.left; x < overlap.right; ++x) {
+            const auto index = static_cast<std::size_t>(y - fragment.bounds.top) * width + x - fragment.bounds.left;
+            if (fragment.mask[index])
+                pixels[static_cast<std::size_t>(y - patch.top) * (patch.right - patch.left) + x - patch.left] = fragment.pixels[index];
+        }
     }
-    IntersectRect(&patch.bounds, &patch.bounds, &frame.bounds);
-    if (IsRectEmpty(&patch.bounds)) {
-        patch_ = {};
+}
+
+// 先逆序找出每层需要的像素，再正序绘制。跨块打码时临时读入邻块的完整采样区，
+// 多笔马赛克叠加时逐层向外扩展；输出仍只保留当前网格内的部分，不会相互覆盖。
+HRESULT PaintTile(const DesktopFrame& frame, const AnnotationHistory* base, std::span<const Ink> ink,
+                  DesktopFrame& patch) {
+    RECT work = patch.bounds;
+    std::vector<Ink> plan;
+    for (auto it = ink.rbegin(); it != ink.rend(); ++it) {
+        RECT overlap{};
+        if (!IntersectRect(&overlap, &it->bounds, &work)) continue;
+        plan.push_back(*it);
+        if (it->mark->tool == EditTool::Mosaic) {
+            plan.back().bounds = WholeBlocks(it->bounds, overlap);
+            UnionRect(&work, &work, &plan.back().bounds);
+        }
+    }
+    Image image;
+    const auto cropped = base ? base->Render(frame, work, image) : CropImage(frame, work, image);
+    if (FAILED(cropped)) return cropped;
+    if (plan.empty()) {
+        patch.image = std::move(image);
         return S_OK;
     }
-    const auto cropped = CropImage(frame, patch.bounds, patch.image);
-    if (FAILED(cropped)) return cropped;
-
     const MemoryDc dc(CreateCompatibleDC(nullptr));
     if (!dc) return LastErrorResult();
-    const auto info = patch.image.BitmapInfo();
+    const auto info = image.BitmapInfo();
     void* bits = nullptr;
     const BitmapHandle bitmap(CreateDIBSection(dc.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0));
     if (!bitmap || !bits) return LastErrorResult();
     const HGDIOBJ old = SelectObject(dc.get(), bitmap.get());
     if (!old || old == HGDI_ERROR) return LastErrorResult();
     auto* pixels = static_cast<std::uint32_t*>(bits);
-    std::memcpy(pixels, patch.image.pixels().data(), patch.image.byte_size());
-
-    // 马赛克按提交顺序处理已画好的像素。必须先等待 GDI 批处理写入 DIB，再由 CPU 读取。
+    std::memcpy(pixels, image.pixels().data(), image.byte_size());
     bool ok = true;
-    const POINT origin{patch.bounds.left, patch.bounds.top};
-    for (const auto& layer : layers) {
-        if (!ok) break;
-        const auto& mark = markAt(layer);
-        if (mark.tool == EditTool::Text && mark.text.empty()) continue;
-        if (mark.tool == EditTool::Pixels) {
+    for (auto it = plan.rbegin(); ok && it != plan.rend(); ++it) {
+        if (it->fragment || it->mark->tool == EditTool::Mosaic) {
+            // CPU 读取底色前必须等待前面所有 GDI 批处理真正写入位图。
             ok = GdiFlush() != FALSE;
-            for (const auto& fragment : mark.fragments) {
-                RECT overlap{};
-                if (!IntersectRect(&overlap, &fragment.bounds, &patch.bounds)) continue;
-                const int width = fragment.bounds.right - fragment.bounds.left;
-                for (LONG y = overlap.top; y < overlap.bottom; ++y) {
-                    for (LONG x = overlap.left; x < overlap.right; ++x) {
-                        const auto index = static_cast<std::size_t>(y - fragment.bounds.top) * width + x - fragment.bounds.left;
-                        if (fragment.mask[index]) pixels[static_cast<std::size_t>(y - patch.bounds.top) * patch.image.width() +
-                                                        x - patch.bounds.left] = fragment.pixels[index];
-                    }
-                }
-            }
-        } else if (mark.tool == EditTool::Mosaic) {
-            RECT rect = InkBounds(mark);
-            if (IntersectRect(&rect, &rect, &patch.bounds)) {
-                ok = GdiFlush() != FALSE;
-                if (ok) Mosaic(pixels, patch.bounds, rect);
-            }
-        } else {
-            ok = DrawMark(dc.get(), mark, origin);
-        }
+            if (ok && it->fragment) DrawPixels(pixels, work, *it->fragment);
+            else if (ok) Mosaic(pixels, work, it->bounds);
+        } else ok = DrawMark(dc.get(), *it->mark, {work.left, work.top});
     }
     ok = GdiFlush() && ok;
     SelectObject(dc.get(), old);
     if (!ok) return E_FAIL;
-    const auto destination = patch.image.pixels();
-    std::transform(pixels, pixels + destination.size(), destination.begin(),
-                   [](std::uint32_t pixel) { return pixel | kOpaque; });
-    patch_ = std::move(patch);
+    const auto& area = patch.bounds;
+    if (EqualRect(&work, &area)) patch.image = std::move(image);
+    else {
+        const auto hr = patch.image.Resize(area.right - area.left, area.bottom - area.top);
+        if (FAILED(hr)) return hr;
+    }
+    for (LONG y = area.top; y < area.bottom; ++y) {
+        const auto* row = pixels + static_cast<std::size_t>(y - work.top) * (work.right - work.left) + (area.left - work.left);
+        auto* out = patch.image.pixels().data() + static_cast<std::size_t>(y - area.top) * patch.image.width();
+        std::transform(row, row + patch.image.width(), out, [](std::uint32_t pixel) { return pixel | kOpaque; });
+    }
     return S_OK;
+}
+}  // namespace
+
+HRESULT AnnotationHistory::BuildChanges(const DesktopFrame& frame, std::span<const Mark> layers, std::uint64_t reordered,
+                                        const Annotation* replacement, std::vector<DesktopFrame>& changes) const {
+    if (!ValidFrame(frame)) return E_INVALIDARG;
+    // 同一对象版本的共享指针相等。略过公共前缀和后缀，撤销、重做和首帧迁移也走同一条增量路径。
+    std::size_t first = 0, oldEnd = marks_.size(), end = layers.size();
+    if (replacement) {
+        first = IndexOf(replacement->id);
+        if (first == marks_.size()) return E_INVALIDARG;
+        oldEnd = end = first + 1;
+    } else {
+        while (first < oldEnd && first < end && marks_[first] == layers[first]) ++first;
+        while (oldEnd > first && end > first && marks_[oldEnd - 1] == layers[end - 1]) { --oldEnd; --end; }
+        if (first == oldEnd && first == end) return S_OK;
+    }
+    // 顶层新增最常见。直接在已提交块上续画，不重放底下任何笔画，即使它们全部落在同一块内。
+    const bool append = first == marks_.size() && first != 0;
+    std::vector<Ink> dirty, ink;
+    for (auto i = first; i < oldEnd; ++i)
+        if (!reordered || marks_[i]->id == reordered) AddInk(dirty, *marks_[i], frame.bounds);
+    std::size_t affected = 0;
+    for (std::size_t i = append ? first : 0; i < layers.size(); ++i) {
+        const auto& mark = replacement && i == first ? *replacement : *layers[i];
+        const auto start = ink.size();
+        AddInk(ink, mark, frame.bounds);
+        if (i < first) affected = ink.size();
+        if (i >= first && i < end && (!reordered || mark.id == reordered))
+            dirty.insert(dirty.end(), ink.begin() + start, ink.end());
+    }
+
+    std::vector<TileKey> tiles;
+    for (const auto& change : dirty) {
+        RECT area = change.bounds;
+        // 移动时旧位置和新位置分别传播，不能把两者之间的长段空白合成一个巨大区域。
+        for (auto i = affected; i < ink.size(); ++i) {
+            RECT overlap{};
+            if (ink[i].mark->tool != EditTool::Mosaic || !IntersectRect(&overlap, &area, &ink[i].bounds)) continue;
+            const auto expanded = WholeBlocks(ink[i].bounds, overlap);
+            UnionRect(&area, &area, &expanded);
+        }
+        const auto [top, left] = Key(frame.bounds, area.left, area.top);
+        const auto [bottom, right] = Key(frame.bounds, area.right - 1, area.bottom - 1);
+        for (LONG row = top; row <= bottom; ++row)
+            for (LONG col = left; col <= right; ++col) tiles.emplace_back(row, col);
+    }
+    std::sort(tiles.begin(), tiles.end());
+    tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
+    changes.reserve(tiles.size());
+    for (const auto& key : tiles) {
+        const auto x = frame.bounds.left + key.second * kTile;
+        const auto y = frame.bounds.top + key.first * kTile;
+        const RECT cell{x, y, x + std::min(kTile, frame.bounds.right - x), y + std::min(kTile, frame.bounds.bottom - y)};
+        DesktopFrame patch;
+        // 追加时要保留这一格的旧笔画；预览时必须覆盖旧位置，即使新对象已经移出该格。
+        if (append || replacement)
+            if (const auto* old = Lookup(patches_, frame.bounds, key)) patch.bounds = old->bounds;
+        for (const auto& layer : ink) {
+            RECT overlap{};
+            if (IntersectRect(&overlap, &cell, &layer.bounds)) UnionRect(&patch.bounds, &patch.bounds, &overlap);
+        }
+        if (IsRectEmpty(&patch.bounds)) {
+            if (replacement) continue;
+            patch.bounds = cell;  // 空图像标记旧块已完全移除，只在合并时使用。
+        } else {
+            const auto hr = PaintTile(frame, append ? this : nullptr, ink, patch);
+            if (FAILED(hr)) return hr;
+            // 斜线、空心框等的外接矩形可能跨越大量空块。没有改变任何底图像素时无需缓存，
+            // 预览例外，它可能正用原底色盖掉旧笔画。
+            if (!replacement) {
+                bool unchanged = true;
+                for (int row = 0; unchanged && row < patch.image.height(); ++row) {
+                    const auto offset = static_cast<std::size_t>(patch.bounds.top - frame.bounds.top + row) *
+                                        frame.image.width() + patch.bounds.left - frame.bounds.left;
+                    unchanged = std::memcmp(frame.image.pixels().data() + offset,
+                        patch.image.pixels().data() + static_cast<std::size_t>(row) * patch.image.width(), patch.image.stride()) == 0;
+                }
+                if (unchanged) patch.image = {};
+            }
+        }
+        changes.push_back(std::move(patch));
+    }
+    return S_OK;
+}
+
+HRESULT AnnotationHistory::Rebuild(const DesktopFrame& frame, Layers&& layers, std::uint64_t reordered) noexcept {
+    try {
+        std::vector<DesktopFrame> changes;
+        const auto hr = BuildChanges(frame, layers, reordered, nullptr, changes);
+        if (FAILED(hr)) return hr;
+        if (!changes.empty()) {
+            std::vector<DesktopFrame> next;
+            next.reserve(patches_.size() + changes.size());
+            // 可能分配失败的操作均已完成。两个列表按网格顺序归并，未改动块只移动所有权，像素地址不变。
+            static_assert(std::is_nothrow_move_constructible_v<DesktopFrame>);
+            auto it = changes.begin();
+            const auto take = [&] {
+                if (!it->image.empty()) next.push_back(std::move(*it));
+                ++it;
+            };
+            for (auto& old : patches_) {
+                const auto key = Key(frame.bounds, old);
+                while (it != changes.end() && Key(frame.bounds, *it) < key) take();
+                if (it == changes.end() || Key(frame.bounds, *it) != key) next.push_back(std::move(old));
+            }
+            while (it != changes.end()) take();
+            patches_.swap(next);
+        }
+        marks_.swap(layers);
+        return S_OK;
+    } catch (...) { return E_OUTOFMEMORY; }
+}
+
+std::uint32_t AnnotationHistory::PixelAt(const DesktopFrame& frame, POINT point) const noexcept {
+    if (!ValidFrame(frame) || !PtInRect(&frame.bounds, point)) return 0;
+    const auto* patch = Lookup(patches_, frame.bounds, Key(frame.bounds, point.x, point.y));
+    const auto& source = patch && PtInRect(&patch->bounds, point) ? *patch : frame;
+    return source.image.pixels()[static_cast<std::size_t>(point.y - source.bounds.top) * source.image.width() +
+                                 point.x - source.bounds.left];
 }
 
 HRESULT AnnotationHistory::Render(const DesktopFrame& frame, const RECT& selection, Image& result) const noexcept {
@@ -613,14 +793,15 @@ HRESULT AnnotationHistory::Render(const DesktopFrame& frame, const RECT& selecti
     Image image;
     const auto status = CropImage(frame, crop, image);
     if (FAILED(status)) return status;
-    RECT overlap{};
-    if (!patch_.image.empty() && IntersectRect(&overlap, &crop, &patch_.bounds)) {
+    for (const auto& patch : patches_) {
+        RECT overlap{};
+        if (!IntersectRect(&overlap, &crop, &patch.bounds)) continue;
         const auto bytes = static_cast<std::size_t>(overlap.right - overlap.left) * sizeof(std::uint32_t);
         for (LONG y = overlap.top; y < overlap.bottom; ++y) {
-            const auto src = static_cast<std::size_t>(y - patch_.bounds.top) * patch_.image.width() +
-                             (overlap.left - patch_.bounds.left);
+            const auto src = static_cast<std::size_t>(y - patch.bounds.top) * patch.image.width() +
+                             (overlap.left - patch.bounds.left);
             const auto dst = static_cast<std::size_t>(y - crop.top) * image.width() + (overlap.left - crop.left);
-            std::memcpy(image.pixels().data() + dst, patch_.image.pixels().data() + src, bytes);
+            std::memcpy(image.pixels().data() + dst, patch.image.pixels().data() + src, bytes);
         }
     }
     result = std::move(image);
@@ -672,9 +853,8 @@ HRESULT AnnotationHistory::MapToLongImage(const DesktopFrame& source, const RECT
         placement.seedBodyTop + height - placement.fixedTop - placement.fixedBottom > placement.resultHeight - placement.fixedBottom)
         return E_INVALIDARG;
     RECT covered{};
-    if (source.image.empty() || source.bounds.right - source.bounds.left != source.image.width() ||
-        source.bounds.bottom - source.bounds.top != source.image.height() ||
-        !IntersectRect(&covered, &sourceRect, &source.bounds) || !EqualRect(&covered, &sourceRect)) return E_INVALIDARG;
+    if (!ValidFrame(source) || !IntersectRect(&covered, &sourceRect, &source.bounds) ||
+        !EqualRect(&covered, &sourceRect)) return E_INVALIDARG;
     AnnotationHistory mapped, prefix;
     try {
         mapped.nextId_ = nextId_;
@@ -717,13 +897,12 @@ HRESULT AnnotationHistory::MapToLongImage(const DesktopFrame& source, const RECT
                 RECT visible{};
                 if (!IntersectRect(&visible, &ink, &sourceRect)) continue;
                 // 用首帧的原坐标分别合成这一层前后，只比较墨迹范围内的像素。记录差异而非整张截图。
-                const std::span<const Mark> layers(original);
                 Image before, after;
-                auto hr = prefix.Rebuild(source, layers.first(j));
+                auto hr = prefix.Rebuild(source, Layers(original.begin(), original.begin() + j));
                 if (FAILED(hr)) return hr;
                 hr = prefix.Render(source, visible, before);
                 if (FAILED(hr)) return hr;
-                hr = prefix.Rebuild(source, layers.first(j + 1));
+                hr = prefix.Rebuild(source, Layers(original.begin(), original.begin() + j + 1));
                 if (FAILED(hr)) return hr;
                 hr = prefix.Render(source, visible, after);
                 if (FAILED(hr)) return hr;
@@ -757,8 +936,7 @@ HRESULT AnnotationHistory::MapToLongImage(const DesktopFrame& source, const RECT
         }
         // 重做分支已经映射完毕，只回退图层引用，最后一次性合成用户当前看到的版本。
         for (auto i = mapped.steps_.size(); i > mapped.cursor_; --i) Splice(pixels, mapped.steps_[i - 1], false);
-        mapped.marks_ = std::move(pixels);
-        const auto hr = mapped.Rebuild(target, mapped.marks_);
+        const auto hr = mapped.Rebuild(target, std::move(pixels));
         if (FAILED(hr)) return hr;
         result = std::move(mapped);
         return S_OK;

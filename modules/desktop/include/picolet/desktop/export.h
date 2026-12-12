@@ -1,6 +1,6 @@
 #pragma once
 
-#include <picolet/capture/image.h>
+#include <picolet/capture/png_export.h>
 
 namespace picolet {
 
@@ -9,10 +9,14 @@ namespace picolet {
 // 系统接管 DIB 内存，关闭窗口或退出程序后仍可粘贴。
 HRESULT CopyImageToClipboard(HWND owner, const Image& image) noexcept;
 
-// 打开系统保存对话框，由用户选路径并确认覆盖，再交由 capture 编码和落盘。
-// 调用线程须已初始化 COM，owner 和 image 在模态对话框及保存过程结束前保持有效。
-// 保存成功返回 S_OK，用户取消返回 S_FALSE；取消或失败时调用方可以恢复原编辑会话。
+// 打开系统保存对话框，由用户选路径并确认覆盖。大图在独立线程编码，原生进度窗口
+// 继续分派界面消息。调用线程须已初始化 COM，image 在返回前只读，后台线程结束后才返回。
+// 保存成功返回 S_OK，选择路径或编码时取消返回 S_FALSE。失败时调用方可以恢复原编辑会话。
 HRESULT SavePngWithDialog(HWND owner, const Image& image) noexcept;
+
+// 在 UI 线程收到锁屏、注销或退出通知时调用。使本线程正在进行的保存失效，停止尚未提交的
+// 编码，避免会话失效后继续复制。已进入文件移动阶段的保存不会回滚，函数本身不等待工作线程。
+void CancelPngExport() noexcept;
 
 // 在窗口所属的 UI 线程调用。调用方已成功保存文件，image 必须是该文件所用的同一份合成结果。
 // 复制失败时允许反复只重试复制，绝不再次打开保存对话框或写文件。复制成功或用户选择
@@ -25,6 +29,13 @@ HRESULT CopyAfterSave(HWND owner, const Image& image) noexcept;
 HRESULT SaveAndCopy(HWND owner, const Image& image) noexcept;
 
 namespace detail {
+
+// 用于已选好目标、已确认是否允许覆盖的保存流程，也供隔离桌面跳过系统路径选择器验证。
+// 在调用方 UI 线程显示可取消的进度窗口，编码线程只读 path 和 image，不持有窗口。
+// 可选 observer 随编码线程同步收到每批进度，返回 false 可提前终止，不应在回调中操作窗口。
+// 返回 S_OK 表示文件已提交，S_FALSE 表示已取消或会话失效，其他错误直接交给上层处理。
+HRESULT SavePngWithProgress(HWND owner, const wchar_t* path, const Image& image, bool replaceExisting,
+                            PngProgress observer = {}) noexcept;
 
 // 仅在未取得剪贴板时短暂等待，最多再试三次。回调均不抛异常，失败时保留最后一次打开的错误码。
 // 允许测试注入排他占用和等待过程，避免占用真实桌面剪贴板。

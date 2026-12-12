@@ -451,7 +451,6 @@ void SelectionOverlay::PaintEditor(HDC dc) noexcept {
     RECT client{};
     GetClientRect(window_, &client);
     FillEditor(dc, client, RGB(240, 242, 245));
-    const auto& patch = ObjectPatch();
     if (RectVisible(dc, &viewport_.canvas)) {
         const int saved = SaveDC(dc);
         if (saved) {
@@ -459,7 +458,9 @@ void SelectionOverlay::PaintEditor(HDC dc) noexcept {
             SetStretchBltMode(dc, HALFTONE);
             SetBrushOrgEx(dc, 0, 0, nullptr);
             DrawDocumentImage(dc, frame_->image, frame_->bounds);
-            DrawDocumentImage(dc, patch.image, patch.bounds);
+            // 两组分块分别对应已提交图层和当前局部编辑。离屏区域不做缩放或内存复制。
+            for (const auto blocks : {history_.patches(), ObjectPatches()})
+                for (const auto& patch : blocks) DrawDocumentImage(dc, patch.image, patch.bounds);
             if (drag_ == Drag::Mark || (textEdit_ && !draft_.id && !draft_.text.empty())) PaintDraft(dc);
             if (selectedId_) PaintObject(dc);
             if (cropping_) PaintCropGuides(dc, false);
@@ -474,10 +475,8 @@ void SelectionOverlay::PaintEditor(HDC dc) noexcept {
                 for (int x = 0; x < overviewImage_.width(); ++x) {
                     const POINT point{viewport_.sourceOrigin.x +
                         static_cast<LONG>(static_cast<std::int64_t>(x) * viewport_.image.cx / overviewImage_.width()), row};
-                    auto pixel = frame_->image.pixels()[static_cast<std::size_t>(point.y) * frame_->image.width() + point.x];
-                    if (!patch.image.empty() && PtInRect(&patch.bounds, point))
-                        pixel = patch.image.pixels()[static_cast<std::size_t>(point.y - patch.bounds.top) * patch.image.width() + point.x - patch.bounds.left];
-                    overviewImage_.pixels()[static_cast<std::size_t>(y) * overviewImage_.width() + x] = pixel;
+                    overviewImage_.pixels()[static_cast<std::size_t>(y) * overviewImage_.width() + x] =
+                        history_.PixelAt(*frame_, point);
                 }
             }
         }

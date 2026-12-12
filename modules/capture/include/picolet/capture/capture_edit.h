@@ -71,9 +71,9 @@ public:
     // 已裁掉的笔画和迁移片段的透明区域不命中。迁移的 Pixels 能命中，但仅供提示，禁止编辑。
     const Annotation* HitTest(POINT point, int tolerance) const noexcept;
 
-    // 拖动或改字时在原层级临时替换 replacement.id，输出与 patch() 同坐标系的合成片段。
-    // 空文字仅在预览期间隐藏原文字。调用不修改历史，成功才替换 patch；无可见对象时片段为空。
-    HRESULT Preview(const DesktopFrame& frame, const Annotation& replacement, DesktopFrame& patch) const noexcept;
+    // 拖动或改字时在原层级临时替换 replacement.id。只输出受影响区域，包含擦去旧笔画的底图块。
+    // 调用方先绘制 patches() 再覆盖这些预览块。空文字临时隐藏原文字，成功才替换输出，不修改历史。
+    HRESULT Preview(const DesktopFrame& frame, const Annotation& replacement, std::vector<DesktopFrame>& patches) const noexcept;
 
     // 根据 mark.id 整笔替换位置、内容或样式，保留层级。label 必须是贯穿历史生命周期的静态中文动作名。
     // 修改、删除、调层均作为一步撤销。编号无效返回 E_INVALIDARG，编辑只读像素返回 E_ACCESSDENIED。
@@ -110,10 +110,15 @@ public:
     const wchar_t* UndoLabel() const noexcept;
     const wchar_t* RedoLabel() const noexcept;
 
-    // 已合成的局部画面；遮罩可按桌面坐标叠绘到原图上，缩放或移动选区时不重新合成。
-    const DesktopFrame& patch() const noexcept { return patch_; }
+    // 已合成的局部画面按冻结帧物理坐标分块，块间不重叠。返回视图只在下一次编辑前有效。
+    // 直接按 bounds 叠绘到原图上；单纯缩放、移动选区或应用裁剪不会重建这些分块。
+    std::span<const DesktopFrame> patches() const noexcept { return patches_; }
 
-    // 从冻结帧及同一块合成像素提取原尺寸图片。成功才替换 result，不含任何界面元素。
+    // 读取已提交标注与底图合成后的一个不透明 BGRA 像素，供缩略图等稀疏采样使用。
+    // point 与 frame.bounds 同坐标，支持负屏幕坐标。底图无效或点越界返回 0，不分配图像。
+    std::uint32_t PixelAt(const DesktopFrame& frame, POINT point) const noexcept;
+
+    // 从冻结帧及与选区相交的合成块提取原尺寸图片。成功才替换 result，不含任何界面元素。
     HRESULT Render(const DesktopFrame& frame, const RECT& selection, Image& result) const noexcept;
 
     // 从已应用的马赛克和实心矩形中提取 GIF 固定遮挡范围。selection 为当前录制区域的
@@ -147,6 +152,7 @@ private:
         // 调层只保存受影响范围的顺序，重选则移走整个当前图层列表。
         std::size_t index = 0;
         Layers removed, inserted;
+        std::uint64_t reordered = 0;  // 单独调层时，只有被移动对象覆盖的区域可能改变。
     };
     std::vector<Step> steps_;
     std::size_t cursor_ = 0;
@@ -155,10 +161,12 @@ private:
     static void Splice(Layers& layers, const Step& step, bool forward);
     HRESULT Apply(const DesktopFrame& frame, const Step& step, bool forward) noexcept;
     HRESULT Record(const DesktopFrame& frame, Step&& step) noexcept;
-    HRESULT Rebuild(const DesktopFrame& frame, std::span<const Mark> layers,
-                    const Annotation* replacement = nullptr) noexcept;
+    // 先在独立容器完成全部脏块的重建，成功后再移动未改动块并交换图层引用，失败不影响旧画面。
+    HRESULT Rebuild(const DesktopFrame& frame, Layers&& layers, std::uint64_t reordered = 0) noexcept;
+    HRESULT BuildChanges(const DesktopFrame& frame, std::span<const Mark> layers, std::uint64_t reordered,
+                         const Annotation* replacement, std::vector<DesktopFrame>& changes) const;
     Layers marks_;
-    DesktopFrame patch_;
+    std::vector<DesktopFrame> patches_;
 };
 
 // 创建文字标注所用的字体。返回值由调用方用 DeleteObject 或 FontHandle 释放。

@@ -193,7 +193,7 @@ void SelectionOverlay::Close() noexcept {
     dark_ = {};
     history_.Clear();
     selectedId_ = 0;
-    objectPreview_ = {};
+    objectPreview_.clear();
     draft_ = {};
     fitButton_ = actualButton_ = nullptr;
     cropButton_ = applyCropButton_ = cancelCropButton_ = resetCropButton_ = cropSizeLabel_ = nullptr;
@@ -1096,7 +1096,7 @@ bool SelectionOverlay::FinishText(bool commit) noexcept {
         }
     }
     if (draft_.id) selectedId_ = 0;
-    objectPreview_ = {};
+    objectPreview_.clear();
     DestroyWindow(std::exchange(textEdit_, nullptr));
     textFont_.reset();
     draft_ = {};
@@ -1252,8 +1252,12 @@ void SelectionOverlay::PaintSelection(HDC dc) const noexcept {
         if (const int saved = SaveDC(dc)) {
             IntersectClipRect(dc, selected.left, selected.top, selected.right, selected.bottom);
             DrawImage(dc, frame_->image, canvas);
-            const auto& patch = ObjectPatch();
-            DrawImage(dc, patch.image, ToClient(patch.bounds));
+            for (const auto blocks : {history_.patches(), ObjectPatches()}) {
+                for (const auto& patch : blocks) {
+                    const auto box = ToClient(patch.bounds);
+                    if (RectVisible(dc, &box)) DrawImage(dc, patch.image, box);
+                }
+            }
             if (drag_ == Drag::Mark || (textEdit_ && !draft_.id && !draft_.text.empty())) PaintDraft(dc);
             if (selectedId_) PaintObject(dc);
             RestoreDC(dc, saved);
