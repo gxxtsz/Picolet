@@ -19,6 +19,15 @@ namespace {
 
 constexpr wchar_t kPinClass[] = L"Picolet.Pin";
 constexpr UINT kRefreshReader = WM_APP + 73;
+struct OpacityLevel {
+    PinCommand command;
+    const wchar_t* label;
+    BYTE alpha;
+};
+constexpr OpacityLevel kOpacityLevels[]{
+    {PinCommand::Opacity100, L"100%", 255}, {PinCommand::Opacity75, L"75%", 191},
+    {PinCommand::Opacity50, L"50%", 128}, {PinCommand::Opacity25, L"25%", 64}
+};
 
 RECT WorkArea(HMONITOR monitor) noexcept {
     MONITORINFO info{};
@@ -55,9 +64,57 @@ struct PinWindows::Pin {
     double scale = 1.0;
     double minScale = 0.1;
     bool dragging = false;
+    bool locked = false;
+    BYTE opacity = 255;  // 对整张分层位图生效，原图和逐像素阴影仍保留各自的 Alpha。
+    enum class HiddenBy { None, Tray, Capture };
+    HiddenBy hiddenBy = HiddenBy::None;  // 不接管外部单独隐藏的窗口，例如正在重新编辑的原贴图。
     ImageViewport reader{};  // 阅读坐标使用客户区物理像素，包含左上角的阴影留白。
 
     bool Reading() const noexcept { return !IsRectEmpty(&reader.canvas); }
+    bool Passing() const noexcept {
+        return window && (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0;
+    }
+
+    // 只有分层窗口可借此把鼠标直接交给其它进程的下层窗口。保留置顶、工具窗等其余扩展样式。
+    // 以窗口真实样式为准，失败后仍能从托盘重试取消穿透。
+    HRESULT PassThrough(bool enabled) const noexcept {
+        constexpr LONG_PTR flag = WS_EX_TRANSPARENT;
+        const auto previous = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        const auto next = enabled ? previous | flag : previous & ~flag;
+        if (previous == next) return S_OK;
+        SetLastError(ERROR_SUCCESS);
+        if (!SetWindowLongPtrW(window, GWL_EXSTYLE, next) && GetLastError()) return LastErrorResult();
+        SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        if (Passing() != enabled) return E_FAIL;
+        if (enabled) {
+            if (const auto owner = GetWindow(window, GW_OWNER)) PostMessageW(owner, kPinPassThrough, 0, 0);
+        }
+        return S_OK;
+    }
+
+    // 隐藏前结束抓取，以免隐藏后仍拦截截图鼠标。ShowWindow 的返回值仅表示之前的可见性，
+    // 因而需再次核实窗口确实不可见，成功后才将其记入本次待恢复的集合。
+    HRESULT Hide(HiddenBy reason) noexcept {
+        if (!window || !IsWindowVisible(window)) return S_OK;
+        dragging = false;
+        if (GetCapture() == window) ReleaseCapture();
+        ShowWindow(window, SW_HIDE);
+        if (IsWindowVisible(window)) return E_FAIL;
+        hiddenBy = reason;
+        return S_OK;
+    }
+
+    HRESULT Reveal(HiddenBy reason) noexcept {
+        if (!window || hiddenBy != reason) return S_OK;
+        SetLastError(ERROR_SUCCESS);
+        if (!SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                          SWP_NOACTIVATE | SWP_SHOWWINDOW) || !IsWindowVisible(window)) {
+            hiddenBy = HiddenBy::Tray;
+            return LastErrorResult();
+        }
+        hiddenBy = HiddenBy::None;
+        return S_OK;
+    }
 
     static LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
         if (message == WM_NCCREATE) {
@@ -114,7 +171,8 @@ struct PinWindows::Pin {
         bar.bottom = track.top;
         constexpr UINT flags = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
         DrawTextW(dc, label, -1, &bar, flags | DT_LEFT | DT_END_ELLIPSIS);
-        constexpr wchar_t hint[] = L"滚轮上下   Shift + 滚轮左右   Ctrl + 滚轮缩放";
+        const auto* hint = locked ? L"已锁定   滚轮上下   Shift + 滚轮左右   右键解锁" :
+                                    L"滚轮上下   Shift + 滚轮左右   Ctrl + 滚轮缩放";
         RECT measured{}, hints{};
         DrawTextW(dc, label, -1, &measured, flags | DT_CALCRECT);
         DrawTextW(dc, hint, -1, &hints, flags | DT_CALCRECT);
@@ -162,13 +220,33 @@ struct PinWindows::Pin {
             ApplyPinShadow({static_cast<std::uint32_t*>(bits), static_cast<std::size_t>(count)}, size);
             POINT position{imageBounds.left - kPinShadowInset, imageBounds.top - kPinShadowInset};
             POINT source{};
-            BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            // 不使用 SetLayeredWindowAttributes，避免阻断后续 UpdateLayeredWindow 的滚动或缩放。
+            BLENDFUNCTION blend{AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA};
             SetLastError(ERROR_SUCCESS);
             const BOOL shown = print ? BitBlt(print, 0, 0, size.cx, size.cy, dc.get(), 0, 0, SRCCOPY)
                 : UpdateLayeredWindow(window, nullptr, &position, &size, dc.get(), &source, 0, &blend, ULW_ALPHA);
             result = shown ? S_OK : LastErrorResult();
         }
         SelectObject(dc.get(), original);
+        return result;
+    }
+
+    // 在现有窗口矩形上重新提交整体不透明度和阅读提示，不改变缩放锚点或滚动位置。
+    // 提交失败时同时还原两项设置，使菜单的勾选与屏幕中最后一次成功的结果一致。
+    HRESULT Appearance(BYTE alpha, bool lock) noexcept {
+        if (opacity == alpha && locked == lock) return S_OK;
+        RECT body{};
+        if (!GetWindowRect(window, &body)) return LastErrorResult();
+        InflateRect(&body, -kPinShadowInset, -kPinShadowInset);
+        const auto oldAlpha = opacity;
+        const auto oldLock = locked;
+        opacity = alpha;
+        locked = lock;
+        const auto result = (opacity != oldAlpha || Reading()) ? Present(body, Reading() ? &reader : nullptr) : S_OK;
+        if (FAILED(result)) {
+            opacity = oldAlpha;
+            locked = oldLock;
+        }
         return result;
     }
 
@@ -233,6 +311,7 @@ struct PinWindows::Pin {
     // 直接使用消息中的屏幕坐标，防止处理高频滚轮期间指针已移动。原生水平滚轮正值向右，
     // 与按住 Shift 向下滚轮方向一致。正在拖动贴图时不改变阅读位置。
     void Wheel(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
+        if (Passing() || (locked && (!Reading() || (GET_KEYSTATE_WPARAM(wparam) & MK_CONTROL)))) return;
         if (!Reading()) {
             if (message == WM_MOUSEWHEEL) Zoom(GET_WHEEL_DELTA_WPARAM(wparam));
             return;
@@ -294,16 +373,30 @@ struct PinWindows::Pin {
     void ShowMenu(POINT point) const noexcept {
         const MenuHandle menu(CreatePopupMenu());
         if (!menu) return;
-        const auto add = [&](PinCommand command, const wchar_t* text) {
-            AppendMenuW(menu.get(), MF_STRING, static_cast<UINT>(command), text);
+        const auto add = [&](PinCommand command, const wchar_t* text, UINT flags = 0) {
+            AppendMenuW(menu.get(), MF_STRING | flags, static_cast<UINT>(command), text);
         };
         add(PinCommand::Copy, L"复制原图");
         add(PinCommand::Save, L"另存为 PNG…");
         add(PinCommand::Edit, L"重新编辑");
         AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-        add(PinCommand::ToggleReading, Reading() ? L"切换为普通贴图" : L"切换为阅读模式");
-        if (Reading()) add(PinCommand::FitWidth, L"适应宽度");
-        add(PinCommand::ActualSize, L"恢复 100%");
+        const UINT sizing = locked ? MF_GRAYED : MF_ENABLED;
+        add(PinCommand::ToggleReading, Reading() ? L"切换为普通贴图" : L"切换为阅读模式", sizing);
+        if (Reading()) add(PinCommand::FitWidth, L"适应宽度", sizing);
+        add(PinCommand::ActualSize, L"恢复 100%", sizing);
+        AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+        MenuHandle opacityMenu(CreatePopupMenu());
+        if (opacityMenu) {
+            for (const auto& level : kOpacityLevels) {
+                const UINT flags = MF_STRING | (level.alpha == opacity ? MF_CHECKED : MF_UNCHECKED);
+                AppendMenuW(opacityMenu.get(), flags, static_cast<UINT>(level.command), level.label);
+            }
+            // 子菜单挂接成功后由父菜单统一销毁。
+            if (AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(opacityMenu.get()), L"不透明度"))
+                opacityMenu.release();
+        }
+        add(PinCommand::ToggleLock, L"锁定位置和缩放", locked ? MF_CHECKED : MF_UNCHECKED);
+        add(PinCommand::TogglePassThrough, L"鼠标穿透（从托盘恢复贴图）", Passing() ? MF_CHECKED : MF_UNCHECKED);
         AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
         add(PinCommand::Close, L"关闭");
         SetForegroundWindow(window);
@@ -334,6 +427,7 @@ struct PinWindows::Pin {
         case PinCommand::ToggleReading:
         case PinCommand::FitWidth:
         case PinCommand::ActualSize: {
+            if (locked) return;
             RECT rect{};
             if (!GetWindowRect(target, &rect)) return;
             const RECT work = WorkArea(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST));
@@ -362,6 +456,22 @@ struct PinWindows::Pin {
             status = ResizeAt(rect, center, work, 1.0);
             break;
         }
+        case PinCommand::Opacity100:
+        case PinCommand::Opacity75:
+        case PinCommand::Opacity50:
+        case PinCommand::Opacity25:
+            error = L"无法更改不透明度，已保留原显示效果。";
+            for (const auto& level : kOpacityLevels)
+                if (level.command == command) status = Appearance(level.alpha, locked);
+            break;
+        case PinCommand::ToggleLock:
+            error = L"无法切换锁定状态，请稍后重试。";
+            status = Appearance(opacity, !locked);
+            break;
+        case PinCommand::TogglePassThrough:
+            error = L"无法切换鼠标穿透，请稍后重试。";
+            status = PassThrough(!Passing());
+            break;
         case PinCommand::Close:
             DestroyWindow(target);
             return;
@@ -371,7 +481,17 @@ struct PinWindows::Pin {
 
     LRESULT Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
         switch (message) {
+        case WM_SETCURSOR:
+            if (locked && LOWORD(lparam) == HTCLIENT) {
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        case WM_NCHITTEST:
+            if (Passing()) return HTTRANSPARENT;
+            break;
         case WM_LBUTTONDOWN:
+            if (locked || Passing()) return 0;
             if (GetWindowRect(window, &dragRect) && GetCursorPos(&dragStart)) {
                 SetCapture(window);
                 dragging = GetCapture() == window;
@@ -426,9 +546,9 @@ struct PinWindows::Pin {
             return 0;
         }
         case WM_RBUTTONUP: {
-            if (dragging) return 0;
-            // 兼容旧习惯时保留 Shift + 右键入口，用户无需往返设置即可另存或重新编辑。
-            if (!(wparam & MK_SHIFT) && ReadPinRightClickClose()) {
+            if (dragging || Passing()) return 0;
+            // 锁定优先于旧版右键关闭习惯，保证右键始终能找到解锁；未锁定时仍可用 Shift + 右键。
+            if (!locked && !(wparam & MK_SHIFT) && ReadPinRightClickClose()) {
                 Command(PinCommand::Close);
                 return 0;
             }
@@ -437,6 +557,7 @@ struct PinWindows::Pin {
             return 0;
         }
         case WM_CONTEXTMENU: {
+            if (Passing()) return 0;
             POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             if (point.x == -1 && point.y == -1) {
                 RECT rect{};
@@ -530,9 +651,71 @@ bool PinWindows::Owns(const Image* image, HWND pin) const noexcept {
     });
 }
 
+std::size_t PinWindows::Count() const noexcept {
+    return static_cast<std::size_t>(std::ranges::count_if(pins_, [](const auto& pin) {
+        return pin->window != nullptr;
+    }));
+}
+
+BYTE PinWindows::Opacity(HWND window) const noexcept {
+    if (!window) return 0;
+    for (const auto& pin : pins_) if (pin->window == window) return pin->opacity;
+    return 0;
+}
+
+bool PinWindows::HasVisible() const noexcept {
+    return std::ranges::any_of(pins_, [](const auto& pin) {
+        return pin->window && IsWindowVisible(pin->window);
+    });
+}
+
+bool PinWindows::CanRestore() const noexcept {
+    return !excluding_ && std::ranges::any_of(pins_, [](const auto& pin) {
+        return pin->window && (pin->hiddenBy == Pin::HiddenBy::Tray ||
+                               (IsWindowVisible(pin->window) && pin->Passing()));
+    });
+}
+
+void PinWindows::HideAll() noexcept {
+    for (const auto& pin : pins_) pin->Hide(Pin::HiddenBy::Tray);
+}
+
+void PinWindows::RestoreAll() noexcept {
+    if (excluding_) return;
+    for (const auto& pin : pins_) {
+        if (!pin->window) continue;
+        pin->Reveal(Pin::HiddenBy::Tray);
+        if (IsWindowVisible(pin->window) && pin->Passing()) pin->PassThrough(false);
+    }
+}
+
+HRESULT PinWindows::Exclude(bool enabled) noexcept {
+    if (excluding_ == enabled) return S_OK;
+    if (enabled) {
+        excluding_ = true;
+        for (const auto& pin : pins_) {
+            const auto result = pin->Hide(Pin::HiddenBy::Capture);
+            if (FAILED(result)) {
+                Exclude(false);
+                return result;
+            }
+        }
+        return S_OK;
+    }
+    // 单张还原失败不影响后面的窗口。保留首个错误供控制窗口提示，失败的窗口改由托盘再次恢复。
+    HRESULT status = S_OK;
+    for (const auto& pin : pins_) {
+        const auto result = pin->Reveal(Pin::HiddenBy::Capture);
+        if (FAILED(result) && SUCCEEDED(status)) status = result;
+    }
+    excluding_ = false;
+    return status;
+}
+
 void PinWindows::CloseAll() noexcept {
     for (const auto& pin : pins_) if (pin->window) DestroyWindow(pin->window);
     pins_.clear();
+    excluding_ = false;
 }
 
 }  // namespace picolet

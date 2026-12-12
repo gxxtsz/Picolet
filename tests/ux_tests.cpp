@@ -32,6 +32,14 @@
 #include <thread>
 #include <vector>
 
+namespace picolet {
+// UpdateLayeredWindow 的整体透明度不能用 GetLayeredWindowAttributes 可靠读回。
+// 只读生产窗口实际保存的混合参数，不替换合成器，也不把此查询暴露给应用调用方。
+struct PinTestAccess {
+    static BYTE Alpha(const PinWindows& pins, HWND window) noexcept { return pins.Opacity(window); }
+};
+}  // namespace picolet
+
 namespace {
 using namespace picolet;
 namespace fs = std::filesystem;
@@ -360,7 +368,8 @@ struct PinProbe {
     PinWindows pins;
     HWND pin = nullptr;
     Image source;
-    bool menuValid = false, escapeSent = false, reading = false;
+    bool menuValid = false, escapeSent = false, reading = false, locked = false;
+    PinCommand opacity = PinCommand::Opacity100;
     Image menuImage;
     std::exception_ptr failure;
     static constexpr UINT_PTR timer = 0x5049;
@@ -382,17 +391,37 @@ struct PinProbe {
         auto& self = *reinterpret_cast<PinProbe*>(data);
         if (msg == WM_INITMENUPOPUP) {
             const auto menu = reinterpret_cast<HMENU>(wp);
-            const auto has = [&](PinCommand command, const wchar_t* caption) {
+            const auto has = [&](PinCommand command, const wchar_t* caption, bool enabled = true, bool checked = false) {
                 wchar_t text[64]{};
                 const UINT item = static_cast<UINT>(command);
+                const auto state = GetMenuState(menu, item, MF_BYCOMMAND);
                 return GetMenuStringW(menu, item, text, 64, MF_BYCOMMAND) && !lstrcmpW(text, caption) &&
-                       !(GetMenuState(menu, item, MF_BYCOMMAND) & (MF_DISABLED | MF_GRAYED));
+                       ((state & (MF_DISABLED | MF_GRAYED)) == 0) == enabled && bool(state & MF_CHECKED) == checked;
+            };
+            // 不透明度是子菜单。按原生命令 ID 核对互斥勾选，不能只验证主菜单上有入口。
+            HMENU opacityMenu = nullptr;
+            for (int n = 0; n < GetMenuItemCount(menu); ++n) {
+                wchar_t text[64]{};
+                if (GetMenuStringW(menu, n, text, 64, MF_BYPOSITION) &&
+                    std::wstring_view(text).starts_with(L"不透明度")) opacityMenu = GetSubMenu(menu, n);
+            }
+            const auto choice = [&](PinCommand command, const wchar_t* caption) {
+                if (!opacityMenu) return false;
+                const auto idValue = static_cast<UINT>(command);
+                const auto state = GetMenuState(opacityMenu, idValue, MF_BYCOMMAND);
+                wchar_t text[32]{};
+                return GetMenuStringW(opacityMenu, idValue, text, 32, MF_BYCOMMAND) && !lstrcmpW(text, caption) &&
+                       !(state & (MF_DISABLED | MF_GRAYED)) && bool(state & MF_CHECKED) == (command == self.opacity);
             };
             self.menuValid = GetMenuItemID(menu, 0) == static_cast<UINT>(PinCommand::Copy) &&
                 has(PinCommand::Copy, L"复制原图") && has(PinCommand::Save, L"另存为 PNG…") &&
-                has(PinCommand::Edit, L"重新编辑") && has(PinCommand::ActualSize, L"恢复 100%") &&
-                has(PinCommand::ToggleReading, self.reading ? L"切换为普通贴图" : L"切换为阅读模式") &&
-                (!self.reading || has(PinCommand::FitWidth, L"适应宽度")) &&
+                has(PinCommand::Edit, L"重新编辑") && has(PinCommand::ActualSize, L"恢复 100%", !self.locked) &&
+                has(PinCommand::ToggleReading, self.reading ? L"切换为普通贴图" : L"切换为阅读模式", !self.locked) &&
+                (!self.reading || has(PinCommand::FitWidth, L"适应宽度", !self.locked)) &&
+                has(PinCommand::ToggleLock, L"锁定位置和缩放", true, self.locked) &&
+                has(PinCommand::TogglePassThrough, L"鼠标穿透（从托盘恢复贴图）") &&
+                choice(PinCommand::Opacity100, L"100%") && choice(PinCommand::Opacity75, L"75%") &&
+                choice(PinCommand::Opacity50, L"50%") && choice(PinCommand::Opacity25, L"25%") &&
                 has(PinCommand::Close, L"关闭");
         }
         if (msg == WM_ENTERIDLE && wp == MSGF_MENU && !self.escapeSent) {
@@ -420,8 +449,11 @@ struct PinProbe {
     }
 
     // 菜单检查只读取当前窗口的可用项，随后退出原生菜单循环，避免触发系统保存或剪贴板操作。
-    void InspectMenu(HWND target, WPARAM modifiers, bool reader = false) {
+    void InspectMenu(HWND target, WPARAM modifiers, bool reader = false, bool lock = false,
+                     PinCommand selectedOpacity = PinCommand::Opacity100) {
         reading = reader;
+        locked = lock;
+        opacity = selectedOpacity;
         menuValid = escapeSent = false;
         Check(SetWindowSubclass(target, PinProc, 1, reinterpret_cast<DWORD_PTR>(this)) &&
               SetTimer(target, timer, 1500, nullptr), "无法监测贴图菜单");
@@ -472,6 +504,103 @@ void TestPinMenu(HINSTANCE instance) {
     probe.InspectMenu(remaining, MK_SHIFT);
     SendMessageW(remaining, WM_RBUTTONUP, 0, MAKELPARAM(30, 30));
     Check(!IsWindow(remaining) && SUCCEEDED(WritePinRightClickClose(false)), "兼容模式没有直接关闭贴图");
+}
+
+// 将几张真实分层窗口置于同一个独立桌面，逐步叠加锁定、穿透和不同来源的隐藏状态。
+// 所谓单次排除仅调用取帧前后的同步窗口管理入口，测试不读取桌面画面，也不改系统设置。
+void TestPinManagement(HINSTANCE instance) {
+    using Command = PinCommand;
+    PinProbe probe;
+    auto& pins = probe.pins;
+    const Window owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"贴图管理测试", WS_POPUP,
+                                      0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
+    Check(owner && SetWindowSubclass(owner.get(), PinProbe::OwnerProc, 1, reinterpret_cast<DWORD_PTR>(&probe)) &&
+          !pins.HasVisible() && !pins.CanRestore() && pins.Count() == 0, "创建贴图管理测试窗口失败");
+    const auto open = [&](LONG x, std::uint32_t color) {
+        auto frame = MakeFrame({0, 0, 320, 160}, color);
+        for (int y = 24; y < 138; ++y) {
+            if (y % 32 < 7) std::fill_n(frame.image.pixels().data() + y * 320 + 25, 223, 0xfff9fbfdu);
+        }
+        Check(pins.Open(instance, owner.get(), std::move(frame.image), {x, 110, x + 320, 270}) == S_OK,
+              "无法打开批量管理用贴图");
+        const HWND window = FindWindowW(L"Picolet.Pin", nullptr);
+        Check(window && IsWindowVisible(window) && GetWindow(window, GW_OWNER) == owner.get() &&
+              PinTestAccess::Alpha(pins, window) == 255, "新贴图应以完整不透明度显示");
+        return window;
+    };
+    const auto first = open(80, 0xff1e557au);
+    probe.pin = first;
+    const auto command = [&](Command id) { SendMessageW(first, WM_COMMAND, static_cast<WPARAM>(id), 0); };
+    const auto style = [&] { return GetWindowLongPtrW(first, GWL_EXSTYLE); };
+    const auto original = style();
+    RECT before{}, after{};
+    Check(GetWindowRect(first, &before) && (original & WS_EX_LAYERED) && (original & WS_EX_TOPMOST) &&
+          !(original & WS_EX_TRANSPARENT), "初始贴图缺少分层置顶样式或已意外穿透");
+    const auto opacity = [&](Command id, BYTE expected) {
+        command(id);
+        Check(PinTestAccess::Alpha(pins, first) == expected && GetWindowRect(first, &after) &&
+              EqualRect(&after, &before), "切换不透明度改变了窗口几何或没有提交目标混合参数");
+        probe.InspectMenu(first, 0, false, false, id);
+    };
+    opacity(Command::Opacity25, 64);
+    opacity(Command::Opacity75, 191);
+    opacity(Command::Opacity100, 255);
+    opacity(Command::Opacity50, 128);
+    SaveEvidence(L"19-贴图-显示与穿透菜单.png", probe.menuImage);
+    command(Command::ToggleLock);
+    Check(WritePinRightClickClose(true) == S_OK, "无法写入隔离的右键关闭偏好");
+    probe.InspectMenu(first, 0, false, true, Command::Opacity50);
+    SaveEvidence(L"19-贴图-锁定后菜单.png", probe.menuImage);
+    Check(SUCCEEDED(WritePinRightClickClose(false)), "未能恢复隔离的右键偏好");
+    SendMessageW(first, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(60, 60));
+    Check(GetCapture() != first, "锁定的贴图仍然进入拖动");
+    command(Command::ToggleReading);
+    Check(GetWindowRect(first, &after) && EqualRect(&before, &after) &&
+          WindowText(first).find(L"阅读模式") == std::wstring::npos, "锁定后仍能通过命令切换视窗");
+    command(Command::Edit);
+    Check(probe.source.width() == 320 && probe.source.height() == 160 &&
+          probe.source.pixels().front() == 0xff1e557au, "重新编辑错误地包含了贴图透明度或阴影");
+
+    const auto second = open(455, 0xff187066u);
+    Check(first != second && pins.Count() == 2 && pins.HasVisible() && !pins.CanRestore(),
+          "新贴图继承了其他窗口的穿透或隐藏状态");
+    command(Command::TogglePassThrough);
+    MSG notification{};
+    Check(style() == (original | WS_EX_TRANSPARENT) && !(GetWindowLongPtrW(second, GWL_EXSTYLE) & WS_EX_TRANSPARENT) &&
+          pins.CanRestore() && pins.HasVisible() &&
+          PeekMessageW(&notification, owner.get(), kPinPassThrough, kPinPassThrough, PM_REMOVE),
+          "穿透未作用于指定贴图、破坏原有样式或没有通知托盘恢复入口");
+    Check(pins.Exclude(true) == S_OK && pins.Exclude(true) == S_OK && !pins.HasVisible() &&
+          !IsWindowVisible(first) && !IsWindowVisible(second) && !pins.CanRestore(),
+          "截图排除未同步隐藏全部可见窗口或仍能提前恢复");
+    pins.RestoreAll();
+    Check(!IsWindowVisible(first) && !IsWindowVisible(second), "截图期间托盘恢复提前露出贴图");
+    Check(pins.Exclude(false) == S_OK && pins.Exclude(false) == S_OK && IsWindowVisible(first) &&
+          IsWindowVisible(second) && style() == (original | WS_EX_TRANSPARENT) && pins.CanRestore(),
+          "单次排除结束未恢复原来的可见和穿透状态");
+    pins.HideAll();
+    pins.HideAll();
+    Check(pins.Count() == 2 && !pins.HasVisible() && pins.CanRestore() && !IsWindowVisible(first) &&
+          !IsWindowVisible(second), "重复隐藏全部时丢失了贴图或恢复入口");
+
+    // 先由用户手动隐藏前两张，随后只排除新贴图。截图结束不能把用户隐藏的贴图带回来。
+    const auto third = open(250, 0xffb36235u);
+    Check(third != first && third != second && pins.Count() == 3 && pins.CanRestore() && pins.HasVisible() &&
+          pins.Exclude(true) == S_OK && !IsWindowVisible(third) && pins.Exclude(false) == S_OK &&
+          IsWindowVisible(third) && !IsWindowVisible(first) && !IsWindowVisible(second),
+          "单次排除没有区分用户主动隐藏和本次临时隐藏");
+    // 模拟应用进入重编时单独隐藏原图。托盘只处理自己隐藏的窗口，并解除鼠标穿透。
+    ShowWindow(third, SW_HIDE);
+    pins.RestoreAll();
+    Check(IsWindowVisible(first) && IsWindowVisible(second) && !IsWindowVisible(third) &&
+          !pins.CanRestore() && style() == original && PinTestAccess::Alpha(pins, first) == 128 &&
+          GetWindowRect(first, &after) && EqualRect(&before, &after), "批量恢复误显示重编原图或改变贴图状态");
+    probe.InspectMenu(first, 0, false, true, Command::Opacity50);
+    command(Command::ToggleLock);
+    probe.InspectMenu(first, 0, false, false, Command::Opacity50);
+    pins.CloseAll();
+    Check(!pins.Count() && !pins.HasVisible() && !pins.CanRestore() && !IsWindow(first) && !IsWindow(second) &&
+          !IsWindow(third), "关闭全部未清理隐藏贴图或仍留下无效恢复入口");
 }
 
 // 使用超过 32767 行的模拟长图。首尾色带、末行和正文等距分隔线都属于原图，
@@ -544,6 +673,27 @@ void TestPinReader(HINSTANCE instance) {
     const auto shifted = capture();
     Check(!std::ranges::equal(zoomed.pixels(), shifted.pixels()) && spacing(shifted) == spacing(zoomed),
           "Shift 滚轮未横向浏览或意外改变倍率");
+    // 锁定仅禁止拖动和缩放。滚轮阅读必须继续可用，隐藏、排除和恢复也不能重置阅读位置。
+    command(PinCommand::ToggleLock);
+    probe.InspectMenu(probe.pin, 0, true, true);
+    SaveEvidence(L"19-阅读-锁定菜单.png", probe.menuImage);
+    const auto locked = capture();
+    wheel(1, MK_CONTROL);
+    command(PinCommand::FitWidth);
+    command(PinCommand::ActualSize);
+    Check(std::ranges::equal(locked.pixels(), capture().pixels()), "锁定后阅读倍率仍会被滚轮或命令改变");
+    wheel(-3);
+    const auto scrolled = capture();
+    Check(spacing(scrolled) == spacing(locked) && !std::ranges::equal(locked.pixels(), scrolled.pixels()),
+          "锁定后无法继续阅读或滚轮改变了倍率");
+    SaveEvidence(L"19-阅读-锁定后滚动.png", scrolled);
+    probe.pins.HideAll();
+    Check(!IsWindowVisible(probe.pin), "批量隐藏漏掉阅读贴图");
+    probe.pins.RestoreAll();
+    Check(IsWindowVisible(probe.pin) && probe.pins.Exclude(true) == S_OK && !IsWindowVisible(probe.pin) &&
+          probe.pins.Exclude(false) == S_OK && IsWindowVisible(probe.pin) &&
+          std::ranges::equal(scrolled.pixels(), capture().pixels()), "恢复阅读时视窗位置、倍率或滚动行发生变化");
+    command(PinCommand::ToggleLock);
     command(PinCommand::FitWidth);
     const auto fitted = capture();
     Check(spacing(fitted) == spacing(top) && fitted.pixels()[top.width() * (shadow + 5) + top.width() / 2] == head,
@@ -1064,6 +1214,7 @@ void RunWindowTests(const fs::path& temporary) {
     TestGifCountdown(instance, owner.get(), temporary);
     TestGifPreview(instance, owner.get(), temporary);
     TestPinMenu(instance);
+    TestPinManagement(instance);
     TestPinReader(instance);
     TestCaptureGuide(owner.get());
     TestSettingsLayout(instance, owner.get());

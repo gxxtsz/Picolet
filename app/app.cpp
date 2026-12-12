@@ -9,6 +9,7 @@
 #include <picolet/desktop/long_capture.h>
 #include <picolet/desktop/overlay.h>
 #include <picolet/desktop/pins.h>
+#include <picolet/desktop/pin_menu.h>
 #include <picolet/desktop/preferences.h>
 #include <picolet/desktop/shortcut_dialog.h>
 #include <picolet/desktop/startup.h>
@@ -50,6 +51,7 @@ enum class Operation { Idle, PendingCapture, Selecting, Scrolling, RecordingGif,
 struct CaptureSession {
     DesktopFrame frame;
     SelectionOverlay overlay;
+    bool excludePins = false;  // 只属于这次截图。中断时释放隐藏状态，恢复编辑时重新排除当前贴图。
 
     void Close() noexcept {
         overlay.Close();
@@ -128,8 +130,14 @@ private:
     // 由用户从托盘触发。系统确认并启动新进程后退出当前实例，取消或失败时恢复托盘操作和快捷键。
     void RestartElevated() noexcept;
 
-    void RequestCapture() noexcept;
-    void StartCapture() noexcept;
+    // excludePins 只对本次冻结帧及从该帧启动的滚动采集或 GIF 录制有效，不写入用户设置。
+    void RequestCapture(bool excludePins = false) noexcept;
+    // 托盘消息返回后再隐藏贴图并采集。隐藏或刷新失败时放弃本次截图，避免误带入贴图。
+    void StartCapture(bool excludePins) noexcept;
+    // 在用户选择退出或重新启动时说明即将关闭的贴图数量，包括已隐藏的贴图。
+    bool ConfirmClosingPins() noexcept;
+    // 进入本次排除模式后等待桌面合成器刷新并复查可见性，任一环节失败立即还原原先的贴图。
+    bool ExcludePins() noexcept;
     void HandleOverlayAction(OverlayAction action) noexcept;
     // 从受管贴图复制原尺寸像素进入独立编辑器。pin 在编辑时暂时隐藏，结束编辑即恢复。
     // image 仅供同步处理该消息时借用，先核对其与窗口的所属关系再读取。
@@ -266,7 +274,10 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
         Guide(wparam != 0);
         return 0;
     case kCaptureRequest:
-        if (operation_ == Operation::PendingCapture) StartCapture();
+        if (operation_ == Operation::PendingCapture) StartCapture(wparam != 0);
+        return 0;
+    case kPinPassThrough:
+        Notify(L"贴图已开启鼠标穿透。右击托盘图标，选择“恢复贴图并取消穿透”即可重新操作。");
         return 0;
     case kEditPin:
         EditPin(reinterpret_cast<const Image*>(wparam), reinterpret_cast<HWND>(lparam));
@@ -397,6 +408,10 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
     std::swprintf(label, std::size(label), L"截图\t%ls%ls", escaped,
                   binding.key && !hotkeys_.enabled() ? L"（未启用）" : L"");
     AppendMenuW(menu.get(), MF_STRING, TrayCapture, label);
+    if (!AppendPinCommands(menu.get(), pins_.HasVisible(), pins_.CanRestore())) {
+        Notify(L"创建贴图菜单失败，请重新打开托盘菜单。");
+        return;
+    }
     if (interrupted_) {
         AppendMenuW(menu.get(), MF_STRING, TrayRestore, L"恢复上次编辑");
         AppendMenuW(menu.get(), MF_STRING, TrayDiscard, L"丢弃上次编辑…");
@@ -425,6 +440,13 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
     }
     switch (command) {
     case TrayCapture: RequestCapture(); break;
+    case TrayExcludePins: RequestCapture(true); break;
+    case TrayHidePins: pins_.HideAll(); ResumeHotkeys(); break;
+    case TrayRestorePins:
+        pins_.RestoreAll();
+        if (pins_.CanRestore()) Notify(L"部分贴图未能恢复，请稍后重试。");
+        ResumeHotkeys();
+        break;
     case TrayRestore: RestoreCapture(); break;
     case TrayDiscard:
         menuOpen_ = true;
@@ -436,10 +458,26 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
         break;
     case TrayGuide: Guide(false); break;
     case TraySettings: ShowSettings(); break;
-    case TrayRestartElevated: RestartElevated(); break;
-    case TrayExit: DestroyWindow(window_); break;
+    case TrayRestartElevated:
+    case TrayExit:
+        if (ConfirmClosingPins()) {
+            if (command == TrayRestartElevated) RestartElevated();
+            else DestroyWindow(window_);
+        } else if (operation_ != Operation::Exiting) ResumeHotkeys();
+        break;
     default: ResumeHotkeys(); break;
     }
+}
+
+bool App::ConfirmClosingPins() noexcept {
+    const auto count = pins_.Count();
+    if (!count) return true;
+    wchar_t question[180]{};
+    std::swprintf(question, std::size(question), L"继续将关闭 %zu 张贴图，包括隐藏的贴图。请先保存需要的图片。仍要继续吗？", count);
+    menuOpen_ = true;
+    const int choice = MessageBoxW(window_, question, L"Picolet · 关闭贴图", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+    menuOpen_ = false;
+    return choice == IDYES && !sessionLocked_ && operation_ == Operation::Idle;
 }
 
 void App::RestartElevated() noexcept {
@@ -510,21 +548,33 @@ void App::ShowSettings() noexcept {
     ResumeHotkeys();
 }
 
-void App::RequestCapture() noexcept {
+bool App::ExcludePins() noexcept {
+    if (SUCCEEDED(pins_.Exclude(true)) && SUCCEEDED(DwmFlush()) && !pins_.HasVisible()) return true;
+    pins_.Exclude(false);
+    return false;
+}
+
+void App::RequestCapture(bool excludePins) noexcept {
     if (operation_ != Operation::Idle || menuOpen_ || sessionLocked_) return;
     hotkeys_.Pause();
     operation_ = Operation::PendingCapture;
     // 托盘菜单先退出自身消息循环，下一条消息再取帧，避免把菜单截进去。
-    if (!PostMessageW(window_, kCaptureRequest, 0, 0)) EndCapture(L"无法启动截图，请重试。");
+    if (!PostMessageW(window_, kCaptureRequest, excludePins, 0)) EndCapture(L"无法启动截图，请重试。");
 }
 
-void App::StartCapture() noexcept {
+void App::StartCapture(bool excludePins) noexcept {
     if (!active_) active_.reset(new (std::nothrow) CaptureSession);
     if (!active_) { EndCapture(L"没有足够内存创建截图，请稍后重试。"); return; }
     POINT origin{};
     GetCursorPos(&origin);
-    // 已有贴图和其他桌面窗口一起取帧；任何新遮罩都在抓取完成后创建。
-    DwmFlush();
+    active_->excludePins = excludePins;
+    // 排除状态维持到采集完成。否则从冻结画面转入长截图或录制时，贴图会突然重新进入画面。
+    if (excludePins && !ExcludePins()) {
+        EndCapture(L"无法确认贴图已隐藏，已停止本次截图。");
+        return;
+    }
+    if (!excludePins) DwmFlush();
+    if (operation_ != Operation::PendingCapture || sessionLocked_) return;
     const auto captured = CaptureDesktop(active_->frame);
     if (FAILED(captured)) {
         EndCapture(captured == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
@@ -553,10 +603,12 @@ void App::InterruptCapture() noexcept {
     }
     interruptDeadline_ = expires;
     active_->overlay.Suspend();
+    const bool restoreFailed = active_->excludePins && FAILED(pins_.Exclude(false));
     interrupted_ = std::move(active_);
     operation_ = Operation::Idle;
     ResumeHotkeys();
-    Notify(L"编辑已暂停。5 分钟内可右键点击托盘图标，选择“恢复上次编辑”。");
+    Notify(restoreFailed ? L"编辑已暂停，部分贴图未能自动显示。可从托盘恢复贴图，或在 5 分钟内恢复编辑。"
+                         : L"编辑已暂停。5 分钟内可右键点击托盘图标，选择“恢复上次编辑”。");
 }
 
 void App::RestoreCapture() noexcept {
@@ -565,6 +617,16 @@ void App::RestoreCapture() noexcept {
     if (!interrupted_ || sessionLocked_) {
         ResumeHotkeys();
         if (!sessionLocked_) Notify(L"上次中断的编辑已失效，请重新截图。");
+        return;
+    }
+    if (interrupted_->excludePins && !ExcludePins()) {
+        Notify(L"无法重新隐藏贴图，上次编辑仍保留，可稍后重试。");
+        ResumeHotkeys();
+        return;
+    }
+    if (operation_ != Operation::Idle || !interrupted_ || sessionLocked_) {
+        pins_.Exclude(false);
+        if (operation_ == Operation::Idle) ResumeHotkeys();
         return;
     }
     hotkeys_.Pause();
@@ -746,6 +808,7 @@ void App::HandleScrollAction(ScrollAction action) noexcept {
         return;
     }
     scrolling_.Close();
+    if (active_->excludePins && FAILED(pins_.Exclude(false))) Notify(L"部分贴图未能自动显示，可从托盘恢复。");
     active_->Close();
     longEditing_ = true;
     operation_ = Operation::EditingLong;
@@ -828,6 +891,7 @@ void App::EndCapture(const wchar_t* error) noexcept {
     KillTimer(window_, kGifRecordingTimer);
     gifRecording_.Close();
     if (active_) active_->Close();
+    if (FAILED(pins_.Exclude(false))) Notify(L"部分贴图未能自动显示，可从托盘选择“恢复贴图并取消穿透”。");
     longEditor_.Close();
     scrolling_.Close();
     longFrame_ = {};

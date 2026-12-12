@@ -2,6 +2,7 @@
 #include <picolet/resources/resources.h>
 #include <picolet/desktop/settings.h>
 #include <picolet/desktop/gif_options.h>
+#include <picolet/desktop/pin_menu.h>
 #include <picolet/desktop/shortcut_dialog.h>
 
 #include <commctrl.h>
@@ -292,6 +293,33 @@ void TestGifPreference() {
           ReadGifOptions().scale == 50 && ReadGifOptions().countdown == 5 &&
           WritePreference(L"GifOptions", 0xffffffff) == S_OK && ReadGifOptions().scale == 100 &&
           ReadGifOptions().cursor && !ReadPinRightClickClose(), "损坏配置回退或隔离异常");
+}
+
+// 原生菜单只在内存中构造，不显示托盘或实际贴图。四种状态都保留已有命令并直接追加可用项。
+void TestPinTrayCommands() {
+    for (const bool visible : {false, true}) {
+        for (const bool restorable : {false, true}) {
+            const MenuHandle tray(CreatePopupMenu());
+            Check(tray && AppendMenuW(tray.get(), MF_STRING, 1, L"截图") &&
+                  AppendPinCommands(tray.get(), visible, restorable), "创建贴图托盘命令失败");
+            int position = 0;
+            const auto verify = [&](UINT command, const wchar_t* name) {
+                wchar_t text[64]{};
+                Check(GetMenuItemID(tray.get(), position) == command &&
+                      !(GetMenuState(tray.get(), position, MF_BYPOSITION) & (MF_DISABLED | MF_GRAYED | MF_POPUP)) &&
+                      GetMenuStringW(tray.get(), position, text, 64, MF_BYPOSITION) > 0 &&
+                      std::wstring_view(text) == name, "贴图托盘命令位置、可用性或名称错误");
+                ++position;
+            };
+            verify(1, L"截图");
+            if (visible) {
+                verify(TrayExcludePins, L"截图时排除贴图");
+                verify(TrayHidePins, L"隐藏所有贴图");
+            }
+            if (restorable) verify(TrayRestorePins, L"恢复贴图并取消穿透");
+            Check(GetMenuItemCount(tray.get()) == position, "托盘存在多余的贴图命令或分隔线");
+        }
+    }
 }
 
 void TestPinPreference(HKEY root) {
@@ -672,6 +700,7 @@ int RunStartupVerification(int argc, wchar_t** argv) {
             TestCommit(sandbox.root());
             TestPermissionFailures(sandbox.root());
             TestPinPreference(sandbox.root());
+            TestPinTrayCommands();
             TestGifPreference();
             TestTrayRetry();
             TestHotkeyRegistration();
