@@ -255,7 +255,7 @@ HRESULT AnnotationHistory::Commit(const DesktopFrame& frame, Annotation&& mark) 
     RECT visible{};
     if (!IntersectRect(&visible, &ink, &frame.bounds)) return S_FALSE;
     if (!ReserveEntry(steps_, cursor_) || !ReserveEntry(marks_, applied_)) return E_OUTOFMEMORY;
-    const auto status = Rebuild(frame, applied_, &mark);
+    const auto status = Rebuild(frame, segmentStart_, applied_, &mark);
     if (SUCCEEDED(status)) {
         static_assert(std::is_nothrow_move_constructible_v<Annotation>);
         steps_.resize(cursor_);
@@ -274,8 +274,20 @@ HRESULT AnnotationHistory::CommitCrop(RECT before, RECT after, bool restore) noe
     if (!ReserveEntry(steps_, cursor_)) return E_OUTOFMEMORY;
     steps_.resize(cursor_);
     marks_.resize(applied_);
-    steps_.push_back({restore ? L"恢复整图" : L"裁剪", true, before, after});
+    steps_.push_back({restore ? L"恢复整图" : L"裁剪", Action::Crop, before, after});
     ++cursor_;
+    return S_OK;
+}
+
+HRESULT AnnotationHistory::Reselect(RECT before, RECT after) noexcept {
+    if (IsRectEmpty(&before) || IsRectEmpty(&after)) return E_INVALIDARG;
+    if (!ReserveEntry(steps_, cursor_)) return E_OUTOFMEMORY;
+    steps_.resize(cursor_);
+    marks_.resize(applied_);
+    steps_.push_back({L"重选", Action::Reselect, before, after, segmentStart_});
+    ++cursor_;
+    segmentStart_ = applied_;
+    patch_ = {};
     return S_OK;
 }
 
@@ -290,11 +302,17 @@ const wchar_t* AnnotationHistory::RedoLabel() const noexcept {
 HRESULT AnnotationHistory::Undo(const DesktopFrame& frame, RECT* selection) noexcept {
     if (!can_undo()) return S_FALSE;
     const auto& step = steps_[cursor_ - 1];
-    if (step.crop) {
+    if (step.action != Action::Mark) {
         if (!selection) return E_POINTER;
+        if (step.action == Action::Reselect) {
+            // 当前段的笔画均已撤销。上一段的终点就是当前游标，重建成功后再切换可见范围。
+            const auto status = Rebuild(frame, step.previousStart, applied_);
+            if (FAILED(status)) return status;
+            segmentStart_ = step.previousStart;
+        }
         *selection = step.before;
     } else {
-        const auto status = Rebuild(frame, applied_ - 1);
+        const auto status = Rebuild(frame, segmentStart_, applied_ - 1);
         if (FAILED(status)) return status;
         --applied_;
     }
@@ -305,11 +323,15 @@ HRESULT AnnotationHistory::Undo(const DesktopFrame& frame, RECT* selection) noex
 HRESULT AnnotationHistory::Redo(const DesktopFrame& frame, RECT* selection) noexcept {
     if (!can_redo()) return S_FALSE;
     const auto& step = steps_[cursor_];
-    if (step.crop) {
+    if (step.action != Action::Mark) {
         if (!selection) return E_POINTER;
+        if (step.action == Action::Reselect) {
+            segmentStart_ = applied_;
+            patch_ = {};
+        }
         *selection = step.after;
     } else {
-        const auto status = Rebuild(frame, applied_ + 1);
+        const auto status = Rebuild(frame, segmentStart_, applied_ + 1);
         if (FAILED(status)) return status;
         ++applied_;
     }
@@ -321,21 +343,23 @@ void AnnotationHistory::Clear() noexcept {
     steps_.clear();
     cursor_ = 0;
     marks_.clear();
+    segmentStart_ = 0;
     applied_ = 0;
     patch_ = {};
 }
 
-HRESULT AnnotationHistory::Rebuild(const DesktopFrame& frame, std::size_t count, const Annotation* pending) noexcept {
-    const auto total = count + (pending ? 1 : 0);
-    if (total == 0) {
+HRESULT AnnotationHistory::Rebuild(const DesktopFrame& frame, std::size_t first, std::size_t end,
+                                   const Annotation* pending) noexcept {
+    const auto total = end + (pending ? 1 : 0);
+    if (total == first) {
         patch_ = {};
         return S_OK;
     }
     const auto markAt = [&](std::size_t i) -> const Annotation& {
-        return i < count ? marks_[i] : *pending;
+        return i < end ? marks_[i] : *pending;
     };
     DesktopFrame patch;
-    for (std::size_t i = 0; i < total; ++i) {
+    for (std::size_t i = first; i < total; ++i) {
         const RECT ink = InkBounds(markAt(i));
         UnionRect(&patch.bounds, &patch.bounds, &ink);
     }
@@ -361,7 +385,7 @@ HRESULT AnnotationHistory::Rebuild(const DesktopFrame& frame, std::size_t count,
     // 马赛克按提交顺序处理已画好的像素。必须先等待 GDI 批处理写入 DIB，再由 CPU 读取。
     bool ok = true;
     const POINT origin{patch.bounds.left, patch.bounds.top};
-    for (std::size_t i = 0; ok && i < total; ++i) {
+    for (std::size_t i = first; ok && i < total; ++i) {
         const auto& mark = markAt(i);
         if (mark.tool == EditTool::Pixels) {
             ok = GdiFlush() != FALSE;
@@ -425,7 +449,7 @@ HRESULT AnnotationHistory::GifMasks(const RECT& selection, std::vector<RECT>& ma
         return E_INVALIDARG;
     try {
         std::vector<RECT> regions;
-        for (std::size_t i = 0; i < applied_; ++i) {
+        for (std::size_t i = segmentStart_; i < applied_; ++i) {
             const auto& mark = marks_[i];
             if (mark.tool != EditTool::Mosaic && !(mark.tool == EditTool::Rectangle && mark.filled)) continue;
             // 两种矩形的墨迹范围均包含反向拖动的末端像素，并受创建时的选区约束。
@@ -466,14 +490,17 @@ HRESULT AnnotationHistory::MapToLongImage(const DesktopFrame& source, const RECT
     if (FAILED(hr) || before.width() != width || before.height() != height) return FAILED(hr) ? hr : E_INVALIDARG;
     AnnotationHistory mapped, prefix;
     try {
-        // 标注映射后成为像素片段，仍沿用原操作名称；长图的裁剪不会继承旧画布的坐标。
-        mapped.steps_.reserve(marks_.size());
-        for (const auto& step : steps_) if (!step.crop) mapped.steps_.push_back(step);
-        mapped.cursor_ = applied_;
-        mapped.marks_.reserve(marks_.size());
+        // 找到上次已应用的重选之后的首个动作。后续重做分支中若还有重选，到此为止。
+        std::size_t begin = cursor_;
+        while (begin && steps_[begin - 1].action != Action::Reselect) --begin;
+        for (auto i = begin; i < steps_.size() && steps_[i].action != Action::Reselect; ++i)
+            if (steps_[i].action == Action::Mark) mapped.steps_.push_back(steps_[i]);
+        mapped.cursor_ = applied_ - segmentStart_;
+        mapped.marks_.reserve(mapped.steps_.size());
         const std::array<int, 4> edges{0, placement.fixedTop, height - placement.fixedBottom, height};
         const std::array<int, 3> destinations{0, placement.seedBodyTop, placement.resultHeight - placement.fixedBottom};
-        for (const auto& original : marks_) {
+        for (std::size_t i = 0; i < mapped.steps_.size(); ++i) {
+            const auto& original = marks_[segmentStart_ + i];
             // prefix 始终在原冻结帧中重放，像素差异因此保留了原有裁剪、文字换行和马赛克分块。
             hr = prefix.Commit(source, Annotation(original));
             if (FAILED(hr)) return hr;
@@ -511,8 +538,8 @@ HRESULT AnnotationHistory::MapToLongImage(const DesktopFrame& source, const RECT
             mapped.marks_.push_back(std::move(mark));
             before = std::move(after);
         }
-        mapped.applied_ = applied_;
-        hr = mapped.Rebuild(target, applied_);
+        mapped.applied_ = mapped.cursor_;
+        hr = mapped.Rebuild(target, 0, mapped.applied_);
         if (FAILED(hr)) return hr;
         result = std::move(mapped);
         return S_OK;

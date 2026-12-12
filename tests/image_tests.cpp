@@ -252,6 +252,64 @@ void TestAnnotations() {
     Check(!history.can_undo() && !history.can_redo(), "清空后仍保留裁剪记录");
 }
 
+void TestReselectHistory() {
+    DesktopFrame frame;
+    frame.bounds = {0, 0, 16, 12};
+    Check(frame.image.Resize(16, 12) == S_OK, "创建重选测试底图失败");
+    AnnotationHistory history;
+    const auto add = [&](RECT clip, POINT first, POINT last) {
+        Annotation box;
+        box.tool = EditTool::Rectangle;
+        box.filled = true;
+        box.clip = clip;
+        box.first = first;
+        box.last = last;
+        Check(history.Commit(frame, std::move(box)) == S_OK, "创建重选测试标注失败");
+    };
+    const RECT second{1, 1, 13, 9}, third{2, 2, 14, 10};
+    add(frame.bounds, {2, 2}, {4, 4});
+    add(frame.bounds, {7, 3}, {10, 6});
+    Image original, current;
+    std::vector<RECT> masks;
+    Check(history.Render(frame, frame.bounds, original) == S_OK &&
+          history.Reselect(frame.bounds, {}) == E_INVALIDARG && !history.empty() &&
+          history.Reselect(frame.bounds, second) == S_OK && history.empty() &&
+          history.GifMasks(second, masks) == S_OK && masks.empty() && history.patch().image.empty(),
+          "取消或完成重选后，标注及录制遮挡状态错误");
+    add(second, {5, 5}, {9, 8});
+    Image middle;
+    Check(history.Render(frame, second, middle) == S_OK && middle.pixels()[2 * 12 + 2] == 0xff000000u &&
+          history.GifMasks(second, masks) == S_OK && masks.size() == 1, "旧选区标注进入了重选后的合成图");
+    Check(history.Reselect(second, third) == S_OK && lstrcmpW(history.UndoLabel(), L"重选") == 0,
+          "第二次重选未成为独立动作");
+    RECT selection = third;
+    DesktopFrame broken;
+    broken.bounds = frame.bounds;
+    Check(history.Undo(frame) == E_POINTER && FAILED(history.Undo(broken, &selection)) &&
+          EqualRect(&selection, &third) && history.empty(), "重建失败却改变了选区或历史");
+    Check(history.Undo(frame, &selection) == S_OK && EqualRect(&selection, &second) &&
+          history.Render(frame, selection, current) == S_OK && std::ranges::equal(current.pixels(), middle.pixels()) &&
+          history.Undo(frame) == S_OK && history.empty(), "未恢复中间选区或无法单独撤销这一段的标注");
+
+    // 游标停在中间选区的第一笔之前。只迁移这一笔的重做记录，不能跨过前后的重选边界。
+    DesktopFrame target;
+    target.bounds = {0, 0, 12, 8};
+    AnnotationHistory mapped;
+    Check(CropImage(frame, second, target.image) == S_OK &&
+          history.MapToLongImage(frame, second, {0, 0, 0, 8, 8}, target, mapped) == S_OK &&
+          !mapped.can_undo() && mapped.Redo(target) == S_OK && !mapped.can_redo() &&
+          mapped.Render(target, target.bounds, current) == S_OK && std::ranges::equal(current.pixels(), middle.pixels()),
+          "迁移长图时携带了其他选区的历史或丢失当前选区的重做分支");
+    Check(history.Undo(frame, &selection) == S_OK && EqualRect(&selection, &frame.bounds) &&
+          history.Render(frame, selection, current) == S_OK && std::ranges::equal(current.pixels(), original.pixels()) &&
+          history.GifMasks(selection, masks) == S_OK && masks.size() == 2, "撤销首次重选未恢复原有两笔标注");
+    Check(history.Redo(frame, &selection) == S_OK && EqualRect(&selection, &second) && history.empty() &&
+          history.Redo(frame) == S_OK && history.Redo(frame, &selection) == S_OK &&
+          EqualRect(&selection, &third) && history.empty() && !history.can_redo(), "重做多次重选时串入旧标注");
+    Check(history.Undo(frame, &selection) == S_OK && history.Reselect(second, second) == S_OK &&
+          history.empty() && !history.can_redo(), "同范围重选未清除当前标注或未替换旧分支");
+}
+
 void TestMosaicDraft() {
     DesktopFrame frame;
     frame.bounds = {-20, -14, 8, 10};
@@ -647,6 +705,7 @@ int main() {
         TestSelectionAdjustments();
         TestPinShadow();
         TestAnnotations();
+        TestReselectHistory();
         TestMosaicDraft();
         TestShapeAnnotations();
         TestShortcuts();

@@ -51,7 +51,7 @@ struct Annotation {
 // 马赛克通常使用像素预览，无法生成预览时可用本函数画出虚线边界。
 void DrawAnnotationDraft(HDC dc, const Annotation& mark, POINT origin) noexcept;
 
-// 按实际操作顺序保存当前会话的标注和已应用的裁剪。冻结帧由调用方持有，所有方法在同一 UI 线程调用。
+// 按实际操作顺序保存当前会话的标注、重选和已应用的裁剪。冻结帧由调用方持有，所有方法在同一 UI 线程调用。
 class AnnotationHistory {
 public:
     // 提交一笔并重建合成图。成功后才丢弃可重做的标注，失败时保留原游标和图像。
@@ -62,17 +62,22 @@ public:
     // 范围不变返回 S_FALSE，均保留重做分支。返回 S_OK 后调用方再更新界面选区。
     HRESULT CommitCrop(RECT before, RECT after, bool restore = false) noexcept;
 
+    // 普通截图完成重新框选后调用。before 为原选区，after 为新选区，均为同一冻结桌面上的非空物理像素范围。
+    // 每次重选开启一段空白的标注历史，即使范围相同也会隐藏旧标注。仅记录范围和笔画索引，
+    // 不复制冻结图或合成图。空范围或分配失败时保留原有历史，调用方应恢复重选前的范围。
+    HRESULT Reselect(RECT before, RECT after) noexcept;
+
     // 每次只撤销或重做一个动作。标注操作不改选区；裁剪操作只写回范围，不重新合成标注。
-    // 含裁剪的编辑器须传入当前选区，遇到裁剪而未传指针时返回 E_POINTER，不跳过该步。
+    // 重选操作同步恢复对应范围和该段的标注。遇到裁剪或重选而未传选区时返回 E_POINTER，不跳过该步。
     // 已到历史边界时返回 S_FALSE，合成失败时保留当前历史、选区和图像。
     HRESULT Undo(const DesktopFrame& frame, RECT* selection = nullptr) noexcept;
     HRESULT Redo(const DesktopFrame& frame, RECT* selection = nullptr) noexcept;
 
-    // 清除全部操作（含重做分支），释放合成图。用于重新框选和结束会话。
+    // 结束会话时清除所有选区的操作（含重做分支），释放合成图。
     void Clear() noexcept;
 
-    // empty 只判断当前是否没有已应用的标注。即使底图没有标注，仍可能有可撤销的裁剪。
-    bool empty() const noexcept { return applied_ == 0; }
+    // empty 只判断当前选区这一段是否没有已应用的标注，仍可能有可撤销的裁剪或重选。
+    bool empty() const noexcept { return applied_ == segmentStart_; }
     bool can_undo() const noexcept { return cursor_ != 0; }
     bool can_redo() const noexcept { return cursor_ < steps_.size(); }
 
@@ -97,7 +102,7 @@ public:
     // 只有返回 S_OK 时才替换 result。无交集时返回 S_FALSE，调用不会修改标注历史。
     HRESULT RenderMosaicDraft(const DesktopFrame& frame, const RECT& area, Image& result) const noexcept;
 
-    // 将普通截图的标注历史（含重做分支及原动作名称）映射到长图。长图有独立的裁剪范围。
+    // 只将当前选区这一段的标注历史（含段内重做分支及原动作名称）映射到长图，不跨重选边界。
     // sourceRect 是首帧的桌面物理矩形，placement 描述
     // 固定头、正文和固定尾的位置。逐笔保存像素差异，保证跨段文字和马赛克的原始效果。
     // target 使用图片局部坐标，必须从 (0,0) 开始；所有转换成功后才替换 result，源历史不变。
@@ -105,19 +110,23 @@ public:
                            const DesktopFrame& target, AnnotationHistory& result) const noexcept;
 
 private:
-    // 标注仍按绘制顺序只保存一份。cursor_ 统计已应用的全部动作，applied_ 只统计其中的标注。
+    // 标注按绘制顺序只保存一份。cursor_ 统计已应用的全部动作，applied_ 只统计其中的标注。
+    enum class Action { Mark, Crop, Reselect };
     struct Step {
         const wchar_t* label;
-        bool crop = false;
+        Action action = Action::Mark;
         RECT before{}, after{};
+        std::size_t previousStart = 0;  // 重选前这一段的首笔索引，撤销重选时用来恢复标注。
     };
     std::vector<Step> steps_;
     std::size_t cursor_ = 0;
 
-    // 按前 count 笔合成。追加新标注时，把候选笔画叠在此前缀上，重做分支留待提交后清理。
-    HRESULT Rebuild(const DesktopFrame& frame, std::size_t count, const Annotation* pending = nullptr) noexcept;
+    // 合成 [first, end) 中的标注和可选的候选笔画。成功后才更新历史索引和重做分支。
+    HRESULT Rebuild(const DesktopFrame& frame, std::size_t first, std::size_t end,
+                    const Annotation* pending = nullptr) noexcept;
 
     std::vector<Annotation> marks_;
+    std::size_t segmentStart_ = 0;  // 当前选区仅显示 [segmentStart_, applied_) 中的标注。
     std::size_t applied_ = 0;
     DesktopFrame patch_;
 };

@@ -11,7 +11,8 @@ namespace picolet {
 
 inline constexpr UINT kOverlayAction = WM_APP + 2;
 // RecordGif 仅由普通截图工具栏在选区有效时投递，应用随后接管录制会话。
-enum class OverlayAction : WPARAM { Cancel, Copy, Save, Pin, LongCapture, RecordGif };
+// Interrupt 只表示普通遮罩意外失焦。应用可暂存当前会话，主动放弃始终发送 Cancel。
+enum class OverlayAction : WPARAM { Cancel, Copy, Save, Pin, LongCapture, RecordGif, Interrupt };
 
 // 置顶遮罩和选区工具栏。调用方保有冻结帧，在关闭遮罩之前不能修改或释放它。
 // 选区和标注使用桌面物理坐标，工具栏与尺寸标签各自按所在屏幕的 DPI 布局。
@@ -83,6 +84,10 @@ private:
     void Command(Shortcut shortcut) noexcept;
     void PressButton(ToolbarButton button) noexcept;
     void AdjustSize() noexcept;
+    // 取消最内层交互。没有可退回的操作时，长图须明确确认才允许丢弃。
+    void CancelCurrent() noexcept;
+    // 新范围确定后才提交重选动作。若失败则还原旧选区和标注，剪贴板不变。
+    void CommitReselection() noexcept;
     void PostAction(OverlayAction action) noexcept;
     void SelectFullscreen() noexcept;
     void BeginDrag(POINT point) noexcept;
@@ -180,6 +185,7 @@ private:
     UINT dpi_ = USER_DEFAULT_SCREEN_DPI;
     RECT selection_{};
     RECT original_{};
+    RECT beforeReselect_{};  // 非空表示等待新选区，保留原标注直到提交成功。
     POINT anchor_{};
     POINT start_{};
     unsigned edges_ = EdgeNone;

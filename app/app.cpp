@@ -19,8 +19,11 @@
 #include <gdiplus.h>
 #include <shellapi.h>
 #include <windowsx.h>
+#include <wtsapi32.h>
 
 #include <cwchar>
+#include <memory>
+#include <new>
 #include <vector>
 
 namespace picolet {
@@ -34,8 +37,23 @@ constexpr UINT kTrayIcon = 1;
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kCaptureRequest = WM_APP + 4;
 constexpr UINT_PTR kGifRecordingTimer = 0x5047;
-enum TrayCommand : UINT { TrayCapture = 2001, TraySettings, TrayExit, TrayRestartElevated };
+constexpr UINT_PTR kInterruptedTimer = 0x5048;
+constexpr UINT kInterruptedLifetime = 5 * 60 * 1000;
+enum TrayCommand : UINT { TrayCapture = 2001, TraySettings, TrayExit, TrayRestartElevated, TrayRestore, TrayDiscard };
 enum class Operation { Idle, PendingCapture, Selecting, Scrolling, RecordingGif, EditingLong, EditingSettings, Output, Restarting, Exiting };
+
+// 遮罩保存指向冻结帧的指针，原生窗口又保存指向遮罩的指针。挂起和恢复仅转移所有权，
+// 不移动这两个对象，也不复制桌面像素。释放最后一个所有者时先销毁窗口，再释放冻结画面。
+struct CaptureSession {
+    DesktopFrame frame;
+    SelectionOverlay overlay;
+
+    void Close() noexcept {
+        overlay.Close();
+        frame = {};
+    }
+    ~CaptureSession() { if (overlay.window()) overlay.Close(); }
+};
 
 void ShowError(HWND owner, const wchar_t* message) noexcept {
     MessageBoxW(owner, message, kTitle, MB_OK | MB_ICONERROR);
@@ -105,6 +123,15 @@ private:
     void RequestCapture() noexcept;
     void StartCapture() noexcept;
     void HandleOverlayAction(OverlayAction action) noexcept;
+    // 截图失焦时保存最近一次普通编辑，恢复全局热键。再次按截图键创建独立会话。
+    void InterruptCapture() noexcept;
+    // 只允许在空闲时从托盘恢复，通过单调时钟复核时限，防止菜单打开期间超时仍能恢复。
+    void RestoreCapture() noexcept;
+    // 释放中断的冻结帧和窗口。主动丢弃、超时、桌面布局变化与退出共用该清理入口。
+    void DiscardInterrupted() noexcept;
+    void ExpireInterrupted() noexcept;
+    // 登录会话锁定、注销或断开时清除中断记录，同时结束当前编辑和录制。
+    void HandleSessionChange(WPARAM event) noexcept;
     // 长截图保留原遮罩直到新编辑器成功打开；取消或创建失败均可恢复原截图。
     void StartLongCapture() noexcept;
     void HandleScrollAction(ScrollAction action) noexcept;
@@ -112,7 +139,7 @@ private:
     void StartGifRecording() noexcept;
     void UpdateGifRecording() noexcept;
     void StopGifForDisplayChange() noexcept;
-    SelectionOverlay& ActiveEditor() noexcept { return longEditing_ ? longEditor_ : overlay_; }
+    SelectionOverlay& ActiveEditor() noexcept { return longEditing_ ? longEditor_ : active_->overlay; }
     void EndCapture(const wchar_t* error = nullptr) noexcept;
 
     HINSTANCE instance_;
@@ -128,8 +155,9 @@ private:
     bool menuOpen_ = false;
     Operation operation_ = Operation::Idle;
     Hotkeys hotkeys_;
-    DesktopFrame frame_;
-    SelectionOverlay overlay_;
+    std::unique_ptr<CaptureSession> active_, interrupted_;
+    ULONGLONG interruptDeadline_ = 0;
+    bool sessionNotifications_ = false, sessionLocked_ = false;
     SelectionOverlay longEditor_;
     LongCaptureSession scrolling_;
     GifRecordingSession gifRecording_;
@@ -156,6 +184,7 @@ bool App::Initialize() noexcept {
     // 使用隐藏的顶层窗口。消息专用窗口收不到 Explorer 的托盘重建广播。
     if (!CreateWindowExW(WS_EX_TOOLWINDOW, kControllerClass, kTitle, WS_POPUP,
                          0, 0, 0, 0, nullptr, nullptr, instance_, this)) return false;
+    sessionNotifications_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
     CleanupGifClipboardFiles();
     if (AddTrayIcon()) return true;
     // 登录启动时 Explorer 可能仍在初始化：保留消息循环异步等待，不阻塞界面线程。
@@ -198,6 +227,10 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
     }
     switch (message) {
     case WM_TIMER:
+        if (wparam == kInterruptedTimer) {
+            ExpireInterrupted();
+            return 0;
+        }
         if (wparam == kGifRecordingTimer && operation_ == Operation::RecordingGif) {
             UpdateGifRecording();
             return 0;
@@ -225,21 +258,28 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
         if (operation_ == Operation::Scrolling && reinterpret_cast<HWND>(lparam) == scrolling_.window())
             HandleScrollAction(static_cast<ScrollAction>(wparam));
         return 0;
+    case WM_WTSSESSION_CHANGE:
+        HandleSessionChange(wparam);
+        return 0;
     case WM_DISPLAYCHANGE:
+        DiscardInterrupted();
         if (operation_ == Operation::Scrolling) scrolling_.StopForDisplayChange();
         else if (operation_ == Operation::RecordingGif) StopGifForDisplayChange();
-        else if (!longEditing_ && (operation_ == Operation::Selecting || operation_ == Operation::Output)) overlay_.Cancel();
+        else if (active_ && !longEditing_ && (operation_ == Operation::Selecting || operation_ == Operation::Output))
+            active_->overlay.Cancel();
         return 0;
     case WM_ENDSESSION:
         if (wparam) DestroyWindow(window_);
         return 0;
     case WM_DESTROY:
         operation_ = Operation::Exiting;
+        if (sessionNotifications_) WTSUnRegisterSessionNotification(window_);
+        DiscardInterrupted();
         trayRetry_.Stop();
         hotkeys_.Stop();
         KillTimer(window_, kGifRecordingTimer);
         gifRecording_.Close();
-        overlay_.Close();
+        active_.reset();
         longEditor_.Close();
         scrolling_.Close();
         pins_.CloseAll();
@@ -303,7 +343,8 @@ void App::HandleTrayMessage(WPARAM wparam, LPARAM lparam) noexcept {
 }
 
 void App::ShowTrayMenu(POINT anchor) noexcept {
-    if (operation_ != Operation::Idle || menuOpen_) return;
+    if (operation_ != Operation::Idle || menuOpen_ || sessionLocked_) return;
+    ExpireInterrupted();
     const MenuHandle menu(CreatePopupMenu());
     if (!menu) return;
     wchar_t key[96]{};
@@ -319,6 +360,10 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
     std::swprintf(label, std::size(label), L"截图\t%ls%ls", escaped,
                   binding.key && !hotkeys_.enabled() ? L"（未启用）" : L"");
     AppendMenuW(menu.get(), MF_STRING, TrayCapture, label);
+    if (interrupted_) {
+        AppendMenuW(menu.get(), MF_STRING, TrayRestore, L"恢复上次编辑");
+        AppendMenuW(menu.get(), MF_STRING, TrayDiscard, L"丢弃上次编辑…");
+    }
     AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu.get(), MF_STRING, TraySettings, L"设置…");
     if (!elevated_) AppendMenuW(menu.get(), MF_STRING, TrayRestartElevated, L"以管理员身份重新启动…");
@@ -332,8 +377,19 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
                                           anchor.x, anchor.y, window_, nullptr);
     PostMessageW(window_, WM_NULL, 0, 0);
     menuOpen_ = false;
+    if (operation_ == Operation::Exiting) return;
+    if (sessionLocked_) { hotkeys_.Resume(); return; }
     switch (command) {
     case TrayCapture: RequestCapture(); break;
+    case TrayRestore: RestoreCapture(); break;
+    case TrayDiscard:
+        menuOpen_ = true;
+        if (interrupted_ && MessageBoxW(window_, L"丢弃上次中断的截图及全部标注？此操作无法撤销。",
+                                        L"Picolet · 丢弃编辑", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) == IDYES)
+            DiscardInterrupted();
+        menuOpen_ = false;
+        if (operation_ != Operation::Exiting) hotkeys_.Resume();
+        break;
     case TraySettings: ShowSettings(); break;
     case TrayRestartElevated: RestartElevated(); break;
     case TrayExit: DestroyWindow(window_); break;
@@ -382,7 +438,7 @@ void App::ShowSettings() noexcept {
 }
 
 void App::RequestCapture() noexcept {
-    if (operation_ != Operation::Idle || menuOpen_) return;
+    if (operation_ != Operation::Idle || menuOpen_ || sessionLocked_) return;
     hotkeys_.Pause();
     operation_ = Operation::PendingCapture;
     // 托盘菜单先退出自身消息循环，下一条消息再取帧，避免把菜单截进去。
@@ -390,11 +446,13 @@ void App::RequestCapture() noexcept {
 }
 
 void App::StartCapture() noexcept {
+    if (!active_) active_.reset(new (std::nothrow) CaptureSession);
+    if (!active_) { EndCapture(L"没有足够内存创建截图，请稍后重试。"); return; }
     POINT origin{};
     GetCursorPos(&origin);
     // 已有贴图和其他桌面窗口一起取帧；任何新遮罩都在抓取完成后创建。
     DwmFlush();
-    const auto captured = CaptureDesktop(frame_);
+    const auto captured = CaptureDesktop(active_->frame);
     if (FAILED(captured)) {
         EndCapture(captured == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
             ? L"当前系统或显示设备无法采集 HDR 画面，请检查显示配置后重试。"
@@ -402,18 +460,95 @@ void App::StartCapture() noexcept {
         return;
     }
     operation_ = Operation::Selecting;
-    if (FAILED(overlay_.Open(instance_, window_, frame_, origin, hotkeys_.bindings()))) {
+    if (FAILED(active_->overlay.Open(instance_, window_, active_->frame, origin, hotkeys_.bindings()))) {
         EndCapture(L"无法打开截图界面，请重试。");
     }
 }
 
+void App::InterruptCapture() noexcept {
+    if (operation_ != Operation::Selecting || !active_) return;
+    // 登录启动时远程桌面服务可能还没就绪。缺少锁屏通知或过期计时器时不保留后台截图。
+    if (!sessionNotifications_)
+        sessionNotifications_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
+    DiscardInterrupted();
+    const auto expires = GetTickCount64() + kInterruptedLifetime;
+    if (sessionLocked_ || !sessionNotifications_ || !SetTimer(window_, kInterruptedTimer, kInterruptedLifetime, nullptr)) {
+        EndCapture();
+        if (!sessionLocked_) Notify(L"无法监听锁屏或设置过期时间，本次中断的截图未保留。");
+        return;
+    }
+    interruptDeadline_ = expires;
+    active_->overlay.Suspend();
+    interrupted_ = std::move(active_);
+    operation_ = Operation::Idle;
+    hotkeys_.Resume();
+    Notify(L"编辑已暂停。5 分钟内可右键点击托盘图标，选择“恢复上次编辑”。");
+}
+
+void App::RestoreCapture() noexcept {
+    if (operation_ != Operation::Idle || menuOpen_) return;
+    ExpireInterrupted();
+    if (!interrupted_ || sessionLocked_) {
+        hotkeys_.Resume();
+        if (!sessionLocked_) Notify(L"上次中断的编辑已失效，请重新截图。");
+        return;
+    }
+    hotkeys_.Pause();
+    KillTimer(window_, kInterruptedTimer);
+    interruptDeadline_ = 0;
+    active_ = std::move(interrupted_);
+    operation_ = Operation::Selecting;
+    active_->overlay.Resume(L"已恢复上次编辑，画面为中断前的截图。");
+}
+
+void App::DiscardInterrupted() noexcept {
+    if (!interrupted_) return;
+    KillTimer(window_, kInterruptedTimer);
+    interruptDeadline_ = 0;
+    interrupted_.reset();
+}
+
+void App::ExpireInterrupted() noexcept {
+    // KillTimer 无法撤回已经排队的旧消息，因此再次核对当前会话的过期时刻。
+    if (interrupted_ && GetTickCount64() >= interruptDeadline_) DiscardInterrupted();
+}
+
+void App::HandleSessionChange(WPARAM event) noexcept {
+    switch (event) {
+    case WTS_SESSION_UNLOCK:
+    case WTS_SESSION_LOGON:
+    case WTS_CONSOLE_CONNECT:
+    case WTS_REMOTE_CONNECT:
+        sessionLocked_ = false;
+        return;
+    case WTS_SESSION_LOCK:
+    case WTS_SESSION_LOGOFF:
+    case WTS_CONSOLE_DISCONNECT:
+    case WTS_REMOTE_DISCONNECT:
+        sessionLocked_ = true;
+        break;
+    default:
+        return;
+    }
+    DiscardInterrupted();
+    if (operation_ == Operation::Selecting || operation_ == Operation::EditingLong || operation_ == Operation::Output) {
+        // 原生对话框有自己的消息循环，不能在嵌套回调中销毁仍在使用的编辑器。
+        // Cancel 会使已排队的中断或输出请求失效，待对话框返回再由原调用者统一清理。
+        ActiveEditor().Cancel();
+    } else if (operation_ == Operation::PendingCapture || operation_ == Operation::Scrolling ||
+               operation_ == Operation::RecordingGif) {
+        EndCapture();
+    }
+}
+
 void App::HandleOverlayAction(OverlayAction action) noexcept {
-    if (action == OverlayAction::LongCapture) { if (!longEditing_) StartLongCapture(); return; }
     auto& editor = ActiveEditor();
     if (action == OverlayAction::Cancel || editor.invalidated()) {
         EndCapture();
         return;
     }
+    if (action == OverlayAction::Interrupt) { if (!longEditing_) InterruptCapture(); return; }
+    if (action == OverlayAction::LongCapture) { if (!longEditing_) StartLongCapture(); return; }
     if (action == OverlayAction::RecordGif) {
         if (!longEditing_) StartGifRecording();
         return;
@@ -458,20 +593,20 @@ void App::HandleOverlayAction(OverlayAction action) noexcept {
 
 void App::StartLongCapture() noexcept {
     Image seed, annotated;
-    if (FAILED(overlay_.CaptureSeed(seed)) || FAILED(overlay_.Render(annotated))) {
-        overlay_.Retry(L"无法准备长截图，请重试。");
+    if (FAILED(active_->overlay.CaptureSeed(seed)) || FAILED(active_->overlay.Render(annotated))) {
+        active_->overlay.Retry(L"无法准备长截图，请重试。");
         return;
     }
-    longAnchor_ = overlay_.selection();
+    longAnchor_ = active_->overlay.selection();
     operation_ = Operation::Scrolling;
-    overlay_.Suspend();
+    active_->overlay.Suspend();
     DwmFlush();
     const auto hr = scrolling_.Open(instance_, window_, longAnchor_, seed, std::move(annotated),
-                                    hotkeys_.bindings()[ShortcutIndex(Shortcut::Cancel)], frame_.FindDisplay(longAnchor_));
+                                    hotkeys_.bindings()[ShortcutIndex(Shortcut::Cancel)], active_->frame.FindDisplay(longAnchor_));
     if (FAILED(hr)) {
         scrolling_.Close();
         operation_ = Operation::Selecting;
-        overlay_.Resume(L"长截图需至少 32×64 像素，并完整位于同一显示器的同一窗口中；请调整范围后重试。");
+        active_->overlay.Resume(L"长截图需至少 32×64 像素，并完整位于同一显示器的同一窗口中；请调整范围后重试。");
     }
 }
 
@@ -479,7 +614,7 @@ void App::HandleScrollAction(ScrollAction action) noexcept {
     if (action == ScrollAction::Cancel) {
         scrolling_.Close();
         operation_ = Operation::Selecting;
-        overlay_.Resume();
+        active_->overlay.Resume();
         return;
     }
     // 拼接结果同时携带首帧到长图的坐标映射，应用用它迁移普通截图的标注历史。
@@ -490,7 +625,7 @@ void App::HandleScrollAction(ScrollAction action) noexcept {
     if (FAILED(hr)) { scrolling_.Retry(L"无法合成长图，已截内容已保留，请重试。"); return; }
     document.bounds = {0, 0, document.image.width(), document.image.height()};
     AnnotationHistory history;
-    hr = overlay_.MapHistory(placement, document, history);
+    hr = active_->overlay.MapHistory(placement, document, history);
     if (FAILED(hr)) { scrolling_.Retry(L"无法迁移标注，已截内容已保留，请重试。"); return; }
     longFrame_ = std::move(document);
     hr = longEditor_.OpenEditor(instance_, window_, longFrame_, longAnchor_, hotkeys_.bindings(), std::move(history));
@@ -501,36 +636,35 @@ void App::HandleScrollAction(ScrollAction action) noexcept {
         return;
     }
     scrolling_.Close();
-    overlay_.Close();
-    frame_ = {};
+    active_->Close();
     longEditing_ = true;
     operation_ = Operation::EditingLong;
 }
 
 void App::StartGifRecording() noexcept {
-    const RECT area = overlay_.selection();
-    const auto* display = frame_.FindDisplay(area);
+    const RECT area = active_->overlay.selection();
+    const auto* display = active_->frame.FindDisplay(area);
     if (!display) {
-        overlay_.Retry(L"GIF 录制范围须完整位于同一显示器内，请重新框选。");
+        active_->overlay.Retry(L"GIF 录制范围须完整位于同一显示器内，请重新框选。");
         return;
     }
     const auto seed = *display;
-    const bool preview = overlay_.HasAnnotations();
+    const bool preview = active_->overlay.HasAnnotations();
     std::vector<RECT> masks;
     if (preview) {
         // 此时主窗口暂时失焦，不应把它当作用户放弃截图。
-        overlay_.BeginOutput();
-        const HRESULT prepared = overlay_.GifMasks(masks);
-        const bool accepted = SUCCEEDED(prepared) && ConfirmGif(overlay_.window(), masks);
+        active_->overlay.BeginOutput();
+        const HRESULT prepared = active_->overlay.GifMasks(masks);
+        const bool accepted = SUCCEEDED(prepared) && ConfirmGif(active_->overlay.window(), masks);
         if (operation_ == Operation::Exiting) return;
-        if (overlay_.invalidated()) { EndCapture(); return; }
+        if (active_->overlay.invalidated()) { EndCapture(); return; }
         if (!accepted) {
-            overlay_.Retry(FAILED(prepared) ? L"无法建立遮挡，已停止录制。" : nullptr);
+            active_->overlay.Retry(FAILED(prepared) ? L"无法建立遮挡，已停止录制。" : nullptr);
             return;
         }
     }
     operation_ = Operation::RecordingGif;
-    overlay_.Suspend();
+    active_->overlay.Suspend();
     const HRESULT flushed = DwmFlush();
     if (operation_ != Operation::RecordingGif) return;
     const HRESULT opened = FAILED(flushed) ? flushed : gifRecording_.Open(instance_, window_, area, seed, preview, masks);
@@ -546,7 +680,7 @@ void App::StartGifRecording() noexcept {
 
     gifRecording_.Close();
     operation_ = Operation::Selecting;
-    overlay_.Resume(L"无法启动 GIF 录制，请重试。");
+    active_->overlay.Resume(L"无法启动 GIF 录制，请重试。");
 }
 
 void App::UpdateGifRecording() noexcept {
@@ -565,7 +699,7 @@ void App::UpdateGifRecording() noexcept {
     KillTimer(window_, kGifRecordingTimer);
     gifRecording_.Close();
     operation_ = Operation::Selecting;
-    overlay_.Resume(result == GifRecordingResult::Failed ? L"GIF 录制失败，请重试。" : nullptr);
+    active_->overlay.Resume(result == GifRecordingResult::Failed ? L"GIF 录制失败，请重试。" : nullptr);
 }
 
 void App::StopGifForDisplayChange() noexcept {
@@ -577,10 +711,9 @@ void App::StopGifForDisplayChange() noexcept {
 void App::EndCapture(const wchar_t* error) noexcept {
     KillTimer(window_, kGifRecordingTimer);
     gifRecording_.Close();
-    overlay_.Close();
+    if (active_) active_->Close();
     longEditor_.Close();
     scrolling_.Close();
-    frame_ = {};
     longFrame_ = {};
     longEditing_ = false;
     if (error) ShowError(window_, error);

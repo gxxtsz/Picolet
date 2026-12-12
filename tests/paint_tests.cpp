@@ -9,10 +9,12 @@
 #include <gdiplus.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 using namespace picolet;
 namespace {
@@ -61,15 +63,51 @@ public:
         directory.resize(read);
         std::filesystem::create_directories(directory);
         const auto path = std::filesystem::path(directory) / name;
-        SendMessageW(window, WM_PRINT, reinterpret_cast<WPARAM>(dc()), PRF_CHILDREN);
+        // 父窗口采用 WS_CLIPCHILDREN，仅向它发送 PRF_CHILDREN 会漏掉编辑框和自绘按钮。
+        // 按真实 Z 序从底到顶逐个打印子窗口，再将它们放回客户区内的实际位置。
+        const HWND first = GetWindow(window, GW_CHILD);
+        for (HWND child = first ? GetWindow(first, GW_HWNDLAST) : nullptr; child;
+             child = GetWindow(child, GW_HWNDPREV)) {
+            RECT rect{};
+            if (!IsWindowVisible(child) || !GetWindowRect(child, &rect) || IsRectEmpty(&rect)) continue;
+            MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&rect), 2);
+            Surface control(rect.right - rect.left, rect.bottom - rect.top);
+            control.Fill(GetSysColor(COLOR_BTNFACE));
+            wchar_t type[64]{};
+            GetClassNameW(child, type, 64);
+            if (!lstrcmpiW(type, L"BUTTON") && (GetWindowLongPtrW(child, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW) {
+                DRAWITEMSTRUCT draw{};
+                draw.CtlType = ODT_BUTTON;
+                draw.CtlID = static_cast<UINT>(GetDlgCtrlID(child));
+                draw.itemAction = ODA_DRAWENTIRE;
+                draw.itemState = IsWindowEnabled(child) ? 0 : ODS_DISABLED;
+                if (GetFocus() == child) draw.itemState |= ODS_FOCUS;
+                draw.hwndItem = child;
+                draw.hDC = control.dc();
+                draw.rcItem = control.bounds();
+                SendMessageW(window, WM_DRAWITEM, draw.CtlID, reinterpret_cast<LPARAM>(&draw));
+            } else if (!lstrcmpiW(type, TRACKBAR_CLASSW)) {
+                NMCUSTOMDRAW draw{};
+                draw.hdr = {child, static_cast<UINT_PTR>(GetDlgCtrlID(child)), NM_CUSTOMDRAW};
+                draw.hdc = control.dc();
+                draw.dwDrawStage = CDDS_PREPAINT;
+                draw.rc = control.bounds();
+                SendMessageW(window, WM_NOTIFY, draw.hdr.idFrom, reinterpret_cast<LPARAM>(&draw));
+            } else {
+                SendMessageW(child, WM_PRINT, reinterpret_cast<WPARAM>(control.dc()),
+                             PRF_NONCLIENT | PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN);
+            }
+            Check(BitBlt(dc(), rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                         control.dc(), 0, 0, SRCCOPY) != FALSE, "无法合成窗口子控件");
+        }
         Image image;
-        Check(GdiFlush() && image.Resize(width_, height_) == S_OK, "无法生成长图编辑验收画面");
+        Check(GdiFlush() && image.Resize(width_, height_) == S_OK, "无法生成编辑验收画面");
         std::transform(pixels_, pixels_ + image.pixels().size(), image.pixels().begin(),
                        [](std::uint32_t pixel) { return pixel | 0xff000000u; });
         Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "无法初始化验收图片编码环境");
         const auto result = SavePngFile(path.c_str(), image, true);
         CoUninitialize();
-        Check(result == S_OK, "写入长图编辑验收图片失败");
+        Check(result == S_OK, "写入编辑验收图片失败");
     }
     void Equals(const Surface& other, const char* message) const {
         GdiFlush();
@@ -499,6 +537,142 @@ struct PaintTestAccess {
         editor.Close();
     }
 
+    // 用实际遮罩窗口和两笔相交范围内的标注验证失焦、恢复和重选，全程不读取桌面内容。
+    // owner 只接收窗口请求，本测试按应用协议执行挂起和恢复，不启动托盘或系统快捷键。
+    static void TestInterruptedSelection(HINSTANCE instance) {
+        const UniqueHandle<HWND, DestroyWindow> owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"模拟主窗口",
+            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
+        DesktopFrame frame;
+        frame.bounds = {0, 0, 1200, 850};
+        Check(owner && frame.image.Resize(1200, 850) == S_OK, "无法准备恢复测试窗口");
+        std::ranges::fill(frame.image.pixels(), 0xffe1e9f1u);
+        for (int y = 125; y < 575; ++y) {
+            const auto color = y < 207 ? 0xff234963u : y % 60 < 2 ? 0xffdce6efu : 0xfffcfdffu;
+            std::fill_n(frame.image.pixels().data() + y * 1200 + 158, 824, color);
+        }
+        SelectionOverlay editor;
+        // 断言中途抛出时，须在 editor 本体析构前销毁其窗口，避免 owner 后续释放访问悬空实例。
+        struct CloseEditor {
+            SelectionOverlay& overlay;
+            ~CloseEditor() { overlay.Close(); }
+        } cleanup{editor};
+        Check(editor.Open(instance, owner.get(), frame, {150, 120}, DefaultShortcuts()) == S_OK,
+              "无法打开恢复测试遮罩");
+        const RECT original{150, 115, 990, 585}, replacement{235, 215, 925, 465};
+        const auto select = [&](RECT bounds) {
+            editor.BeginDrag({bounds.left, bounds.top});
+            editor.EndDrag({bounds.right - 1, bounds.bottom - 1});
+            Check(EqualRect(&editor.selection_, &bounds), "新选区未按实际拖动范围生效");
+        };
+        // 键盘状态只属于隔离线程的消息队列。通过正式快捷键匹配入口处理按键，不向系统注入输入。
+        const auto key = [&](UINT code, bool ctrl = false) {
+            BYTE state[256]{};
+            if (ctrl) state[VK_CONTROL] = 0x80;
+            MSG msg{};
+            msg.hwnd = editor.window_;
+            msg.message = WM_KEYDOWN;
+            msg.wParam = code;
+            Check(SetKeyboardState(state) && editor.HandleKey(msg), "编辑器未处理默认快捷键");
+            state[VK_CONTROL] = 0;
+            SetKeyboardState(state);
+        };
+        Surface screen(1200, 850);
+        const auto evidence = [&](const wchar_t* file) {
+            editor.PaintSelection(screen.dc());
+            screen.SaveEvidence(editor.window_, file);
+        };
+        select(original);
+        editor.PressButton(ToolbarButton::Rectangle);
+        editor.PressButton(ToolbarButton::Solid);
+        editor.BeginDrag({280, 267});
+        editor.EndDrag({482, 290});
+        editor.PressButton(ToolbarButton::Arrow);
+        editor.BeginDrag({730, 393});
+        editor.EndDrag({509, 288});
+        Image annotated;
+        Check(editor.Render(annotated) == S_OK && editor.HasAnnotations() &&
+              annotated.pixels()[(278 - original.top) * annotated.width() + 320 - original.left] == 0xffef4444u &&
+              annotated.pixels()[(393 - original.top) * annotated.width() + 730 - original.left] != 0xfffcfdffu,
+              "两笔标注未提交");
+        const auto checkRestored = [&] {
+            Image output;
+            Check(!editor.invalidated() && !editor.pending_ && EqualRect(&editor.selection_, &original) &&
+                  editor.Render(output) == S_OK && std::ranges::equal(output.pixels(), annotated.pixels()),
+                  "恢复后原选区或标注像素改变");
+        };
+        editor.PressButton(ToolbarButton::Text);
+        editor.BeginDrag({285, 375});
+        constexpr wchar_t draft[] = L"切换窗口后继续编辑";
+        Check(editor.textEdit_ && SetWindowTextW(editor.textEdit_, draft), "无法输入文字草稿");
+        SendMessageW(editor.window_, WM_ACTIVATE, WA_ACTIVE, 0);
+        SendMessageW(editor.window_, WM_ACTIVATE, WA_INACTIVE, 0);
+        MSG action{};
+        Check(!editor.invalidated() && PeekMessageW(&action, owner.get(), kOverlayAction, kOverlayAction, PM_REMOVE) &&
+              action.wParam == static_cast<WPARAM>(OverlayAction::Interrupt) &&
+              action.lParam == reinterpret_cast<LPARAM>(editor.window_), "失焦时没有请求挂起带标注的会话");
+        editor.Suspend();
+        Check(!IsWindowVisible(editor.window_), "挂起后遮罩仍可见");
+        editor.Resume();
+        wchar_t text[64]{};
+        Check(IsWindowVisible(editor.window_) && editor.textEdit_ && GetWindowTextW(editor.textEdit_, text, 64) &&
+              !lstrcmpW(text, draft), "恢复后未保留文字草稿");
+        evidence(L"03-恢复未提交文字.png");
+        SendMessageW(editor.textEdit_, WM_KEYDOWN, VK_ESCAPE, 0);
+        Check(!editor.textEdit_, "Esc 未先取消文字草稿");
+        checkRestored();
+        editor.PressButton(ToolbarButton::Arrow);
+        editor.BeginDrag({290, 330});
+        editor.UpdateDrag({502, 441});
+        key(VK_ESCAPE);
+        Check(editor.drag_ == SelectionOverlay::Drag::None && GetCapture() != editor.window_, "Esc 未退出拖动");
+        checkRestored();
+
+        // 等待重新框选时，取消或撤销都只返回旧选区。确认新范围后，重选才成为一个历史动作。
+        editor.PressButton(ToolbarButton::Reselect);
+        key(VK_ESCAPE);
+        checkRestored();
+        editor.PressButton(ToolbarButton::Reselect);
+        key('Z', true);
+        checkRestored();
+        editor.PressButton(ToolbarButton::Reselect);
+        select(replacement);
+        Image unmarked;
+        Check(CropImage(frame, replacement, unmarked) == S_OK, "无法准备新选区像素参考");
+        const auto checkReplacement = [&] {
+            Image output;
+            Check(EqualRect(&editor.selection_, &replacement) && !editor.HasAnnotations() &&
+                  editor.Render(output) == S_OK && std::ranges::equal(output.pixels(), unmarked.pixels()),
+                  "重选后的新范围仍带有旧标注");
+        };
+        checkReplacement();
+        evidence(L"03-确认重选.png");
+        key('Z', true);
+        checkRestored();
+        evidence(L"03-撤销重选恢复两笔.png");
+        key('Y', true);
+        checkReplacement();
+        key('Z', true);
+        checkRestored();
+    }
+
+    // Open 和 Resume 会尝试激活编辑窗口，在独立桌面运行这组用例，避免抢占用户焦点。
+    // 创建失败时直接报错。测试线程退出后再关闭桌面，始终不切换用户的输入桌面。
+    static void TestRecoveryOnPrivateDesktop(HINSTANCE instance) {
+        const auto name = L"Picolet_Paint_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+        const UniqueHandle<HDESK, CloseDesktop> desktop(CreateDesktopW(name.c_str(), nullptr, nullptr, 0,
+            DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, nullptr));
+        Check(bool(desktop), "无法创建恢复测试桌面");
+        std::exception_ptr failure;
+        std::thread thread([&] {
+            try {
+                Check(SetThreadDesktop(desktop.get()) != FALSE, "无法绑定恢复测试桌面");
+                TestInterruptedSelection(instance);
+            } catch (...) { failure = std::current_exception(); }
+        });
+        thread.join();
+        if (failure) std::rethrow_exception(failure);
+    }
+
     static void TestSelection(HINSTANCE instance) {
         DesktopFrame frame; frame.bounds = {0, 0, 1200, 850};
         Check(SUCCEEDED(frame.image.Resize(1200, 850)), "创建普通截图测试帧失败");
@@ -662,6 +836,7 @@ int main() {
         Check(SelectionOverlay::Register(instance, nullptr) && LongCaptureSession::Register(instance, nullptr), "注册绘制测试窗口失败");
         TestBuffer(); PaintTestAccess::TestToolbar(instance); PaintTestAccess::TestEditor(instance);
         PaintTestAccess::TestEditorCrop(instance);
+        PaintTestAccess::TestRecoveryOnPrivateDesktop(instance);
         PaintTestAccess::TestSelection(instance); PaintTestAccess::TestPanel(instance);
         PaintTestAccess::TestAutomaticDirection(); PaintTestAccess::TestCaptureInputProtection(instance);
         std::cout << "缓冲、裁剪、局部重绘和缩略图缓存测试通过。\n";

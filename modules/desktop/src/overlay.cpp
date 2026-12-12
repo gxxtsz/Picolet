@@ -130,7 +130,42 @@ void SelectionOverlay::Cancel() noexcept {
     if (!busy_) PostAction(OverlayAction::Cancel);
 }
 
+void SelectionOverlay::CancelCurrent() noexcept {
+    if (busy_ || pending_ || closing_) return;
+    if (drag_ != Drag::None) { AbortDrag(); return; }
+    if (paletteOpen_) { paletteOpen_ = false; LayoutPanel(); return; }
+    if (textEdit_) { if (!composingText_) FinishText(false); return; }
+    if (cropping_) { EndCrop(false); return; }
+    if (!IsRectEmpty(&beforeReselect_)) {
+        selection_ = std::exchange(beforeReselect_, RECT{});
+        Status(L"已恢复原选区");
+        RepaintSelection(selection_);
+        RefreshCursor();
+        return;
+    }
+    if (editorMode_) {
+        busy_ = true;
+        const int answer = MessageBoxW(window_, L"放弃这张图片和所有编辑？放弃后无法恢复。",
+                                       L"Picolet · 关闭编辑", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING);
+        busy_ = false;
+        if (answer != IDYES && !invalidated_) return;
+    }
+    Cancel();
+}
+
+void SelectionOverlay::CommitReselection() noexcept {
+    if (IsRectEmpty(&beforeReselect_) || IsRectEmpty(&selection_)) return;
+    const auto before = std::exchange(beforeReselect_, RECT{});
+    if (FAILED(history_.Reselect(before, selection_))) {
+        const auto failed = selection_;
+        selection_ = before;
+        RepaintSelection(failed);
+        status_ = L"无法重选，已保留原选区";
+    } else status_ = L"已重选，可撤销";
+}
+
 void SelectionOverlay::Close() noexcept {
+    beforeReselect_ = {};
     closing_ = true;
     drag_ = Drag::None;
     toolbar_.Close();
@@ -162,6 +197,7 @@ void SelectionOverlay::Close() noexcept {
 
 void SelectionOverlay::Suspend() noexcept {
     suspended_ = true;
+    if (drag_ != Drag::None) AbortDrag();
     pending_ = false;
     toolbar_.Hide();
     ShowWindow(window_, SW_HIDE);
@@ -172,6 +208,7 @@ void SelectionOverlay::Resume(const wchar_t* status) noexcept {
     pending_ = busy_ = false;
     ShowWindow(window_, SW_SHOW);
     Retry(status);
+    if (textEdit_) SetFocus(textEdit_);
     InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -330,8 +367,10 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         if (LOWORD(wparam) != WA_INACTIVE) {
             activated_ = true;
             if (!busy_ && !closing_) SetFocus(textEdit_ ? textEdit_ : window_);
-        } else if (activated_ && !busy_ && !closing_ && !suspended_ && !editorMode_) {
-            Cancel();
+        } else if (activated_ && !busy_ && !closing_ && !suspended_ && !editorMode_ && !pending_) {
+            if (drag_ != Drag::None) AbortDrag();
+            if (!IsRectEmpty(&selection_) || !IsRectEmpty(&beforeReselect_)) PostAction(OverlayAction::Interrupt);
+            else Cancel();
         }
         return 0;
     case WM_SETCURSOR:
@@ -399,8 +438,7 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         if (drag_ != Drag::None) AbortDrag();
         return 0;
     case WM_RBUTTONUP:
-        if (cropping_) EndCrop(false);
-        else if (!busy_) Cancel();
+        CancelCurrent();
         return 0;
     case WM_DISPLAYCHANGE:
         if (suspended_) return 0;
@@ -408,7 +446,7 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         Cancel();
         return 0;
     case WM_CLOSE:
-        Cancel();
+        CancelCurrent();
         return 0;
     case WM_DPICHANGED:
         if (editorMode_) {
@@ -427,10 +465,12 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
 }
 
 void SelectionOverlay::Command(Shortcut shortcut) noexcept {
-    if (cropping_ && shortcut != Shortcut::Fullscreen) {
-        if (shortcut == Shortcut::Cancel) EndCrop(false);
+    if (shortcut == Shortcut::Cancel || (shortcut == Shortcut::Undo && !IsRectEmpty(&beforeReselect_))) {
+        CancelCurrent();
         return;
     }
+    if (cropping_ && shortcut != Shortcut::Fullscreen) return;
+    if (shortcut == Shortcut::Redo && !IsRectEmpty(&beforeReselect_)) return;
     switch (shortcut) {
     case Shortcut::Fullscreen:
         if (editorMode_) {
@@ -460,7 +500,6 @@ void SelectionOverlay::Command(Shortcut shortcut) noexcept {
         LayoutPanel();
         break;
     }
-    case Shortcut::Cancel: Cancel(); break;
     default: break;
     }
 }
@@ -468,7 +507,7 @@ void SelectionOverlay::Command(Shortcut shortcut) noexcept {
 void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
     using Button = ToolbarButton;
     if (button == Button::Cancel) {
-        Cancel();
+        CancelCurrent();
         return;
     }
     // 修改样式时保留正在输入的文字。切换工具或输出时才提交草稿。
@@ -491,7 +530,7 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
         LayoutPanel();
         return;
     }
-    if (!FinishText(button != Button::Reselect)) return;
+    if (!FinishText(true)) return;
     paletteOpen_ = false;
     status_ = nullptr;
     switch (button) {
@@ -508,7 +547,8 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
         const RECT previous = selection_;
         selection_ = {};
         tool_ = EditTool::Select;
-        history_.Clear();
+        beforeReselect_ = previous;
+        status_ = L"重新框选，取消可恢复";
         GetCursorPos(&anchor_);
         RepaintSelection(previous);
         break;
@@ -544,7 +584,7 @@ void SelectionOverlay::AdjustSize() noexcept {
 
 void SelectionOverlay::PostAction(OverlayAction action) noexcept {
     if (pending_ || busy_ || closing_ ||
-        (action != OverlayAction::Cancel && (cropping_ || IsRectEmpty(&selection_)))) return;
+        (action != OverlayAction::Cancel && action != OverlayAction::Interrupt && (cropping_ || IsRectEmpty(&selection_)))) return;
     pending_ = true;
     // 让按钮和窗口过程先返回，再由控制窗口销毁遮罩或打开系统对话框。
     if (!PostMessageW(owner_, kOverlayAction, static_cast<WPARAM>(action), reinterpret_cast<LPARAM>(window_))) {
@@ -567,6 +607,7 @@ void SelectionOverlay::SelectFullscreen() noexcept {
     tool_ = EditTool::Select;
     paletteOpen_ = false;
     status_ = nullptr;
+    CommitReselection();
     RepaintSelection(previous);
     LayoutPanel();
     RefreshCursor();
@@ -787,6 +828,7 @@ void SelectionOverlay::EndDrag(POINT point) noexcept {
     const auto finished = std::exchange(drag_, Drag::None);
     if (GetCapture() == window_) ReleaseCapture();
     if (finished == Drag::Pan) { RefreshCursor(); return; }
+    if (finished == Drag::Create) CommitReselection();
     bool contentChanged = false;
     if (finished == Drag::Mark && (draft_.tool == EditTool::Pen || !SamePoint(draft_.first, draft_.last))) {
         const auto result = history_.Commit(*frame_, std::move(draft_));
