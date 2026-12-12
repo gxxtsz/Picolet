@@ -607,7 +607,10 @@ void App::HandleOverlayAction(OverlayAction action) noexcept {
         error = L"无法复制图片，请稍后重试。";
         break;
     case OverlayAction::Save:
-        status = SavePngWithDialog(editor.window(), image);
+    case OverlayAction::SaveAndCopy:
+        // 保存对话框取消时返回 S_FALSE。已写入文件后只在同一份图上重试复制。
+        status = action == OverlayAction::SaveAndCopy ? SaveAndCopy(editor.window(), image)
+                                                       : SavePngWithDialog(editor.window(), image);
         error = L"保存失败，请检查保存位置后重试。";
         break;
     case OverlayAction::Pin:

@@ -896,12 +896,129 @@ struct PaintTestAccess {
               "F4 覆盖了用户自定义的快捷键");
     }
 
+    // 只和本线程的原生“更多”弹出菜单交互。菜单循环内的异常不能越过窗口过程，
+    // 因此先收起菜单，再在发起测试的调用栈上报告失败。
+    struct OutputMenuProbe {
+        bool conflict = false;
+        bool checked = false;
+        bool selected = false;
+        const wchar_t* evidence = nullptr;
+        std::exception_ptr failure;
+        static constexpr UINT_PTR timer = 0x504f;
+        static LRESULT CALLBACK Proc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) noexcept {
+            auto& self = *reinterpret_cast<OutputMenuProbe*>(data);
+            if (msg == WM_INITMENUPOPUP) {
+                const auto menu = reinterpret_cast<HMENU>(wp);
+                constexpr UINT command = 4000 + static_cast<UINT>(ToolbarButton::SaveAndCopy);
+                wchar_t caption[96]{};
+                const auto* expected = self.conflict ? L"保存并复制" : L"保存并复制（Ctrl+Shift+S）";
+                self.checked = GetMenuStringW(menu, command, caption, 96, MF_BYCOMMAND) &&
+                    !lstrcmpW(caption, expected) && !(GetMenuState(menu, command, MF_BYCOMMAND) & (MF_DISABLED | MF_GRAYED)) &&
+                    GetMenuItemID(menu, 0) == command;
+            }
+            if (msg == WM_ENTERIDLE && wp == MSGF_MENU && !self.selected) {
+                try {
+                    const HWND popup = reinterpret_cast<HWND>(lp);
+                    RECT client{};
+                    Check(self.checked && GetWindowThreadProcessId(popup, nullptr) == GetCurrentThreadId() &&
+                          GetClientRect(popup, &client), "保存并复制菜单缺失、禁用或快捷键说明不准确");
+                    if (self.evidence) {
+                        Surface screen(client.right, client.bottom);
+                        SendMessageW(popup, WM_PRINT, reinterpret_cast<WPARAM>(screen.dc()), PRF_CLIENT | PRF_ERASEBKGND);
+                        screen.SaveEvidence(popup, self.evidence);
+                    }
+                    // 隔离桌面没有活动键盘。核对原生命令 ID 后退出菜单，在原窗口上调用同一分发入口。
+                    self.selected = EndMenu() != FALSE;
+                    Check(self.selected, "无法退出保存并复制菜单");
+                } catch (...) {
+                    self.failure = std::current_exception();
+                    EndMenu();
+                }
+                return 0;
+            }
+            if (msg == WM_TIMER && wp == timer) { EndMenu(); return 0; }
+            if (msg == WM_NCDESTROY) RemoveWindowSubclass(window, Proc, id);
+            return DefSubclassProc(window, msg, wp, lp);
+        }
+    };
+
+    // 普通截图、长图与用户改键三种情况均使用真实窗口。只读取投递的消息并模拟返回编辑，
+    // 不创建应用控制器，不触发保存对话框或剪贴板写入。
+    static void TestSaveAndCopy(HINSTANCE instance) {
+        const UniqueHandle<HWND, DestroyWindow> owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"输出测试",
+            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
+        DesktopFrame frame;
+        frame.bounds = {0, 0, 1200, 750};
+        Check(owner && frame.image.Resize(1200, 750) == S_OK, "创建组合输出测试画面失败");
+        std::ranges::fill(frame.image.pixels(), 0xffe4edf6u);
+        const RECT bounds{150, 95, 1060, 510};
+        for (const bool document : {false, true}) for (const bool conflict : {false, true}) {
+            OutputMenuProbe probe;
+            probe.conflict = conflict;
+            if (!document) probe.evidence = conflict ? L"07-自定义快捷键优先.png" : L"07-保存并复制.png";
+            auto keys = DefaultShortcuts();
+            if (conflict) keys[ShortcutIndex(Shortcut::Save)] = {MOD_CONTROL | MOD_SHIFT, 'S'};
+            SelectionOverlay editor;
+            struct CloseEditor {
+                SelectionOverlay& overlay;
+                ~CloseEditor() { overlay.Close(); }
+            } cleanup{editor};
+            const auto opened = document ? editor.OpenEditor(instance, owner.get(), frame, bounds, keys, AnnotationHistory{})
+                                         : editor.Open(instance, owner.get(), frame, {150, 95}, keys);
+            Check(opened == S_OK, "无法创建输出测试会话");
+            if (!document) {
+                editor.selection_ = bounds;
+                editor.LayoutPanel();
+                if (!conflict) {
+                    // 窄屏下组合输出必须能和已折叠的低频工具同时出现。
+                    const ToolbarArea narrow{{0, 0, 520, 650}, 96};
+                    editor.toolbar_.Layout(narrow, narrow, bounds, ToolbarView{}, nullptr);
+                }
+            }
+            const auto expect = [&](OverlayAction expected) {
+                MSG action{};
+                Check(PeekMessageW(&action, owner.get(), kOverlayAction, kOverlayAction, PM_REMOVE) &&
+                      action.wParam == static_cast<WPARAM>(expected) && action.lParam == reinterpret_cast<LPARAM>(editor.window_) &&
+                      !PeekMessageW(&action, owner.get(), kOverlayAction, kOverlayAction, PM_REMOVE),
+                      "输出命令丢失、重复或被错误映射");
+                editor.Retry(nullptr);
+            };
+            const HWND more = editor.toolbar_.controls_[static_cast<std::size_t>(ToolbarButton::More)];
+            Check(IsWindowVisible(more) && SetWindowSubclass(editor.window_, OutputMenuProbe::Proc, 1,
+                  reinterpret_cast<DWORD_PTR>(&probe)) && SetTimer(editor.window_, OutputMenuProbe::timer, 2000, nullptr),
+                  "未找到可用的更多菜单");
+            SendMessageW(more, BM_CLICK, 0, 0);
+            KillTimer(editor.window_, OutputMenuProbe::timer);
+            if (probe.failure) std::rethrow_exception(probe.failure);
+            Check(probe.selected, "未能检查保存并复制菜单");
+            editor.PressButton(ToolbarButton::SaveAndCopy);
+            expect(OverlayAction::SaveAndCopy);
+            const auto shortcut = [&](UINT key, bool shift, OverlayAction expected) {
+                BYTE state[256]{};
+                state[VK_CONTROL] = 0x80;
+                if (shift) state[VK_SHIFT] = 0x80;
+                MSG msg{};
+                msg.hwnd = editor.window_;
+                msg.message = WM_KEYDOWN;
+                msg.wParam = key;
+                Check(SetKeyboardState(state) && editor.HandleKey(msg), "未处理输出快捷键");
+                state[VK_CONTROL] = state[VK_SHIFT] = 0;
+                SetKeyboardState(state);
+                expect(expected);
+            };
+            shortcut('S', true, conflict ? OverlayAction::Save : OverlayAction::SaveAndCopy);
+            if (!conflict) shortcut('S', false, OverlayAction::Save);
+            shortcut('C', false, OverlayAction::Copy);
+            shortcut('T', false, OverlayAction::Pin);
+        }
+    }
+
     // Open 和 Resume 会尝试激活编辑窗口，在独立桌面运行这组用例，避免抢占用户焦点。
     // 创建失败时直接报错。测试线程退出后再关闭桌面，始终不切换用户的输入桌面。
     static void TestRecoveryOnPrivateDesktop(HINSTANCE instance) {
         const auto name = L"Picolet_Paint_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
         const UniqueHandle<HDESK, CloseDesktop> desktop(CreateDesktopW(name.c_str(), nullptr, nullptr, 0,
-            DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, nullptr));
+            DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, nullptr));
         Check(bool(desktop), "无法创建恢复测试桌面");
         std::exception_ptr failure;
         std::thread thread([&] {
@@ -910,6 +1027,7 @@ struct PaintTestAccess {
                 TestInterruptedSelection(instance);
                 TestTextAnchor(instance);
                 TestToolbarPlacement(instance);
+                TestSaveAndCopy(instance);
             } catch (...) { failure = std::current_exception(); }
         });
         thread.join();

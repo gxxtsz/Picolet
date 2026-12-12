@@ -39,7 +39,8 @@ constexpr std::array<ControlSpec, Index(Button::Count)> kControls{{
     {L"形状"}, {L"箭头"}, {L"画笔"}, {L"文字"}, {L"马赛克"},
     {L"撤销", Shortcut::Undo}, {L"重做", Shortcut::Redo},
     {L"贴图", Shortcut::Pin}, {L"另存为 PNG", Shortcut::Save}, {L"取消", Shortcut::Cancel},
-    {L"完成并复制", Shortcut::Copy}, {L"更多操作"}, {L"矩形"}, {L"椭圆"}, {L"直线"}, {L"描边"}, {L"实心"},
+    {L"完成并复制", Shortcut::Copy}, {L"更多操作"}, {L"保存并复制"},
+    {L"矩形"}, {L"椭圆"}, {L"直线"}, {L"描边"}, {L"实心"},
     {L"粗细或字号"}, {L"标注颜色"}, {L"红色"}, {L"黄色"}, {L"绿色"}, {L"蓝色"}, {L"白色"}, {L"黑色"},
 }};
 
@@ -364,12 +365,15 @@ bool CaptureToolbar::Create(HWND parent, HINSTANCE instance, const ShortcutBindi
         // 两类控件都完整自绘，统一抑制提前擦背景；滑块仍保留系统键盘及拖动行为。
         if (!SetWindowSubclass(controls_[i], ButtonProc, 1, reinterpret_cast<DWORD_PTR>(this))) return false;
         wchar_t key[96]{};
-        if (spec.shortcut != Shortcut::Count) {
+        if (button == Button::SaveAndCopy && CanUseSaveAndCopyHotkey(shortcuts)) {
+            lstrcpynW(key, L"Ctrl+Shift+S", static_cast<int>(std::size(key)));
+        } else if (spec.shortcut != Shortcut::Count) {
             const auto binding = shortcuts[ShortcutIndex(spec.shortcut)];
             if (binding.key) FormatHotkey(binding, key);
         }
         auto& label = tooltipText_[i];
         if (*key) std::swprintf(label.data(), label.size(), L"%ls（%ls）", spec.name, key);
+        else if (button == Button::More) lstrcpynW(label.data(), L"更多操作 · 保存并复制", static_cast<int>(label.size()));
         else lstrcpynW(label.data(), spec.name, static_cast<int>(label.size()));
         if (i == Index(Button::Undo)) undoTip_ = label;
         if (i == Index(Button::Redo)) redoTip_ = label;
@@ -536,7 +540,8 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     };
     Rows main{inner, mainButton, spacing};
     overflow_.fill(false);
-    bool more = false;
+    // 有选区的截图和长图编辑都保留“更多”，组合输出始终在其中，不改变原有保存图标的行为。
+    overflow_[Index(Button::SaveAndCopy)] = selected;
     const auto layoutMain = [&] {
         main = Rows{inner, mainButton, spacing};
         boxes.fill({});
@@ -554,7 +559,7 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
             group(Button::Select, view.document ? Button::Select : Button::RecordGif, 0);
             group(Button::Shapes, Button::Mosaic, 1);
             group(Button::Undo, Button::Redo, 2);
-            group(Button::Pin, more ? Button::More : Button::Copy, 3);
+            group(Button::Pin, Button::More, 3);
         } else {
             main.Add(boxes[Index(Button::Fullscreen)], mainButton);
             main.Add(boxes[Index(Button::Cancel)], mainButton);
@@ -564,7 +569,7 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     for (const auto button : collapseOrder) {
         if (!selected || main.Height() <= mainButton) break;
         if (IsRectEmpty(&boxes[Index(button)])) continue;
-        overflow_[Index(button)] = more = true;
+        overflow_[Index(button)] = true;
         layoutMain();
     }
 
@@ -739,8 +744,16 @@ std::optional<ToolbarButton> CaptureToolbar::Clicked(WPARAM command, LPARAM send
     const MenuHandle menu(CreatePopupMenu());
     RECT rect{};
     if (!menu || !GetWindowRect(controls_[index], &rect)) return std::nullopt;
+    constexpr auto combined = Index(Button::SaveAndCopy);
+    if (!overflow_[combined]) return std::nullopt;
+    AppendMenuW(menu.get(), MF_STRING, kControlBase + combined, tooltipText_[combined].data());
+    bool separated = false;
     for (std::size_t i = 0; i < overflow_.size(); ++i) {
-        if (!overflow_[i]) continue;
+        if (!overflow_[i] || i == combined) continue;
+        if (!separated) {
+            AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+            separated = true;
+        }
         UINT flags = MF_STRING;
         if (!IsWindowEnabled(controls_[i])) flags |= MF_GRAYED;
         if (Active(static_cast<Button>(i), view_)) flags |= MF_CHECKED;

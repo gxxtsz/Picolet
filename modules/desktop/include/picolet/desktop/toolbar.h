@@ -12,11 +12,21 @@
 
 namespace picolet {
 
-// 控件顺序即 Tab 顺序。主栏、参数栏和色板中的按钮都由同一个遮罩窗口接收命令。
+// 控件顺序即 Tab 顺序。SaveAndCopy 仅在“更多”菜单里提供，沿用主栏的按钮命令分发。
+// 主栏、参数栏和色板中的按钮都由同一个遮罩窗口接收命令。
 enum class ToolbarButton : std::size_t {
     Select, Reselect, Fullscreen, LongCapture, RecordGif, Shapes, Arrow, Pen, Text, Mosaic, Undo, Redo, Pin, Save, Cancel, Copy, More,
-    Rectangle, Ellipse, Line, Outline, Solid, Size, Color, Red, Yellow, Green, Blue, White, Black, Count
+    SaveAndCopy, Rectangle, Ellipse, Line, Outline, Solid, Size, Color, Red, Yellow, Green, Blue, White, Black, Count
 };
+
+// 组合输出的便捷按键仅在没有占用时使用。工具栏提示与遮罩的按键分发共用同一判断，
+// 保留所有已配置命令的优先级。发生冲突时用户仍可通过“更多”选择保存并复制。
+inline constexpr Hotkey kSaveAndCopyHotkey{MOD_CONTROL | MOD_SHIFT, 'S'};
+inline bool CanUseSaveAndCopyHotkey(const ShortcutBindings& shortcuts) noexcept {
+    for (const auto& binding : shortcuts)
+        if (binding == kSaveAndCopyHotkey) return false;
+    return true;
+}
 
 inline constexpr std::array<COLORREF, 6> kToolbarColors{
     RGB(239, 68, 68), RGB(250, 204, 21), RGB(74, 222, 128),
@@ -92,7 +102,7 @@ public:
 
     // 判断消息是否由本工具栏的控件发出。滑块值由原生控件处理，SetValue 仅同步数值标签，
     // 使拖动期间不会重排参数栏。
-    // 点击“更多”时仅列出当前折叠的操作，返回所选操作原本的按钮编号。关闭菜单返回空值。
+    // 点击“更多”时列出常驻的“保存并复制”和当前折叠的操作。选中返回原命令编号，关闭菜单返回空值。
     std::optional<ToolbarButton> Clicked(WPARAM command, LPARAM sender) const noexcept;
     bool IsButton(HWND window) const noexcept;
     bool IsSlider(HWND window) const noexcept;

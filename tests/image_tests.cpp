@@ -1,6 +1,7 @@
 #include <picolet/capture/capture_edit.h>
 #include <picolet/capture/gif.h>
 #include <picolet/capture/png_export.h>
+#include <picolet/desktop/export.h>
 #include <picolet/desktop/hotkeys.h>
 #include "hdr_color.h"
 #include "pin_shadow.h"
@@ -568,6 +569,59 @@ void TestPng() {
           "保存后遗留了临时文件");
 }
 
+void TestSaveAndCopy() {
+    Image image;
+    Check(image.Resize(8, 4) == S_OK, "创建保存并复制测试图失败");
+    image.pixels().front() = 0xff123456u;
+
+    // 所有占用和释放均在测试内模拟，既不触碰用户剪贴板，也不打开保存或重试对话框。
+    struct Trace {
+        int saves = 0, copies = 0, opens = 0, prompts = 0;
+        DWORD waited = 0;
+        bool sameImage = true;
+        HRESULT status = E_UNEXPECTED;
+    };
+    const auto run = [&](HRESULT saved, int busyAttempts, int retries) {
+        Trace trace;
+        const auto save = [&](const Image& source) noexcept {
+            ++trace.saves;
+            trace.sameImage &= &source == &image;
+            return saved;
+        };
+        const auto copy = [&](const Image& source) noexcept {
+            ++trace.copies;
+            trace.sameImage &= &source == &image && source.pixels().front() == 0xff123456u;
+            const bool opened = picolet::detail::OpenClipboardWithRetry(
+                [&]() noexcept { return ++trace.opens > busyAttempts; },
+                [&](DWORD delay) noexcept { trace.waited += delay; });
+            return opened ? S_OK : HRESULT_FROM_WIN32(ERROR_BUSY);
+        };
+        const auto retry = [&]() noexcept { return ++trace.prompts <= retries; };
+        trace.status = picolet::detail::RunSaveAndCopy(image, save, [&](const Image& source) noexcept {
+            return picolet::detail::RunCopyAfterSave(source, copy, retry);
+        });
+        Check(trace.saves == 1 && trace.sameImage, "保存被重复调用或复制使用了不同的图像");
+        return trace;
+    };
+    for (const HRESULT saved : {S_FALSE, E_ACCESSDENIED}) {
+        const auto trace = run(saved, 0, 0);
+        Check(trace.status == saved && !trace.copies && !trace.opens && !trace.prompts,
+              "取消或保存失败后仍然尝试修改剪贴板");
+    }
+    const auto immediate = run(S_OK, 0, 0);
+    Check(immediate.status == S_OK && immediate.copies == 1 && immediate.opens == 1 &&
+          !immediate.waited && !immediate.prompts, "正常复制不应等待或询问");
+    const auto temporary = run(S_OK, 2, 0);
+    Check(temporary.status == S_OK && temporary.copies == 1 && temporary.opens == 3 &&
+          temporary.waited == 45 && !temporary.prompts, "剪贴板短暂独占应自动重试打开");
+    const auto retried = run(S_OK, 8, 2);
+    Check(retried.status == S_OK && retried.copies == 3 && retried.opens == 9 && retried.prompts == 2,
+          "反复重试复制未按预期完成");
+    const auto kept = run(S_OK, 100, 0);
+    Check(kept.status == S_OK && kept.copies == 1 && kept.opens == 4 && kept.waited == 90 && kept.prompts == 1,
+          "长期占用时选择仅保留文件仍然重试或误报保存失败");
+}
+
 bool HasGifShort(IWICMetadataQueryReader& reader, const wchar_t* path, USHORT expected) {
     PROPVARIANT value{};
     const HRESULT status = reader.GetMetadataByName(path, &value);
@@ -750,6 +804,7 @@ int main() {
         TestShapeAnnotations();
         TestShortcuts();
         TestPng();
+        TestSaveAndCopy();
         TestGif();
         TestGifMasks();
     } catch (const std::exception& error) {

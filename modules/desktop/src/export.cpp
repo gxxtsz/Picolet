@@ -3,6 +3,7 @@
 #include <picolet/capture/png_export.h>
 #include <picolet/win32.h>
 
+#include <commctrl.h>
 #include <objbase.h>
 #include <shobjidl.h>
 
@@ -11,6 +12,29 @@
 #include <iterator>
 
 namespace picolet {
+namespace {
+
+bool AskRetryCopy(HWND owner) noexcept {
+    const TASKDIALOG_BUTTON actions[]{{IDRETRY, L"重试复制"}, {IDCANCEL, L"仅保留文件"}};
+    TASKDIALOGCONFIG dialog{};
+    dialog.cbSize = sizeof(dialog);
+    dialog.hwndParent = owner;
+    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    dialog.pszWindowTitle = L"Picolet · 图片已保存";
+    dialog.pszMainInstruction = L"PNG 已保存，但图片未能复制到剪贴板";
+    dialog.pszContent = L"重试只会复制图片，已保存的文件不会被再次写入。";
+    dialog.pButtons = actions;
+    dialog.cButtons = static_cast<UINT>(std::size(actions));
+    dialog.nDefaultButton = IDRETRY;
+    int choice = IDCANCEL;
+    if (FAILED(TaskDialogIndirect(&dialog, &choice, nullptr, nullptr))) {
+        choice = MessageBoxW(owner, L"PNG 已保存，复制失败。点击“重试”只重试复制，点击“取消”仅保留文件。",
+                             L"Picolet · 图片已保存", MB_RETRYCANCEL | MB_ICONWARNING);
+    }
+    return choice == IDRETRY;
+}
+
+}  // namespace
 
 HRESULT CopyImageToClipboard(HWND owner, const Image& image) noexcept {
     if (!owner || image.empty()) {
@@ -39,7 +63,8 @@ HRESULT CopyImageToClipboard(HWND owner, const Image& image) noexcept {
     GlobalUnlock(dib.get());
 
     // 先准备好数据再打开剪贴板，以减少对其他程序的占用时间。
-    if (!OpenClipboard(owner)) {
+    if (!detail::OpenClipboardWithRetry([owner]() noexcept { return OpenClipboard(owner) != FALSE; },
+                                       [](DWORD delay) noexcept { Sleep(delay); })) {
         return LastErrorResult();
     }
     HRESULT status = S_OK;
@@ -112,6 +137,20 @@ HRESULT SavePngWithDialog(HWND owner, const Image& image) noexcept {
         // 选择路径时文件不存在，则编码期间新出现的同名文件也会由写入接口保护。
         return SavePngFile(path.get(), image, exists);
     }
+}
+
+HRESULT CopyAfterSave(HWND owner, const Image& image) noexcept {
+    if (!owner || image.empty()) return E_INVALIDARG;
+    return detail::RunCopyAfterSave(image,
+        [owner](const Image& source) noexcept { return CopyImageToClipboard(owner, source); },
+        [owner]() noexcept { return AskRetryCopy(owner); });
+}
+
+HRESULT SaveAndCopy(HWND owner, const Image& image) noexcept {
+    if (!owner || image.empty()) return E_INVALIDARG;
+    return detail::RunSaveAndCopy(image,
+        [owner](const Image& source) noexcept { return SavePngWithDialog(owner, source); },
+        [owner](const Image& source) noexcept { return CopyAfterSave(owner, source); });
 }
 
 }  // namespace picolet

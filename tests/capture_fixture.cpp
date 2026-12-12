@@ -207,12 +207,14 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             editor.Retry(L"请在 Picolet 主程序中验证 GIF 录制。");
             return 0;
         }
-        if (action != OverlayAction::Cancel) {
+        if (action == OverlayAction::Save || action == OverlayAction::SaveAndCopy ||
+            action == OverlayAction::Copy || action == OverlayAction::Pin) {
             if (!documentMode) anchor = editor.selection();
             Image image; editor.BeginOutput();
             auto hr = editor.Render(image);
             if (SUCCEEDED(hr)) {
                 if (action == OverlayAction::Save) hr = SavePngWithDialog(editor.window(), image);
+                else if (action == OverlayAction::SaveAndCopy) hr = SaveAndCopy(editor.window(), image);
                 else if (action == OverlayAction::Pin) hr = pins.Open(instance, window, std::move(image), anchor);
                 else hr = CopyImageToClipboard(editor.window(), image);
             }

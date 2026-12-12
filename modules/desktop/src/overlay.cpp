@@ -264,6 +264,11 @@ bool SelectionOverlay::HandleKey(const MSG& message) noexcept {
             if (!repeat && (drag_ == Drag::None || *shortcut == Shortcut::Cancel)) Command(*shortcut);
             return true;
         }
+        if (down && Hotkey{mods, static_cast<UINT>(message.wParam)} == kSaveAndCopyHotkey &&
+            CanUseSaveAndCopyHotkey(shortcuts_)) {
+            if (!repeat && drag_ == Drag::None) PostAction(OverlayAction::SaveAndCopy);
+            return true;
+        }
     } else if (down && ((message.wParam == VK_ESCAPE && !mods) ||
                         (message.wParam == VK_RETURN && mods == MOD_CONTROL))) {
         if (!repeat && !composingText_) FinishText(message.wParam == VK_RETURN);
@@ -588,6 +593,7 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
     case Button::Redo: Command(Shortcut::Redo); return;
     case Button::Copy: Command(Shortcut::Copy); return;
     case Button::Save: Command(Shortcut::Save); return;
+    case Button::SaveAndCopy: PostAction(OverlayAction::SaveAndCopy); return;
     case Button::Pin: Command(Shortcut::Pin); return;
     default: return;
     }
