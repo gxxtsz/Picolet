@@ -1244,6 +1244,116 @@ struct PaintTestAccess {
         }
     }
 
+    // 模拟两笔横跨左右裁剪线的实心标注。按行核对整个合成图，防止裁掉左边栏后使用
+    // 原宽度作为输出步长，或将标注额外平移一次。整个过程只接收分段命令，不触发文件对话框。
+    static void TestSideCrop(HINSTANCE instance) {
+        using Drag = SelectionOverlay::Drag;
+        using Button = ToolbarButton;
+        const UniqueHandle<HWND, DestroyWindow> owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"分段输出测试",
+            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
+        DesktopFrame frame;
+        frame.bounds = {0, 0, 520, 3400};
+        Check(owner && frame.image.Resize(520, 3400) == S_OK, "无法准备四边裁剪图像");
+        for (int y = 0; y < 3400; ++y) {
+            auto* row = frame.image.pixels().data() + y * 520;
+            std::fill_n(row, 520, 0xffd2e4f1u);
+            std::fill(row + 70, row + 450, y % 64 < 2 ? 0xffd5e1ebu : 0xfffbfcfeu);
+            if (y % 64 >= 23 && y % 64 < 34)
+                std::fill_n(row + 104, 155 + (y / 64) % 4 * 31, 0xff8eabc2u);
+            row[71] = 0xff214000u | static_cast<std::uint32_t>(y);
+        }
+        SelectionOverlay editor;
+        struct CloseEditor {
+            SelectionOverlay& overlay;
+            ~CloseEditor() { overlay.Close(); }
+        } cleanup{editor};
+        Check(editor.OpenEditor(instance, owner.get(), frame, {60, 80, 580, 620}, DefaultShortcuts(),
+                                AnnotationHistory{}) == S_OK, "无法打开四边裁剪窗口");
+        const auto press = [](HWND button) {
+            Check(IsWindowVisible(button) && IsWindowEnabled(button), "裁剪或分段导出按钮不可见");
+            SendMessageW(button, BM_CLICK, 0, 0);
+        };
+        const auto save = [&](const wchar_t* name) {
+            RECT client{};
+            GetClientRect(editor.window_, &client);
+            Surface screen(client.right, client.bottom);
+            editor.PaintEditor(screen.dc());
+            screen.SaveEvidence(editor.window_, name);
+        };
+        press(editor.actualButton_);
+        editor.CenterDocumentRow(1700);
+        editor.PressButton(Button::Rectangle);
+        editor.PressButton(Button::Solid);
+        editor.PressButton(Button::Red);
+        editor.BeginDrag({30, 1620});
+        editor.EndDrag({174, 1664});
+        editor.PressButton(Button::Blue);
+        editor.BeginDrag({350, 1740});
+        editor.EndDrag({493, 1780});
+        editor.PressButton(Button::Select);
+        Image baseline;
+        Check(editor.Render(baseline) == S_OK && baseline.pixels()[1640 * 520 + 75] == 0xffef4444u &&
+              baseline.pixels()[1750 * 520 + 441] == 0xff3b82f6u, "两笔跨界标注未正确提交");
+        const auto checkOutput = [&](RECT area) {
+            const auto source = editor.viewport_.SourceBounds();
+            Image output;
+            Check(EqualRect(&editor.selection_, &area) && EqualRect(&source, &area) &&
+                  editor.Render(output) == S_OK && output.width() == area.right - area.left &&
+                  output.height() == area.bottom - area.top, "四边裁剪的视口与实际输出尺寸不一致");
+            for (int y = 0; y < output.height(); ++y) {
+                const auto* actual = output.pixels().data() + y * output.width();
+                const auto* expected = baseline.pixels().data() + (area.top + y) * 520 + area.left;
+                Check(std::equal(actual, actual + output.width(), expected), "四边裁剪导致标注、行或列偏移");
+            }
+        };
+        const auto drag = [&](bool left, bool overview, LONG delta) {
+            const auto guides = editor.CropGeometry(overview);
+            const auto rect = left ? guides.leftGrip : guides.rightGrip;
+            const POINT center{(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2};
+            const auto hit = editor.HitCropGrip(center);
+            Check(!IsRectEmpty(&rect) && hit.edge == (left ? Drag::CropLeft : Drag::CropRight) &&
+                  hit.overview == overview, "不能独立命中左右裁剪拖柄");
+            editor.BeginCropDrag(hit, center.x);
+            Check(editor.IsCropDrag() && GetCapture() == editor.window_, "左右裁剪拖动没有捕获鼠标");
+            editor.UpdateCropDrag(center.x + delta);
+        };
+        press(editor.cropButton_);
+        Check(editor.cropping_ && !IsWindowVisible(editor.splitButton_), "未应用裁剪时仍能分段导出");
+        editor.SetCropPreview({0, 160, 520, 3240});
+        drag(true, false, 70);
+        editor.FinishCropDrag(true);
+        drag(false, false, -70);
+        editor.FinishCropDrag(true);
+        const RECT cropped{70, 160, 450, 3240};
+        Check(EqualRect(&editor.cropPreview_, &cropped) && EqualRect(&editor.selection_, &frame.bounds),
+              "左右裁剪预览像素不准确或提前改写了输出");
+        save(L"22-长图-左右边界预览.png");
+        // 从缩略图拖过另一侧只能收窄至一列。失去鼠标捕获时须恢复最近一次预览。
+        for (const bool left : {true, false}) {
+            drag(left, true, left ? 10000 : -10000);
+            Check(editor.cropPreview_.right - editor.cropPreview_.left == 1, "横向裁剪允许空图或翻转");
+            ReleaseCapture();
+            Check(!editor.IsCropDrag() && EqualRect(&editor.cropPreview_, &cropped), "失去捕获未恢复左右边界");
+        }
+        press(editor.applyCropButton_);
+        checkOutput(cropped);
+        save(L"22-长图-四边裁剪保留标注.png");
+        editor.Command(Shortcut::Undo);
+        checkOutput(frame.bounds);
+        save(L"22-长图-撤销恢复完整标注.png");
+        editor.Command(Shortcut::Redo);
+        checkOutput(cropped);
+        press(editor.splitButton_);
+        MSG action{};
+        Check(PeekMessageW(&action, owner.get(), kOverlayAction, kOverlayAction, PM_REMOVE) &&
+              action.wParam == static_cast<WPARAM>(OverlayAction::Split) &&
+              action.lParam == reinterpret_cast<LPARAM>(editor.window_) &&
+              !PeekMessageW(&action, owner.get(), kOverlayAction, kOverlayAction, PM_REMOVE),
+              "分段按钮未向当前长图投递唯一的分段导出请求");
+        editor.Retry(nullptr);
+        checkOutput(cropped);
+    }
+
     // 主动结束有缺口的采集后，状态与窗口标题都应说明范围。继续编辑清除提示后，标题仍保留。
     // 对照模拟画面的所有像素，确保这些警示永远不会进入用户保存的截图。
     static void TestPartialEditor(HINSTANCE instance) {
@@ -1848,6 +1958,7 @@ struct PaintTestAccess {
                 TestToolbarPlacement(instance);
                 TestSaveAndCopy(instance);
                 TestPartialEditor(instance);
+                TestSideCrop(instance);
                 TestObjectEditing(instance);
                 TestWindowSelection(instance);
                 TestMagnifier(instance);

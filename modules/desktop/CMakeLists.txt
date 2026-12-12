@@ -14,6 +14,7 @@ add_library(picolet_desktop STATIC
     "src/export.cpp"
     "src/gif_clipboard.cpp"
     "src/privacy.cpp"
+    "src/split_dialog.cpp"
 )
 add_library(Picolet::desktop ALIAS picolet_desktop)
 picolet_configure_target(picolet_desktop)

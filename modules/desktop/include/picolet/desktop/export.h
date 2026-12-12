@@ -1,6 +1,7 @@
 #pragma once
 
 #include <picolet/capture/png_export.h>
+#include <picolet/capture/split.h>
 
 namespace picolet {
 
@@ -27,6 +28,13 @@ HRESULT CopyAfterSave(HWND owner, const Image& image) noexcept;
 // 调用线程须已初始化 COM。取消保存返回 S_FALSE，保存失败原样返回错误，两者都不访问剪贴板。
 // 文件落盘后按 CopyAfterSave 的规则完成后续处理，避免因复制失败再次覆盖文件。
 HRESULT SaveAndCopy(HWND owner, const Image& image) noexcept;
+
+// 对最终可见图按内部边界分段，每段向上额外保留 overlap 行，后台依次编码，复用一个进度窗。
+// directory 必须已存在，每个文件均拒绝覆盖。completed 在所有返回路径上都表示实际已写入的张数。
+// 中途取消返回 S_FALSE，已完成的文件保留。可选回调在工作线程接收每一段独立的进度。
+HRESULT SavePartsWithProgress(HWND owner, const wchar_t* directory, const Image& image,
+                              std::span<const int> cuts, int overlap, std::size_t& completed,
+                              PngProgress observer = {}) noexcept;
 
 namespace detail {
 

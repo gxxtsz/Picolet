@@ -13,7 +13,8 @@ inline constexpr UINT kOverlayAction = WM_APP + 2;
 // RecordGif 仅由普通截图工具栏在选区有效时投递，应用随后接管录制会话。
 // Interrupt 只表示普通遮罩意外失焦。应用可暂存当前会话，主动放弃始终发送 Cancel。
 // SaveAndCopy 使用同一份合成结果先保存再复制，不允许因取消或保存失败而访问剪贴板。
-enum class OverlayAction : WPARAM { Cancel, Copy, Save, Pin, LongCapture, RecordGif, Interrupt, SaveAndCopy };
+// Split 只从长图编辑器发出。文字已提交，控制窗口使用 Render 获取应用裁剪和标注后的原尺寸合成图。
+enum class OverlayAction : WPARAM { Cancel, Copy, Save, Pin, LongCapture, RecordGif, Interrupt, SaveAndCopy, Split };
 
 // 置顶遮罩和选区工具栏。调用方保有冻结帧，在关闭遮罩之前不能修改或释放它。
 // 选区和标注使用桌面物理坐标，工具栏与尺寸标签各自按所在屏幕的 DPI 布局。
@@ -73,11 +74,12 @@ public:
 private:
     // 仅仓库内的绘制回归测试读取窗口脏区域和缓存状态，不向应用调用方增加接口。
     friend struct PaintTestAccess;
-    enum class Drag { None, Create, Move, Resize, Mark, Pan, CropTop, CropBottom, Toolbar, Object, First, Last };
+    enum class Drag { None, Create, Move, Resize, Mark, Pan, CropTop, CropBottom, CropLeft, CropRight,
+                      Toolbar, Object, First, Last };
     struct CropGuides {
         RECT image{};
-        LONG top = 0, bottom = 0;
-        RECT topGrip{}, bottomGrip{};
+        LONG top = 0, bottom = 0, left = 0, right = 0;
+        RECT topGrip{}, bottomGrip{}, leftGrip{}, rightGrip{};
     };
     struct CropHit {
         Drag edge = Drag::None;
@@ -188,8 +190,9 @@ private:
     // 识别并分发编辑窗口的原生按钮，统一鼠标点击与键盘激活入口。
     bool IsEditorButton(HWND button) const noexcept;
     void PressEditorButton(HWND button) noexcept;
-    // 将原图行在画布中居中，接近首尾时限制滚动范围；也用于缩略图点击导航。
+    // 将原图行或列在画布中居中，只调整对应的滚动轴，接近图像边界时限制滚动范围。
     void CenterDocumentRow(double row) noexcept;
+    void CenterDocumentColumn(double column) noexcept;
     // before 为本次视图操作前的快照；仅刷新画布、定位框新旧范围及变化的缩放文字。
     // 此方法同步滚动条，但不重排工具栏、不重建缩略图；位置无变化时不触发刷新。
     void RefreshEditorView(const ImageViewport& before) noexcept;
@@ -203,16 +206,20 @@ private:
     void BeginCrop() noexcept;
     void EndCrop(bool apply) noexcept;
     void RefreshCropMode() noexcept;
-    // bounds 为原图坐标的全宽半开矩形。只更新裁后尺寸与预览，保留底图和缩略图缓存。
+    // bounds 为原图坐标的半开矩形，至少保留一行一列。只更新裁后尺寸与预览，
+    // 不移动已有标注或修改裁掉的原始像素。应用时整次四边调整只进入一条撤销记录。
     void SetCropPreview(const RECT& bounds) noexcept;
-    // 以客户区物理像素计算裁剪线和拖柄。缩略图的上下拖柄分居两侧，画布绘制与命中共用此几何。
+    // 以客户区物理像素计算裁剪线和拖柄。缩略图的四枚拖柄各占一侧，即使缩略图极窄或裁剪线重合，
+    // 仍可分别调节每条边。画布绘制与命中共用此几何。
     CropGuides CropGeometry(bool overview) const noexcept;
     CropHit HitCropGrip(POINT client) const noexcept;
     void PaintCropGuides(HDC dc, bool overview) const noexcept;
-    // 鼠标捕获期间以初始客户区纵坐标计算原图行位移。取消或失去捕获时恢复本次拖动前的预览。
+    // 鼠标捕获期间从按下点计算单轴位移。上下边传客户区 y，左右边传客户区 x，
+    // 以画布缩放或缩略图对应轴的比例换算原图像素。取消或失去捕获时恢复本次拖动前的预览。
+    static bool HorizontalCrop(Drag edge) noexcept { return edge == Drag::CropLeft || edge == Drag::CropRight; }
     bool IsCropDrag() const noexcept;
-    void BeginCropDrag(CropHit hit, LONG clientY) noexcept;
-    void UpdateCropDrag(LONG clientY) noexcept;
+    void BeginCropDrag(CropHit hit, LONG clientAxis) noexcept;
+    void UpdateCropDrag(LONG clientAxis) noexcept;
     void FinishCropDrag(bool commit) noexcept;
 
     HWND window_ = nullptr;
@@ -270,14 +277,14 @@ private:
     Image overviewImage_;
     HWND fitButton_ = nullptr, actualButton_ = nullptr;
     HWND cropButton_ = nullptr, applyCropButton_ = nullptr, cancelCropButton_ = nullptr, resetCropButton_ = nullptr;
-    HWND cropSizeLabel_ = nullptr;
+    HWND cropSizeLabel_ = nullptr, splitButton_ = nullptr;
     FontHandle editorFont_;
     UINT editorFontDpi_ = 0;
     POINT panStart_{};
     double panX_ = 0, panY_ = 0;
     bool cropping_ = false, cropOverviewDrag_ = false;
     RECT cropPreview_{}, cropDragStart_{};
-    LONG cropDragY_ = 0;
+    LONG cropDragAxis_ = 0;
 };
 
 }  // namespace picolet

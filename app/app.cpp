@@ -3,6 +3,7 @@
 #include <picolet/capture/image.h>
 #include <picolet/capture/scroll_stitcher.h>
 #include <picolet/desktop/export.h>
+#include <picolet/desktop/split_dialog.h>
 #include <picolet/desktop/gif_clipboard.h>
 #include <picolet/desktop/gif_recording.h>
 #include <picolet/desktop/gif_options.h>
@@ -325,6 +326,7 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
         return 0;
     case WM_DESTROY:
         operation_ = Operation::Exiting;
+        CancelSplitDialogs();
         ClosePrivacyDialog();
         history_.Clear();
         CancelPngExport();
@@ -707,6 +709,7 @@ void App::HandleSessionChange(WPARAM event) noexcept {
         return;
     }
     lastArea_ = {};
+    CancelSplitDialogs();
     ClosePrivacyDialog();
     history_.Clear();
     CancelPngExport();
@@ -831,6 +834,7 @@ void App::HandleOverlayAction(OverlayAction action) noexcept {
     }
     HRESULT status = E_UNEXPECTED;
     Image pinHistory;
+    std::size_t segments = 0;
     HRESULT retained = S_OK;
     const wchar_t* error = L"无法输出截图，请重试。";
     switch (action) {
@@ -845,6 +849,20 @@ void App::HandleOverlayAction(OverlayAction action) noexcept {
                                                        : SavePngWithDialog(editor.window(), image);
         error = L"保存失败，请检查保存位置后重试。";
         break;
+    case OverlayAction::Split: {
+        // 分割线、局部预览及编码统一复用已经裁剪和合成的图片。任何对话框返回后均再次检查会话。
+        if (!longEditing_) break;
+        std::vector<int> cuts;
+        std::wstring directory;
+        int overlap = 0;
+        status = PlanSplit(instance_, editor.window(), image, cuts, overlap);
+        if (status == S_OK && operation_ == Operation::Output && !editor.invalidated())
+            status = ChooseOutputDirectory(editor.window(), L"选择分段 PNG 的保存文件夹", directory);
+        if (status == S_OK && operation_ == Operation::Output && !editor.invalidated())
+            status = SavePartsWithProgress(editor.window(), directory.c_str(), image, cuts, overlap, segments);
+        error = L"分段导出失败，请检查文件夹和可用空间。";
+        break;
+    }
     case OverlayAction::Pin:
         retained = history_.PreparePin(image, pinHistory);
         status = pins_.Open(instance_, window_, std::move(image), longEditing_ ? longAnchor_ : editor.selection());
@@ -854,6 +872,12 @@ void App::HandleOverlayAction(OverlayAction action) noexcept {
         break;
     }
     if (operation_ == Operation::Exiting) return;
+    if (segments && !sessionLocked_ && !editor.invalidated()) {
+        wchar_t text[128]{};
+        std::swprintf(text, std::size(text), status == S_OK ? L"已按顺序导出 %zu 张 PNG。" :
+                      L"分段导出未完成，已保留前 %zu 张 PNG。可以重新导出，不会覆盖已有文件。", segments);
+        Notify(text);
+    }
     if (status == S_OK && !sessionLocked_ && !editor.invalidated()) {
         const auto area = longEditing_ ? longAnchor_ : editor.selection();
         if (!editingPin_) lastArea_ = area;

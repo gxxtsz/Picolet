@@ -207,7 +207,7 @@ void SelectionOverlay::Close() noexcept {
     selectedId_ = 0;
     objectPreview_.clear();
     draft_ = {};
-    fitButton_ = actualButton_ = nullptr;
+    fitButton_ = actualButton_ = splitButton_ = nullptr;
     cropButton_ = applyCropButton_ = cancelCropButton_ = resetCropButton_ = cropSizeLabel_ = nullptr;
     cropping_ = false;
     cropPreview_ = cropDragStart_ = {};
@@ -529,7 +529,7 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
             if (cropping_) {
                 const auto hit = HitCropGrip(client);
                 if (hit.edge != Drag::None) {
-                    BeginCropDrag(hit, client.y);
+                    BeginCropDrag(hit, HorizontalCrop(hit.edge) ? client.x : client.y);
                     return 0;
                 }
             }
@@ -537,7 +537,10 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
                 if (ChangeView()) {
                     const double row = viewport_.sourceOrigin.y + double(client.y - overview_.top) *
                         viewport_.image.cy / (overview_.bottom - overview_.top);
+                    const double column = viewport_.sourceOrigin.x + double(client.x - overview_.left) *
+                        viewport_.image.cx / (overview_.right - overview_.left);
                     CenterDocumentRow(row);
+                    CenterDocumentColumn(column);
                 }
                 return 0;
             }
@@ -902,8 +905,10 @@ void SelectionOverlay::SetCanvasCursor(POINT point) noexcept {
     if (editorMode_) {
         const auto client = ClientCursor();
         if (cropping_ && !busy_) {
-            const bool resize = IsCropDrag() || HitCropGrip(client).edge != Drag::None;
-            SetCursor(LoadCursorW(nullptr, resize ? IDC_SIZENS : PtInRect(&viewport_.canvas, client) ? IDC_HAND : IDC_ARROW));
+            const auto edge = IsCropDrag() ? drag_ : HitCropGrip(client).edge;
+            const auto cursor = HorizontalCrop(edge) ? IDC_SIZEWE : edge != Drag::None ? IDC_SIZENS :
+                                PtInRect(&viewport_.canvas, client) || PtInRect(&overview_, client) ? IDC_HAND : IDC_ARROW;
+            SetCursor(LoadCursorW(nullptr, cursor));
             return;
         }
         LPCWSTR cursor = !PtInRect(&viewport_.canvas, client) || busy_ ? IDC_ARROW :
@@ -1052,6 +1057,10 @@ void SelectionOverlay::UpdateDrag(POINT point) noexcept {
     case Drag::CropTop:
     case Drag::CropBottom:
         UpdateCropDrag(ClientCursor().y);
+        return;
+    case Drag::CropLeft:
+    case Drag::CropRight:
+        UpdateCropDrag(ClientCursor().x);
         return;
     case Drag::Pan: {
         const auto before = viewport_;

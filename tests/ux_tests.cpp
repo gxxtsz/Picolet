@@ -9,6 +9,7 @@
 #include <picolet/desktop/pins.h>
 #include <picolet/desktop/settings.h>
 #include <picolet/desktop/shortcut_dialog.h>
+#include <picolet/desktop/split_dialog.h>
 #include <picolet/resources/resources.h>
 #include <picolet/win32.h>
 #include "../app/privacy.h"
@@ -1511,6 +1512,173 @@ void TestPngProgress(HWND owner, const fs::path& temporary) {
     Check(fs::remove(target) && fs::remove(directory), "成功保存后有临时文件残留");
 }
 
+// 不打开系统目录选择器。直接驱动生产分段对话框，分割线按概览中实际显示的像素高度换算。
+// 纯色图片消除自动避开文字的影响，便于把鼠标落点、行号输入和最终返回的切点逐一对照。
+struct SplitProbe {
+    static constexpr UINT_PTR timer = 0x5350;
+    bool accept = false, visited = false;
+    int moved = 0;
+    std::exception_ptr failure;
+
+    void Inspect(HWND dialog) {
+        const auto number = [&](int id) {
+            BOOL valid = FALSE;
+            const auto value = GetDlgItemInt(dialog, id, &valid, FALSE);
+            Check(valid != FALSE, "分段参数不是有效的整数");
+            return static_cast<int>(value);
+        };
+        const auto click = [&](int id) {
+            const HWND button = GetDlgItem(dialog, id);
+            Check(IsWindowVisible(button) && IsWindowEnabled(button), "分段操作不可用");
+            SendMessageW(button, BM_CLICK, 0, 0);
+        };
+        Check(number(IDC_SPLIT_HEIGHT) == 1600 && !number(IDC_SPLIT_OVERLAP) && number(IDC_SPLIT_ROW) == 1600 &&
+              IsDlgButtonChecked(dialog, IDC_SPLIT_AVOID) == BST_CHECKED, "分段窗口初始高度、重叠或避让状态错误");
+        if (!accept) SaveEvidence(L"22-分段-初始建议.png", PrintClient(dialog, true));
+        Check(SetDlgItemInt(dialog, IDC_SPLIT_HEIGHT, 1200, FALSE) != FALSE, "不能修改目标分段高度");
+        click(IDC_SPLIT_RESET);
+        Check(number(IDC_SPLIT_ROW) == 1200 && !IsWindowEnabled(GetDlgItem(dialog, IDC_SPLIT_PREVIOUS)) &&
+              WindowText(GetDlgItem(dialog, IDC_SPLIT_STATUS)).find(L"4 张") != std::wstring::npos,
+              "重新计算没有按 1200 行生成四段");
+        const HWND preview = GetDlgItem(dialog, IDC_SPLIT_PREVIEW);
+        RECT area{};
+        Check(GetClientRect(preview, &area) && area.bottom > 100, "无法读取分段预览范围");
+        const LONG line = MulDiv(1200, area.bottom, 4800), destination = MulDiv(1440, area.bottom, 4800);
+        // 仅选中拖柄不应把行号反算并取整，尤其是一个概览像素对应多行时。
+        SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(8, line + 1));
+        SendMessageW(preview, WM_LBUTTONUP, 0, MAKELPARAM(8, line + 1));
+        Check(number(IDC_SPLIT_ROW) == 1200, "单击手柄导致分割行跳动");
+        const auto drag = [&](bool cancel) {
+            const LONG x = cancel ? 8 : area.right / 2;
+            SendMessageW(preview, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, line));
+            Check(GetCapture() == preview, "拖动分割线未捕获鼠标");
+            SendMessageW(preview, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x, destination));
+            Check(number(IDC_SPLIT_ROW) == 1200 + MulDiv(destination - line, 4800, area.bottom), "分割线没有换算成原图行号");
+            if (cancel) SendMessageW(dialog, WM_COMMAND, IDCANCEL, 0);
+            else SendMessageW(preview, WM_LBUTTONUP, 0, MAKELPARAM(x, destination));
+            Check(IsWindowVisible(dialog) && GetCapture() != preview, "结束拖动时误关窗口或未释放捕获");
+        };
+        drag(true);
+        Check(number(IDC_SPLIT_ROW) == 1200, "取消拖动后第一条分割线未恢复");
+        drag(false);
+        moved = number(IDC_SPLIT_ROW);
+        SendMessageW(preview, WM_KEYDOWN, VK_DOWN, 0);
+        Check(number(IDC_SPLIT_ROW) == moved + 1, "方向键未按原图像素微调分割线");
+        SendMessageW(preview, WM_KEYDOWN, VK_UP, 0);
+        Check(SetDlgItemInt(dialog, IDC_SPLIT_OVERLAP, 48, FALSE) != FALSE, "不能输入分段重叠行数");
+        click(IDC_SPLIT_NEXT);
+        Check(number(IDC_SPLIT_ROW) == 2400, "移动第一条分割线影响了下一条边界");
+        click(IDC_SPLIT_PREVIOUS);
+        Check(number(IDC_SPLIT_ROW) == moved &&
+              WindowText(GetDlgItem(dialog, IDC_SPLIT_STATUS)).find(L"48 行") != std::wstring::npos,
+              "修改重叠行数或切换分割线丢失了手工调整");
+        if (accept) SaveEvidence(L"22-分段-手动调整与重叠.png", PrintClient(dialog, true));
+        else {
+            SetDlgItemInt(dialog, IDC_SPLIT_OVERLAP, 1200, FALSE);
+            click(IDOK);
+            Check(IsWindowVisible(dialog) && GetFocus() == GetDlgItem(dialog, IDC_SPLIT_OVERLAP),
+                  "允许重叠行数达到分段高度或没有定位到错误输入框");
+            SaveEvidence(L"22-分段-重叠超限提示.png", PrintClient(dialog, true));
+        }
+        visited = true;
+        click(accept ? IDOK : IDCANCEL);
+    }
+
+    static LRESULT CALLBACK Proc(HWND owner, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) noexcept {
+        if (msg != WM_TIMER || wp != timer) return DefSubclassProc(owner, msg, wp, lp);
+        const HWND dialog = FindWindowW(L"#32770", L"分段导出");
+        if (!dialog || !IsWindowVisible(dialog) || GetWindowThreadProcessId(dialog, nullptr) != GetCurrentThreadId())
+            return 0;
+        KillTimer(owner, timer);
+        auto& self = *reinterpret_cast<SplitProbe*>(data);
+        try { self.Inspect(dialog); }
+        catch (...) { self.failure = std::current_exception(); }
+        if (IsWindowVisible(dialog)) CancelSplitDialogs();
+        return 0;
+    }
+};
+
+// 仅在第一段已进入文件提交且第二段已写入部分像素后拒绝继续。
+// 每段的 rows 从零重新累计，不能用导出总行数推测切换时点。
+struct PartProgress {
+    bool cancel = false, stopped = false;
+    std::size_t commits = 0;
+    static bool Observe(void* context, UINT rows, bool committing) noexcept {
+        auto& self = *static_cast<PartProgress*>(context);
+        if (committing) ++self.commits;
+        else if (self.cancel && self.commits == 1 && rows >= 256 && rows < 900) self.stopped = true;
+        return !self.stopped;
+    }
+};
+
+// 从独立临时目录枚举全部产物，包括残留的非 PNG 文件。按文件名排序后逐行解码，
+// 用原图上的半开区间核验重叠、切点和末行，不借用分段实现计算参考结果。
+void TestPartFiles(HWND owner, const fs::path& temporary, const Image& image, const std::vector<int>& cuts, int overlap) {
+    for (const bool cancel : {true, false}) {
+        const auto directory = temporary / (cancel ? L"分段取消" : L"分段成功");
+        Check(fs::create_directory(directory), "无法创建分段输出测试目录");
+        PartProgress progress;
+        progress.cancel = cancel;
+        std::size_t completed = 0;
+        const auto result = SavePartsWithProgress(owner, directory.c_str(), image, cuts, overlap, completed,
+                                                  {&progress, PartProgress::Observe});
+        const std::size_t expected = cancel ? 1 : cuts.size() + 1;
+        Check(result == (cancel ? S_FALSE : S_OK) && completed == expected && progress.commits == expected &&
+              progress.stopped == cancel, "分段保存返回状态或已完成数量不准确");
+        std::vector<fs::path> files;
+        for (const auto& entry : fs::directory_iterator(directory)) files.push_back(entry.path());
+        std::ranges::sort(files);
+        Check(files.size() == expected, "分段导出丢失了已完成的文件或残留临时文件");
+        for (std::size_t i = 0; i < files.size(); ++i) {
+            const auto suffix = L"_00" + std::to_wstring(i + 1) + L".png";
+            Check(files[i].filename().wstring().ends_with(suffix), "分段文件名没有使用连续的顺序编号");
+            const int top = i ? cuts[i - 1] - overlap : 0;
+            const int bottom = i == cuts.size() ? image.height() : cuts[i];
+            Gdiplus::Bitmap decoded(files[i].c_str());
+            const Gdiplus::Rect area(0, 0, image.width(), bottom - top);
+            Gdiplus::BitmapData data{};
+            Check(decoded.GetWidth() == static_cast<UINT>(area.Width) && decoded.GetHeight() == static_cast<UINT>(area.Height) &&
+                  decoded.LockBits(&area, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &data) == Gdiplus::Ok,
+                  "分段 PNG 无法解码或导出尺寸错误");
+            bool same = true;
+            for (int y = 0; y < area.Height; ++y) {
+                const auto* row = static_cast<const BYTE*>(data.Scan0) + static_cast<std::ptrdiff_t>(y) * data.Stride;
+                const auto* pixels = reinterpret_cast<const std::uint32_t*>(row);
+                same = same && std::equal(pixels, pixels + area.Width, image.pixels().data() + (top + y) * area.Width);
+            }
+            decoded.UnlockBits(&data);
+            Check(same, "分段导出的重叠、切点或末行像素发生变化");
+        }
+        for (const auto& path : files) Check(fs::remove(path), "无法移除已验证的分段测试文件");
+        Check(fs::remove(directory), "分段导出后测试目录未清空");
+    }
+}
+
+void TestSplit(HINSTANCE instance, HWND owner, const fs::path& temporary) {
+    auto frame = MakeFrame({0, 0, 900, 4800}, 0xffd8eaf3u);
+    const std::vector<int> original{800, 2300};
+    auto cuts = original;
+    int overlap = 16;
+    for (const bool accept : {false, true}) {
+        SplitProbe probe;
+        probe.accept = accept;
+        Check(SetWindowSubclass(owner, SplitProbe::Proc, 1, reinterpret_cast<DWORD_PTR>(&probe)) &&
+              SetTimer(owner, SplitProbe::timer, 40, nullptr), "无法监测分段导出窗口");
+        const auto result = PlanSplit(instance, owner, frame.image, cuts, overlap);
+        KillTimer(owner, SplitProbe::timer);
+        RemoveWindowSubclass(owner, SplitProbe::Proc, 1);
+        if (probe.failure) std::rethrow_exception(probe.failure);
+        Check(probe.visited, "未显示分段导出窗口");
+        if (!accept) Check(result == S_FALSE && cuts == original && overlap == 16, "取消分段后输出参数改变");
+        else Check(result == S_OK && cuts == std::vector<int>{probe.moved, 2400, 3600} && overlap == 48,
+                   "确认分段没有返回准确的内部切点和重叠行数");
+    }
+    // 分割线已经在均匀图像上确定。切换成逐像素不同的参考内容，保证错一行或一列也能被发现。
+    for (std::size_t i = 0; i < frame.image.pixels().size(); ++i)
+        frame.image.pixels()[i] = 0xff000000u | static_cast<std::uint32_t>(i);
+    TestPartFiles(owner, temporary, frame.image, cuts, overlap);
+}
+
 void RunWindowTests(const fs::path& temporary) {
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
@@ -1531,6 +1699,7 @@ void RunWindowTests(const fs::path& temporary) {
     TestStartupPaths(instance, owner.get(), temporary);
     LongCaptureTestAccess::Test(instance, owner.get());
     TestPngProgress(owner.get(), temporary);
+    TestSplit(instance, owner.get(), temporary);
 }
 
 // 在新线程创建任何窗口或 COM 对象之前绑定桌面。所有窗口和 COM 资源均在本线程内销毁，

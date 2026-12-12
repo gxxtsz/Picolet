@@ -7,6 +7,7 @@
 #include <shobjidl.h>
 
 #include <atomic>
+#include <algorithm>
 #include <cstring>
 #include <cwchar>
 #include <iterator>
@@ -33,10 +34,16 @@ struct PngJob {
     std::atomic<bool> done{false};
     HRESULT result = E_PENDING;
     std::thread worker{};
+    std::span<const int> cuts{};
+    int overlap = 0;
+    std::atomic<std::size_t> completed{0};
+    std::atomic<bool> stopAfterPart{false};
+    bool splitting = false;
 
     // 取消和最终提交竞争同一个状态。即使点击发生在最后一行与文件移动之间，
     // 只要取消先成功，编码器就会放弃其临时文件，绝不会替换目标。
     void Cancel() noexcept {
+        stopAfterPart = true;
         auto expected = Phase::Encoding;
         phase.compare_exchange_strong(expected, Phase::Cancelling);
     }
@@ -44,17 +51,39 @@ struct PngJob {
     static bool Progress(void* context, UINT written, bool committing) noexcept {
         auto& job = *static_cast<PngJob*>(context);
         job.rows = written;
-        if (!job.observer.Continue(written, committing)) return false;
+        if (job.stopAfterPart || !job.observer.Continue(written, committing)) return false;
         if (!committing) return job.phase == Phase::Encoding;
         auto expected = Phase::Encoding;
         return job.phase.compare_exchange_strong(expected, Phase::Committing);
+    }
+
+    // 逐段分配像素，成功落盘后才记入计数。一段提交期间若用户取消，不再生成下一段。
+    HRESULT EncodeParts() noexcept {
+        std::vector<std::wstring> paths;
+        HRESULT status = MakeSplitPaths(path, cuts, paths);
+        if (FAILED(status)) return status;
+        for (std::size_t index = 0; index < paths.size(); ++index) {
+            if (stopAfterPart) return S_FALSE;
+            RECT source{};
+            status = SplitRange({image.width(), image.height()}, cuts, index, overlap, source);
+            if (FAILED(status)) return status;
+            Image part;
+            status = CopyImageRect(image, source, part);
+            if (status != S_OK || stopAfterPart) return stopAfterPart ? S_FALSE : status;
+            status = SavePngFile(paths[index].c_str(), part, false, {this, Progress});
+            if (status != S_OK) return status;
+            rows = 0;
+            completed = index + 1;
+            phase = Phase::Encoding;
+        }
+        return S_OK;
     }
 
     // WIC 对象从创建到释放均在工作线程完成，只借用原图只读像素。窗口代码不在此线程执行。
     void Encode() noexcept {
         result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (SUCCEEDED(result)) {
-            result = SavePngFile(path, image, replaceExisting, {this, Progress});
+            result = splitting ? EncodeParts() : SavePngFile(path, image, replaceExisting, {this, Progress});
             CoUninitialize();
         }
         done = true;
@@ -81,14 +110,23 @@ struct PngJob {
             }
             const auto phase = job.phase.load();
             const auto written = job.rows.load();
-            const auto percent = static_cast<UINT>(100ull * written / job.image.height());
+            auto percent = static_cast<UINT>(100ull * written / job.image.height());
             wchar_t progress[96]{};
             std::swprintf(progress, std::size(progress), L"已编码 %u%%（%u / %d 行）", percent, written, job.image.height());
+            if (job.splitting) {
+                const auto total = job.cuts.size() + 1;
+                const auto count = std::min(job.completed.load(), total);
+                const auto first = count ? std::max(0, job.cuts[count - 1] - job.overlap) : 0;
+                const auto last = count < job.cuts.size() ? job.cuts[count] : job.image.height();
+                const auto fraction = std::min(100ull, 100ull * written / std::max(1, last - first));
+                percent = static_cast<UINT>(std::min(100ull, (count * 100ull + fraction) / total));
+                std::swprintf(progress, std::size(progress), L"已保存 %zu / %zu 张（%u%%）。取消后保留已完成的文件。", count, total, percent);
+            }
             const auto* label = phase == Phase::Cancelling ? L"正在取消保存并清理临时文件…" :
                                 phase == Phase::Committing ? L"编码已完成，正在写入目标文件…" : progress;
             SendMessageW(dialog, TDM_SET_PROGRESS_BAR_POS, percent, 0);
             SendMessageW(dialog, TDM_UPDATE_ELEMENT_TEXT, TDE_CONTENT, reinterpret_cast<LPARAM>(label));
-            if (phase != Phase::Encoding) SendMessageW(dialog, TDM_ENABLE_BUTTON, IDCANCEL, FALSE);
+            if (phase != Phase::Encoding && !job.splitting) SendMessageW(dialog, TDM_ENABLE_BUTTON, IDCANCEL, FALSE);
             break;
         }
         case TDN_DESTROYED:
@@ -130,11 +168,9 @@ void CancelPngExport() noexcept {
     for (auto* job = activeJob; job; job = job->previous) job->Cancel();
 }
 
-HRESULT detail::SavePngWithProgress(HWND owner, const wchar_t* path, const Image& image, bool replaceExisting,
-                                    PngProgress observer) noexcept {
-    if (!path || !*path || image.empty()) return E_INVALIDARG;
+static HRESULT RunPngJob(HWND owner, PngJob& job) noexcept {
+    if (!job.path || !*job.path || job.image.empty()) return E_INVALIDARG;
     const auto generation = exportGeneration;
-    PngJob job{path, image, replaceExisting, observer, activeJob};
     const TASKDIALOG_BUTTON cancel{IDCANCEL, L"取消保存"};
     TASKDIALOGCONFIG dialog{};
     dialog.cbSize = sizeof(dialog);
@@ -142,7 +178,7 @@ HRESULT detail::SavePngWithProgress(HWND owner, const wchar_t* path, const Image
     dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW |
                      TDF_SHOW_PROGRESS_BAR | TDF_CALLBACK_TIMER;
     dialog.pszWindowTitle = L"Picolet · 保存 PNG";
-    dialog.pszMainInstruction = L"正在保存 PNG 图片";
+    dialog.pszMainInstruction = job.splitting ? L"正在分段导出 PNG 图片" : L"正在保存 PNG 图片";
     dialog.pszContent = L"正在准备编码，取消后不会替换原文件。";
     dialog.cButtons = 1;
     dialog.pButtons = &cancel;
@@ -156,6 +192,26 @@ HRESULT detail::SavePngWithProgress(HWND owner, const wchar_t* path, const Image
     if (job.worker.joinable()) job.worker.join();
     if (generation != exportGeneration || (owner && !IsWindow(owner))) return S_FALSE;
     return FAILED(shown) ? shown : job.result;
+}
+
+HRESULT detail::SavePngWithProgress(HWND owner, const wchar_t* path, const Image& image, bool replaceExisting,
+                                    PngProgress observer) noexcept {
+    PngJob job{path, image, replaceExisting, observer, activeJob};
+    return RunPngJob(owner, job);
+}
+
+HRESULT SavePartsWithProgress(HWND owner, const wchar_t* directory, const Image& image,
+                              std::span<const int> cuts, int overlap, std::size_t& completed, PngProgress observer) noexcept {
+    completed = 0;
+    RECT first{};
+    if (FAILED(SplitRange({image.width(), image.height()}, cuts, 0, overlap, first))) return E_INVALIDARG;
+    PngJob job{directory, image, false, observer, activeJob};
+    job.splitting = true;
+    job.cuts = cuts;
+    job.overlap = overlap;
+    const auto status = RunPngJob(owner, job);
+    completed = job.completed.load();
+    return status;
 }
 
 HRESULT CopyImageToClipboard(HWND owner, const Image& image) noexcept {

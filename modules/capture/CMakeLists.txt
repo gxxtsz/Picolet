@@ -8,6 +8,7 @@ add_library(picolet_capture STATIC
     "src/scroll_tracker.cpp"
     "src/capture_pipeline.cpp"
     "src/capture_edit.cpp"
+    "src/split.cpp"
     "src/png_export.cpp"
     "src/gif.cpp"
 )

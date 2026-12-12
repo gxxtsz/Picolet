@@ -1,6 +1,7 @@
 #include <picolet/capture/capture_edit.h>
 #include <picolet/capture/gif.h>
 #include <picolet/capture/png_export.h>
+#include <picolet/capture/split.h>
 #include <picolet/desktop/export.h>
 #include <picolet/desktop/gif_clipboard.h>
 #include <picolet/desktop/hotkeys.h>
@@ -10,6 +11,7 @@
 #include "pin_reader.h"
 #include "pixel_color.h"
 #include "precision.h"
+#include "split_preview.h"
 #include <picolet/win32.h>
 
 #include <wincodec.h>
@@ -1012,6 +1014,141 @@ void TestPng() {
           "保存后遗留了临时文件");
 }
 
+void TestSplit() {
+    // 在两种底色上模拟文字笔画，目标线都穿过笔画，最近的相邻空白行分别在下方和上方。
+    Image image;
+    constexpr int width = 31, height = 103;
+    std::vector<int> cuts{7};
+    Check(SuggestCuts(image, 40, true, cuts) == E_INVALIDARG && cuts == std::vector<int>{7} &&
+          image.Resize(width, height) == S_OK, "空图分段改变了原有分界或创建分段测试图失败");
+    for (int y = 0; y < height; ++y) {
+        const bool text = (y >= 37 && y <= 41) || (y >= 78 && y <= 83);
+        for (int x = 0; x < width; ++x) {
+            const bool dark = (y < 50) != (text && x % 5 < 2);
+            image.pixels()[y * width + x] = dark ? 0xff141820u : 0xfffefefeu;
+        }
+    }
+    Check(SuggestCuts(image, 0, true, cuts) == E_INVALIDARG && SuggestCuts(image, -1, false, cuts) == E_INVALIDARG &&
+          cuts == std::vector<int>{7} && SuggestCuts(image, INT_MAX, true, cuts) == S_OK && cuts.empty() &&
+          SuggestCuts(image, height, false, cuts) == S_OK && cuts.empty(), "异常段高未拒绝或整图多出末尾空段");
+    Check(SuggestCuts(image, 40, false, cuts) == S_OK && cuts == std::vector<int>{40, 80} &&
+          SuggestCuts(image, 40, true, cuts) == S_OK && cuts == std::vector<int>{43, 77},
+          "固定分界偏移或未避开深浅底上的文字笔画");
+
+    // 换成逐像素唯一的成图，按相同分界切出并去除重叠行，整张图必须逐像素还原。
+    for (std::size_t i = 0; i < image.pixels().size(); ++i)
+        image.pixels()[i] = 0xff000000u + static_cast<std::uint32_t>(i);
+    constexpr SIZE size{width, height};
+    for (const int overlap : {0, 1, 11, INT_MAX}) {
+        std::vector<std::uint32_t> joined;
+        for (std::size_t i = 0; i <= cuts.size(); ++i) {
+            const int first = i ? cuts[i - 1] : 0;
+            RECT source{};
+            Image part;
+            Check(SplitRange(size, cuts, i, overlap, source) == S_OK && source.left == 0 && source.right == width &&
+                  source.top == std::max(0, first - overlap) && source.bottom == (i < cuts.size() ? cuts[i] : height) &&
+                  CopyImageRect(image, source, part) == S_OK &&
+                  std::ranges::equal(part.pixels(), image.pixels().subspan(source.top * width, part.pixels().size())),
+                  "分段矩形、重叠范围或其中的像素不正确");
+            const auto rows = part.pixels().subspan((first - source.top) * width);
+            joined.insert(joined.end(), rows.begin(), rows.end());
+        }
+        Check(std::ranges::equal(joined, image.pixels()), "去除重叠行后没有还原完整成图或遗漏底行");
+    }
+    const RECT intact{0, 0, width, height};
+    RECT source{};
+    Check(SplitRange(size, {}, 0, 9, source) == S_OK && EqualRect(&source, &intact) &&
+          SplitRange({0, height}, cuts, 0, 0, source) == E_INVALIDARG &&
+          SplitRange({width, -1}, cuts, 0, 0, source) == E_INVALIDARG &&
+          SplitRange(size, cuts, 3, 0, source) == E_INVALIDARG && SplitRange(size, cuts, 0, -1, source) == E_INVALIDARG &&
+          EqualRect(&source, &intact), "单段导出或非法尺寸、下标和重叠校验错误");
+    for (const auto invalid : {std::array{0, 2}, std::array{-1, 1}, std::array{2, 2}, std::array{3, 2},
+                               std::array{5, height}, std::array{1, height + 1}})
+        Check(SplitRange(size, invalid, 0, 0, source) == E_INVALIDARG && EqualRect(&source, &intact),
+              "分界越界、重复或逆序仍然导出了首段");
+    Check(image.Resize(1, 3) == S_OK && SuggestCuts(image, 1, true, cuts) == S_OK && cuts == std::vector<int>{1, 2},
+          "单列图片按一像素分段时出现重复边界或空段");
+}
+
+// 在独立的内存位图中检查预览，不读取桌面。超长图、上下留白的宽图都按实际图框核对分界。
+void TestSplitPreview() {
+    const RECT client{0, 0, 180, 225};
+    Image surface, image;
+    Check(surface.Resize(client.right, client.bottom) == S_OK && image.Resize(8, 100000) == S_OK,
+          "无法分配长图预览测试画布");
+    const auto info = surface.BitmapInfo();
+    void* bits = nullptr;
+    const BitmapHandle bitmap(CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0));
+    const MemoryDc memory(CreateCompatibleDC(nullptr));
+    const auto dc = memory.get();
+    Check(bitmap && dc && SelectObject(dc, bitmap.get()), "无法创建分段预览测试位图");
+    constexpr auto green = RGB(0, 116, 81);
+    const auto pixel = [dc](int x, int y) { return GetPixel(dc, x, y); };
+    const std::array cuts{25000, 75000};
+    DrawSplitPreview(dc, client, image, cuts, 0, 10000, true);
+    const auto thumb = FitImage(image, client);
+    Check(pixel(thumb.left, 20) == RGB(0, 0, 0) && pixel(90, 40) != pixel(90, 20) &&
+          pixel(90, MulDiv(25000, 225, 100000)) == green && pixel(90, MulDiv(75000, 225, 100000)) != green &&
+          pixel(0, 0) == green, "超长预览取样失败或重叠带、焦点、选中线位置错误");
+    Check(image.Resize(175, 120) == S_OK, "无法分配宽图预览素材");
+    DrawSplitPreview(dc, client, image, std::array{30}, 0, 0, false);
+    const auto wide = FitImage(image, client);
+    Check(pixel(90, wide.top + 30) == green && pixel(90, 30) != green, "宽图分界错算了留白位置");
+    SetStretchBltMode(dc, COLORONCOLOR);
+    DrawSplitDetail(dc, {0, 0, 175, 64}, image, 30);
+    Check(pixel(1, 32) == green && pixel(7, 32) == RGB(0, 0, 0) && GetStretchBltMode(dc) == COLORONCOLOR,
+          "局部预览未留出文字间隙，或修改了调用方绘制状态");
+}
+
+void TestSplitPaths() {
+    namespace fs = std::filesystem;
+    GUID unique{};
+    wchar_t token[39]{};
+    Check(SUCCEEDED(CoCreateGuid(&unique)) && StringFromGUID2(unique, token, static_cast<int>(std::size(token))) > 0,
+          "无法生成分段测试目录名");
+    const auto directory = fs::current_path() / (std::wstring(L"分段 导出 ") + token);
+    Check(fs::create_directory(directory), "无法创建分段测试目录");
+    const TempDirectory cleanup{directory};
+    const std::wstring folder = directory.wstring() + L"\\";
+    const std::array cuts{2, 4};
+    std::vector<std::wstring> paths, occupied;
+    Image original;
+    Check(original.Resize(2, 6) == S_OK, "分段输出成图分配失败");
+    for (std::size_t i = 0; i < original.pixels().size(); ++i)
+        original.pixels()[i] = 0xff654300u + static_cast<std::uint32_t>(i);
+
+    // 在组内只占用第二个名字。若正好跨秒，则按新时间再试，确保实际走到同一时间戳的换组分支。
+    bool collision = false;
+    for (int attempt = 0; !collision && attempt < 4; ++attempt) {
+        Check(MakeSplitPaths(folder.c_str(), cuts, occupied) == S_OK && occupied.size() == 3 &&
+              occupied[0].starts_with(folder + L"Picolet_") && occupied[0].ends_with(L"_01_001.png") &&
+              occupied[1].ends_with(L"_01_002.png") && occupied[2].ends_with(L"_01_003.png"),
+              "分段文件没有使用统一组号或连续段号");
+        Image prior;
+        Check(prior.Resize(2, 2) == S_OK && SavePngFile(occupied[1].c_str(), prior, false) == S_OK &&
+              MakeSplitPaths(directory.c_str(), cuts, paths) == S_OK && paths.size() == 3,
+              "遇到已存在的中间段时无法规划新名称");
+        collision = paths.front().starts_with(occupied.front().substr(0, occupied.front().size() - 11));
+    }
+    Check(collision && paths[0].ends_with(L"_02_001.png") && paths[1].ends_with(L"_02_002.png") &&
+          paths[2].ends_with(L"_02_003.png") && std::ranges::is_sorted(paths), "重名时没有整组换号或顺序错误");
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        RECT source{};
+        Image part;
+        Check(SplitRange({2, 6}, cuts, i, 0, source) == S_OK && CopyImageRect(original, source, part) == S_OK &&
+              SavePngFile(paths[i].c_str(), part, false) == S_OK &&
+              std::ranges::equal(ReadPng(paths[i]), original.pixels().subspan(i * 4, 4)),
+              "按分段路径保存后 PNG 顺序或像素错误");
+    }
+    const auto saved = paths;
+    Check(!fs::exists(occupied[0]) && !fs::exists(occupied[2]) &&
+          std::ranges::all_of(ReadPng(occupied[1]), [](auto p) { return p == 0xff000000u; }) &&
+          MakeSplitPaths(nullptr, cuts, paths) == E_INVALIDARG &&
+          MakeSplitPaths(occupied[1].c_str(), cuts, paths) == HRESULT_FROM_WIN32(ERROR_DIRECTORY) &&
+          MakeSplitPaths(directory.c_str(), std::array{2, 1}, paths) == E_INVALIDARG && paths == saved,
+          "生成文件名占用了空闲文件、改写了同名图或失败时破坏原计划");
+}
+
 void TestSaveAndCopy() {
     Image image;
     Check(image.Resize(8, 4) == S_OK, "创建保存并复制测试图失败");
@@ -1478,6 +1615,9 @@ int main() {
         TestShapeAnnotations();
         TestShortcuts();
         TestPng();
+        TestSplit();
+        TestSplitPreview();
+        TestSplitPaths();
         TestSaveAndCopy();
         TestGif();
         TestGifMasks();

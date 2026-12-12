@@ -5,6 +5,19 @@
 #define IDD_SELECTION_SIZE      103
 #define IDD_STARTUP_PATHS       104
 #define IDD_PRIVACY             105
+#define IDD_SPLIT               106
+
+// 长图分段导出对话框使用原始物理行号，参数只影响本次导出。
+#define IDC_SPLIT_HEIGHT       1050
+#define IDC_SPLIT_OVERLAP      1051
+#define IDC_SPLIT_AVOID        1052
+#define IDC_SPLIT_PREVIEW      1053
+#define IDC_SPLIT_RESET        1054
+#define IDC_SPLIT_DETAIL       1055
+#define IDC_SPLIT_STATUS       1056
+#define IDC_SPLIT_PREVIOUS     1057
+#define IDC_SPLIT_NEXT         1058
+#define IDC_SPLIT_ROW          1059
 
 // 隐私管理只读展示会话历史和临时文件统计，任何操作均交还主窗口处理。
 #define IDC_HISTORY_TOGGLE     1040
