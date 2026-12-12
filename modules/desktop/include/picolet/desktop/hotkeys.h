@@ -38,6 +38,11 @@ ShortcutBindings DefaultShortcuts() noexcept;
 bool IsMainKey(UINT key) noexcept;
 UINT CurrentModifiers() noexcept;
 
+// 识别可能打断其他程序输入的全局截图单键，仅用于向用户提示风险，不改变绑定合法性。
+// 无修饰的字母、数字、空格、回车等会触发提示。清空项、功能键、Print Screen 和组合键不提示。
+// 局部快捷键只在截图界面生效，不应套用这个规则。保留键及占用冲突仍需独立验证。
+bool IsRiskyCaptureKey(Hotkey binding) noexcept;
+
 // 由操作系统取得本地键盘布局的主键名称。没有绑定时显示「未设置」，输出总是以零结尾。
 void FormatHotkey(Hotkey hotkey, wchar_t (&label)[96]) noexcept;
 
@@ -55,8 +60,10 @@ ShortcutBindings DecodeBindings(std::span<const WORD> words, std::optional<DWORD
 // 只有 Capture 通过 Windows 注册为系统热键。窗口和所有方法必须属于同一消息线程。
 class Hotkeys {
 public:
-    // 从 HKCU 读取设置并尝试注册。即使系统拒绝注册，bindings() 仍返回用户保存的配置。
-    void Start(HWND owner) noexcept;
+    // 先释放旧窗口的注册，再从 HKCU 读取设置并向系统注册到 owner。返回实际注册结果，
+    // 被占用或注册失败时 enabled() 为 false，bindings() 仍保留用户配置，便于提示或重试。
+    // 用户主动清空时不注册，返回成功且 enabled() 为 false，调用方不应误报为按键冲突。
+    ShortcutResult Start(HWND owner) noexcept;
     void Stop() noexcept;
 
     // 设置和截图期间释放全局键，让窗口中的输入控件及局部快捷键正常接收键盘消息。

@@ -5,6 +5,20 @@
 
 namespace picolet {
 
+// 指南只返回用户意图，由应用在对话框完全关闭后开始截图或打开设置，避免把指南截入成品。
+// 用户选择“稍后”、按 Esc、关闭窗口或系统无法创建对话框时均返回 Dismiss。
+enum class GuideAction { Dismiss, Capture, Settings };
+
+// 仅在首次手动启动且当前用户尚未看过指南时返回 true。登录自启动直接跳过，
+// 不读取或修改已看标记。此查询不会消费首次机会，可在托盘初始化成功后再显示指南。
+bool ShouldShowGuide(bool autostart) noexcept;
+
+// 在 UI 线程展示当前截图键、框选和复制方式。keys 与 result 分别是用户配置和本次全局键注册结果，
+// 借此区分主动清空、被占用和注册失败。对话框不修改绑定或注册状态。
+// first 仅在首次启动引导时传 true，且仅在对话框成功显示并关闭后记录已看。
+// 后续因热键异常单独打开时传 false，避免意外跳过用户下一次手动启动时的引导。
+GuideAction ShowCaptureGuide(HWND owner, const ShortcutBindings& keys, ShortcutResult result, bool first) noexcept;
+
 // 打开通用及快捷键设置对话框。调用前暂停全局键，返回后由调用方恢复注册。
 // 只有点击保存才写入；快捷键提交失败时恢复原启动项，恢复失败会显示实际状态并保持对话框。
 // 取消会丢弃未保存草稿。registration 及其借用根键必须活到模态对话框返回；测试可传隔离注册表。

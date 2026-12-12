@@ -343,6 +343,7 @@ void TestTrayRetry() {
 std::function<void(HWND)> dialogAction;
 std::exception_ptr dialogFailure;
 bool dialogVisited = false;
+bool declinedCaptureKey = false;
 
 void CALLBACK DialogTimer(HWND dialog, UINT, UINT_PTR id, DWORD) {
     KillTimer(dialog, id);
@@ -358,7 +359,17 @@ void CALLBACK DialogTimer(HWND dialog, UINT, UINT_PTR id, DWORD) {
 LRESULT CALLBACK DialogHook(int code, WPARAM wp, LPARAM lp) {
     if (code == HCBT_ACTIVATE) {
         const HWND dialog = reinterpret_cast<HWND>(wp);
-        if (GetDlgItem(dialog, IDC_STARTUP_ENABLE)) {
+        if (GetDlgItem(dialog, IDNO)) {
+            wchar_t title[64]{};
+            GetWindowTextW(dialog, title, static_cast<int>(std::size(title)));
+            if (std::wstring_view(title) == L"确认全局截图单键") {
+                // 只拒绝本线程创建的确认框，测试过程中绝不实际注册普通字母为全局键。
+                SetWindowPos(dialog, nullptr, -20000, -20000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                declinedCaptureKey = PostMessageW(dialog, WM_COMMAND, IDNO, 0) != FALSE;
+                return 1;
+            }
+        }
+        if (!dialogVisited && GetDlgItem(dialog, IDC_STARTUP_ENABLE)) {
             // 测试通过控件消息验证真实模态对话框；显示前移出桌面，不占用用户鼠标或键盘。
             SetWindowPos(dialog, nullptr, -20000, -20000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             SetTimer(dialog, 7, 1, DialogTimer);
@@ -373,6 +384,7 @@ INT_PTR RunDialog(HWND owner, Hotkeys& hotkeys, std::function<void(HWND)> action
     dialogAction = std::move(action);
     dialogFailure = nullptr;
     dialogVisited = false;
+    declinedCaptureKey = false;
     const HHOOK hook = SetWindowsHookExW(WH_CBT, DialogHook, nullptr, GetCurrentThreadId());
     Check(hook != nullptr, "无法安装测试线程的对话框观察器");
     const INT_PTR result = ShowSettingsDialog(GetModuleHandleW(nullptr), owner, hotkeys, registration);
@@ -395,6 +407,51 @@ void SeedBindings(const ShortcutBindings& bindings) {
                         static_cast<DWORD>(sizeof(words))) == ERROR_SUCCESS, "无法写入隔离快捷键");
 }
 
+void TestHotkeyRegistration() {
+    for (const UINT key : std::array<UINT, 8>{'A', '5', VK_SPACE, VK_RETURN, VK_BACK, VK_TAB, VK_NUMPAD1, VK_OEM_COMMA})
+        Check(IsRiskyCaptureKey({0, key}), "未提醒容易打断输入的全局单键");
+    for (const Hotkey binding : {Hotkey{}, Hotkey{0, VK_F1}, Hotkey{0, VK_F24}, Hotkey{0, VK_SNAPSHOT},
+                                 Hotkey{MOD_CONTROL, 'A'}, Hotkey{MOD_SHIFT, VK_SPACE}, Hotkey{0, VK_SHIFT}})
+        Check(!IsRiskyCaptureKey(binding), "对清空项、功能键或组合键发出误报");
+
+    const HWND owner = TestWindow();
+    Check(owner != nullptr, "无法创建全局键注册测试窗口");
+    auto bindings = DefaultShortcuts();
+    bindings[0] = {};
+    SeedBindings(bindings);
+    Hotkeys hotkeys;
+    Check(hotkeys.Start(owner).error == ShortcutError::None && !hotkeys.enabled() && hotkeys.bindings() == bindings,
+          "主动清空截图键被误报为注册失败");
+    // 旧版允许全局单键，读取时应保留原值；传空窗口以触发注册错误，避免真正在桌面抢占字母。
+    bindings[0] = {0, 'A'};
+    SeedBindings(bindings);
+    Check(hotkeys.Start(nullptr).error == ShortcutError::Registration && !hotkeys.enabled() &&
+          hotkeys.bindings() == bindings, "启动时未返回注册错误，或错误重置了原单键配置");
+
+    // 仅在测试窗口间使用罕见组合键，模拟另一个程序先占用以及暂停期间被抢占的两种情况。
+    const HWND other = TestWindow();
+    Check(other != nullptr, "无法创建快捷键占用窗口");
+    constexpr UINT mods = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
+    UINT key = VK_F24;
+    while (key > VK_F12 && !RegisterHotKey(other, 37, mods | MOD_NOREPEAT, key)) --key;
+    Check(key > VK_F12, "无法预留隔离测试组合键");
+    bindings[0] = {mods, key};
+    SeedBindings(bindings);
+    Check(hotkeys.Start(owner).error == ShortcutError::Occupied && !hotkeys.enabled() &&
+          hotkeys.bindings() == bindings, "启动时没有报告全局键被占用");
+    Check(UnregisterHotKey(other, 37) && hotkeys.Start(owner).error == ShortcutError::None && hotkeys.enabled(),
+          "释放冲突后无法重新注册全局键");
+    hotkeys.Pause();
+    Check(RegisterHotKey(other, 37, mods | MOD_NOREPEAT, key) &&
+          hotkeys.Resume().error == ShortcutError::Occupied && !hotkeys.enabled(),
+          "暂停期间全局键被占用，恢复时未报告冲突");
+    Check(UnregisterHotKey(other, 37) && hotkeys.Resume().error == ShortcutError::None && hotkeys.enabled(),
+          "冲突解除后无法恢复全局键");
+    hotkeys.Stop();
+    DestroyWindow(other);
+    DestroyWindow(owner);
+}
+
 void TestDialogs(HKEY root) {
     auto initial = DefaultShortcuts();
     initial[0] = {};  // 不注册或暂停用户系统里的任何全局按键。
@@ -405,6 +462,24 @@ void TestDialogs(HKEY root) {
     hotkeys.Start(owner);
     const StartupRegistration registration;
     auto result = RunDialog(owner, hotkeys, [&](HWND dialog) {
+        Click(dialog, IDC_SHORTCUT_FIRST);
+        const HWND button = GetDlgItem(dialog, IDC_SHORTCUT_FIRST);
+        // 显式释放测试录制器缓存的修饰键状态，不向系统和其他程序发送按键。
+        for (const WPARAM key : {VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN})
+            SendMessageW(button, WM_KEYUP, key, 0);
+        SendMessageW(button, WM_KEYDOWN, 'A', 0);
+        SendMessageW(button, WM_KEYUP, 'A', 0);
+        wchar_t status[128]{};
+        GetDlgItemTextW(dialog, IDC_SHORTCUT_STATUS, status, static_cast<int>(std::size(status)));
+        Check(std::wstring_view(status).find(L"其他程序") != std::wstring_view::npos, "录制全局字母后没有即时提醒");
+        Click(dialog, IDC_STARTUP_ENABLE);
+        Click(dialog, IDOK);
+        Check(declinedCaptureKey && IsWindow(dialog) && !ReadValue(registration).present &&
+              hotkeys.bindings() == initial && !hotkeys.enabled(), "拒绝高风险全局键时保存了设置或关闭了对话框");
+        Click(dialog, IDCANCEL);
+    });
+    Check(result == IDCANCEL && !ReadValue(registration).present, "拒绝全局单键后未正常取消");
+    result = RunDialog(owner, hotkeys, [&](HWND dialog) {
         Check(IsDlgButtonChecked(dialog, IDC_STARTUP_ENABLE) == BST_UNCHECKED, "首次打开没有默认关闭");
         Check(IsDlgButtonChecked(dialog, IDC_PIN_RIGHT_CLOSE) == BST_UNCHECKED, "贴图右键默认没有显示菜单");
         Click(dialog, IDC_PIN_RIGHT_CLOSE);
@@ -572,6 +647,7 @@ int RunStartupVerification(int argc, wchar_t** argv) {
             TestPermissionFailures(sandbox.root());
             TestPinPreference(sandbox.root());
             TestTrayRetry();
+            TestHotkeyRegistration();
             TestDialogs(sandbox.root());
             TestInstanceHandoff();
             if (argc == 2) TestDuplicateProcess(argv[1]);

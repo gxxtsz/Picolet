@@ -35,11 +35,12 @@ constexpr wchar_t kInstanceName[] = L"Local\\Picolet.Screenshot.Instance";
 constexpr wchar_t kElevatedRestartArgument[] = L"--elevated-restart";
 constexpr UINT kTrayIcon = 1;
 constexpr UINT kTrayMessage = WM_APP + 1;
+constexpr UINT kGuideRequest = WM_APP + 17;
 constexpr UINT kCaptureRequest = WM_APP + 4;
 constexpr UINT_PTR kGifRecordingTimer = 0x5047;
 constexpr UINT_PTR kInterruptedTimer = 0x5048;
 constexpr UINT kInterruptedLifetime = 5 * 60 * 1000;
-enum TrayCommand : UINT { TrayCapture = 2001, TraySettings, TrayExit, TrayRestartElevated, TrayRestore, TrayDiscard };
+enum TrayCommand : UINT { TrayCapture = 2001, TraySettings, TrayExit, TrayRestartElevated, TrayRestore, TrayDiscard, TrayGuide };
 enum class Operation { Idle, PendingCapture, Selecting, Scrolling, RecordingGif, EditingLong, EditingSettings, Output, Restarting, Exiting };
 
 // 遮罩保存指向冻结帧的指针，原生窗口又保存指向遮罩的指针。挂起和恢复仅转移所有权，
@@ -117,6 +118,11 @@ private:
     void HandleTrayMessage(WPARAM wparam, LPARAM lparam) noexcept;
     void ShowTrayMenu(POINT anchor) noexcept;
     void ShowSettings() noexcept;
+    // 托盘就绪后显示引导。开机启动不弹前台窗口，手动打开引导不会重复写首次标记。
+    void Guide(bool first) noexcept;
+    // 每次从暂停恢复都检查系统是否接受了全局热键。相同错误只通知一次，恢复成功后重置。
+    void ResumeHotkeys() noexcept;
+    void AlertHotkey() noexcept;
     // 由用户从托盘触发。系统确认并启动新进程后退出当前实例，取消或失败时恢复托盘操作和快捷键。
     void RestartElevated() noexcept;
 
@@ -154,6 +160,8 @@ private:
     bool autostart_ = false;
     bool elevated_ = false;
     bool hotkeysStarted_ = false;
+    ShortcutResult hotkeyState_{};
+    bool hotkeyNotification_ = false;
     TrayStartupRetry trayRetry_;
     bool menuOpen_ = false;
     Operation operation_ = Operation::Idle;
@@ -251,6 +259,9 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
     case WM_HOTKEY:
         if (hotkeys_.Match(wparam, lparam)) RequestCapture();
         return 0;
+    case kGuideRequest:
+        Guide(wparam != 0);
+        return 0;
     case kCaptureRequest:
         if (operation_ == Operation::PendingCapture) StartCapture();
         return 0;
@@ -321,12 +332,20 @@ bool App::AddTrayIcon() noexcept {
         data.uVersion = NOTIFYICON_VERSION_4;
         trayVersion4_ = Shell_NotifyIconW(NIM_SETVERSION, &data) != FALSE;
         // 重试成功及 Explorer 重建均走此处，但快捷键配置只加载一次。
-        if (!hotkeysStarted_) { hotkeys_.Start(window_); hotkeysStarted_ = true; }
+        if (!hotkeysStarted_) {
+            hotkeyState_ = hotkeys_.Start(window_);
+            hotkeysStarted_ = true;
+            const bool first = ShouldShowGuide(autostart_);
+            if (!autostart_ && (first || hotkeyState_.error != ShortcutError::None)) {
+                if (!PostMessageW(window_, kGuideRequest, first, 0)) AlertHotkey();
+            } else if (hotkeyState_.error != ShortcutError::None) AlertHotkey();
+        }
     }
     return trayAdded_;
 }
 
 void App::Notify(const wchar_t* message) noexcept {
+    hotkeyNotification_ = false;
     if (!trayAdded_) return;
     auto data = TrayData();
     data.uFlags = NIF_INFO;
@@ -338,6 +357,12 @@ void App::Notify(const wchar_t* message) noexcept {
 
 void App::HandleTrayMessage(WPARAM wparam, LPARAM lparam) noexcept {
     const UINT event = trayVersion4_ ? LOWORD(lparam) : static_cast<UINT>(lparam);
+    if (event == NIN_BALLOONUSERCLICK && hotkeyNotification_ && !sessionLocked_ &&
+        !menuOpen_ && operation_ == Operation::Idle) {
+        hotkeyNotification_ = false;
+        ShowSettings();
+        return;
+    }
     if ((trayVersion4_ && (event == NIN_SELECT || event == NIN_KEYSELECT)) || (!trayVersion4_ && event == WM_LBUTTONUP)) {
         RequestCapture();
         return;
@@ -372,6 +397,7 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
         AppendMenuW(menu.get(), MF_STRING, TrayDiscard, L"丢弃上次编辑…");
     }
     AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu.get(), MF_STRING, TrayGuide, L"截图使用引导…");
     AppendMenuW(menu.get(), MF_STRING, TraySettings, L"设置…");
     if (!elevated_) AppendMenuW(menu.get(), MF_STRING, TrayRestartElevated, L"以管理员身份重新启动…");
     AppendMenuW(menu.get(), MF_STRING, TrayExit, L"退出");
@@ -385,7 +411,7 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
     PostMessageW(window_, WM_NULL, 0, 0);
     menuOpen_ = false;
     if (operation_ == Operation::Exiting) return;
-    if (sessionLocked_) { hotkeys_.Resume(); return; }
+    if (sessionLocked_) { ResumeHotkeys(); return; }
     switch (command) {
     case TrayCapture: RequestCapture(); break;
     case TrayRestore: RestoreCapture(); break;
@@ -395,12 +421,13 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
                                         L"Picolet · 丢弃编辑", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) == IDYES)
             DiscardInterrupted();
         menuOpen_ = false;
-        if (operation_ != Operation::Exiting) hotkeys_.Resume();
+        if (operation_ != Operation::Exiting) ResumeHotkeys();
         break;
+    case TrayGuide: Guide(false); break;
     case TraySettings: ShowSettings(); break;
     case TrayRestartElevated: RestartElevated(); break;
     case TrayExit: DestroyWindow(window_); break;
-    default: hotkeys_.Resume(); break;
+    default: ResumeHotkeys(); break;
     }
 }
 
@@ -430,7 +457,35 @@ void App::RestartElevated() noexcept {
     if (result != HRESULT_FROM_WIN32(ERROR_CANCELLED)) ShowError(window_, L"无法以管理员身份重新启动 Picolet。");
     if (operation_ == Operation::Exiting) return;
     operation_ = Operation::Idle;
-    hotkeys_.Resume();
+    ResumeHotkeys();
+}
+
+void App::AlertHotkey() noexcept {
+    wchar_t key[96]{}, message[256]{};
+    FormatHotkey(hotkeys_.bindings()[ShortcutIndex(Shortcut::Capture)], key);
+    std::swprintf(message, std::size(message), L"截图快捷键 %ls %ls。左键点击托盘图标仍可截图，点击此通知打开设置。",
+                  key, hotkeyState_.error == ShortcutError::Occupied ? L"已被占用" : L"未能注册");
+    Notify(message);
+    hotkeyNotification_ = true;
+}
+
+void App::ResumeHotkeys() noexcept {
+    const auto previous = hotkeyState_.error;
+    hotkeyState_ = hotkeys_.Resume();
+    if (hotkeyState_.error == ShortcutError::None) hotkeyNotification_ = false;
+    else if (previous != hotkeyState_.error) AlertHotkey();
+}
+
+void App::Guide(bool first) noexcept {
+    if (sessionLocked_ || menuOpen_ || operation_ != Operation::Idle) return;
+    operation_ = Operation::EditingSettings;
+    hotkeys_.Pause();
+    const auto choice = ShowCaptureGuide(window_, hotkeys_.bindings(), hotkeyState_, first);
+    if (operation_ == Operation::Exiting) return;
+    operation_ = Operation::Idle;
+    if (!sessionLocked_ && choice == GuideAction::Capture) RequestCapture();
+    else if (!sessionLocked_ && choice == GuideAction::Settings) ShowSettings();
+    else ResumeHotkeys();
 }
 
 void App::ShowSettings() noexcept {
@@ -441,7 +496,7 @@ void App::ShowSettings() noexcept {
     }
     if (operation_ == Operation::Exiting) return;
     operation_ = Operation::Idle;
-    hotkeys_.Resume();
+    ResumeHotkeys();
 }
 
 void App::RequestCapture() noexcept {
@@ -488,7 +543,7 @@ void App::InterruptCapture() noexcept {
     active_->overlay.Suspend();
     interrupted_ = std::move(active_);
     operation_ = Operation::Idle;
-    hotkeys_.Resume();
+    ResumeHotkeys();
     Notify(L"编辑已暂停。5 分钟内可右键点击托盘图标，选择“恢复上次编辑”。");
 }
 
@@ -496,7 +551,7 @@ void App::RestoreCapture() noexcept {
     if (operation_ != Operation::Idle || menuOpen_) return;
     ExpireInterrupted();
     if (!interrupted_ || sessionLocked_) {
-        hotkeys_.Resume();
+        ResumeHotkeys();
         if (!sessionLocked_) Notify(L"上次中断的编辑已失效，请重新截图。");
         return;
     }
@@ -762,7 +817,7 @@ void App::EndCapture(const wchar_t* error) noexcept {
     if (error) ShowError(window_, error);
     if (operation_ == Operation::Exiting) return;
     operation_ = Operation::Idle;
-    hotkeys_.Resume();
+    ResumeHotkeys();
 }
 
 }  // namespace

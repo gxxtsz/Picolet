@@ -7,6 +7,7 @@ add_library(picolet_desktop STATIC
     "src/toolbar.cpp"
     "src/pins.cpp"
     "src/shortcut_dialog.cpp"
+    "src/first_run.cpp"
     "src/hotkeys.cpp"
     "src/startup.cpp"
     "src/export.cpp"

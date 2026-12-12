@@ -162,12 +162,14 @@ private:
         if (recording_ == kShortcutCount) return;
         const RAWINPUTDEVICE device{0x01, 0x06, RIDEV_REMOVE, nullptr};
         RegisterRawInputDevices(&device, 1, sizeof(device));
+        const bool risky = keep && recording_ == ShortcutIndex(Shortcut::Capture) && IsRiskyCaptureKey(candidate_);
         if (keep && candidate_.key) draft_[recording_] = candidate_;
         recording_ = kShortcutCount;
         if (refresh) {
             EnableWindow(GetDlgItem(dialog_, IDOK), TRUE);
             Refresh();
-            Status(keep ? L"已录制。点击保存后生效。" : kHint);
+            Status(risky ? L"这个单键会在其他程序输入时触发截图，建议改用组合键。"
+                         : keep ? L"已录制。点击保存后生效。" : kHint);
         }
     }
 
@@ -220,6 +222,20 @@ private:
 
     void Save() noexcept {
         if (recording_ != kShortcutCount) return;
+        // 仅确认这次新录制的全局单键。旧配置保持有效，修改其他设置不会重复询问。
+        // 在提交任何设置之前确认，选择“否”或对话框失败时保留草稿并返回全局键按钮。
+        constexpr auto capture = ShortcutIndex(Shortcut::Capture);
+        if (draft_[capture] != hotkeys_.bindings()[capture] && IsRiskyCaptureKey(draft_[capture])) {
+            wchar_t key[96]{}, question[256]{};
+            FormatHotkey(draft_[capture], key);
+            std::swprintf(question, std::size(question),
+                          L"在其他程序中按“%ls”也会启动截图，可能影响输入。确定将它设为全局截图键吗？", key);
+            if (MessageBoxW(dialog_, question, L"确认全局截图单键", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+                Status(L"设置尚未保存。可重新录制组合键，或清除全局截图键。");
+                SetFocus(Button(capture));
+                return;
+            }
+        }
         const bool selected = IsDlgButtonChecked(dialog_, IDC_STARTUP_ENABLE) == BST_CHECKED;
         // 没改开关且路径一致时不再访问启动项，避免它的后续读取故障阻碍独立保存快捷键。
         // 保持勾选但路径变化仍视为待保存，支持用户移动程序后显式更新登记位置。

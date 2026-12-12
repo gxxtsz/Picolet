@@ -74,6 +74,11 @@ bool IsMainKey(UINT key) noexcept {
     }
 }
 
+bool IsRiskyCaptureKey(Hotkey binding) noexcept {
+    return !binding.modifiers && IsMainKey(binding.key) && binding.key != VK_SNAPSHOT &&
+           (binding.key < VK_F1 || binding.key > VK_F24);
+}
+
 UINT CurrentModifiers() noexcept {
     return ((GetKeyState(VK_CONTROL) < 0) ? MOD_CONTROL : 0) |
            ((GetKeyState(VK_MENU) < 0) ? MOD_ALT : 0) |
@@ -183,10 +188,11 @@ ShortcutBindings DecodeBindings(std::span<const WORD> words, std::optional<DWORD
     return bindings;
 }
 
-void Hotkeys::Start(HWND owner) noexcept {
+ShortcutResult Hotkeys::Start(HWND owner) noexcept {
+    Pause();
     owner_ = owner;
     bindings_ = LoadBindings();
-    Resume();
+    return Resume();
 }
 
 void Hotkeys::Stop() noexcept {

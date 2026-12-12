@@ -6,6 +6,7 @@
 #include <picolet/desktop/gif_recording.h>
 #include <picolet/desktop/pins.h>
 #include <picolet/desktop/settings.h>
+#include <picolet/desktop/shortcut_dialog.h>
 #include <picolet/win32.h>
 
 #include <commctrl.h>
@@ -71,7 +72,7 @@ DesktopFrame MakeFrame(RECT bounds, std::uint32_t color) {
 
 // 只打印目标窗口的客户区和子控件。让窗口过程自己处理 WM_PRINTCLIENT，
 // 因此测试结果包含实际按钮、字体和预览绘制，且不依赖窗口是否被其他窗口遮挡。
-Image PrintClient(HWND window) {
+Image PrintClient(HWND window, bool systemDialog = false) {
     RECT rect{};
     Image image;
     Check(GetClientRect(window, &rect) && SUCCEEDED(image.Resize(rect.right, rect.bottom)),
@@ -83,9 +84,13 @@ Image PrintClient(HWND window) {
     Check(dc && bitmap && pixels, "无法创建离屏绘制表面");
     const auto previous = SelectObject(dc.get(), bitmap.get());
     Check(previous && previous != HGDI_ERROR, "无法选择离屏位图");
-    SendMessageW(window, WM_PRINT, reinterpret_cast<WPARAM>(dc.get()), PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN);
+    // 系统任务对话框用 DirectUI 绘制，子元素不一定各有 HWND，由系统统一输出客户区。
+    const bool printed = !systemDialog || PrintWindow(window, dc.get(), PW_CLIENTONLY);
+    if (!systemDialog)
+        SendMessageW(window, WM_PRINT, reinterpret_cast<WPARAM>(dc.get()), PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN);
     const BOOL flushed = GdiFlush();
     SelectObject(dc.get(), previous);
+    Check(printed, "无法打印系统对话框");
     Check(flushed != FALSE, "无法同步绘制结果");
     std::transform(static_cast<const std::uint32_t*>(pixels),
                    static_cast<const std::uint32_t*>(pixels) + image.pixels().size(), image.pixels().begin(),
@@ -296,6 +301,66 @@ void TestPinMenu(HINSTANCE instance) {
     Check(!IsWindow(remaining) && SUCCEEDED(WritePinRightClickClose(false)), "兼容模式没有直接关闭贴图");
 }
 
+// 在系统对话框自己的模态循环内检查引导。只向本线程的引导窗口发送按钮消息，
+// 不模拟全局输入，不注册热键，也不执行返回动作对应的实际截图或设置操作。
+struct GuideProbe {
+    static constexpr UINT_PTR timer = 0x4755;
+    int button = 0;
+    bool clicked = false;
+    Image picture;
+    std::exception_ptr failure;
+
+    static LRESULT CALLBACK OwnerProc(HWND owner, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) noexcept {
+        if (msg != WM_TIMER || wp != timer) return DefSubclassProc(owner, msg, wp, lp);
+        auto& self = *reinterpret_cast<GuideProbe*>(data);
+        const HWND dialog = FindWindowW(L"#32770", nullptr);
+        if (!dialog || !IsWindowVisible(dialog) || GetWindowThreadProcessId(dialog, nullptr) != GetCurrentThreadId())
+            return 0;
+        try {
+            // 已经点击过但对话框仍在，说明按钮编号失效。关闭窗口并在退出模态循环后报告。
+            Check(!self.clicked, "截图指南按钮未响应");
+            Check(WindowText(dialog) == L"Picolet · 截图指南", "截图指南标题错误");
+            self.picture = PrintClient(dialog, true);
+            self.clicked = PostMessageW(dialog, TDM_CLICK_BUTTON, self.button, 0) != FALSE;
+            Check(self.clicked, "无法点击截图指南按钮");
+        } catch (...) {
+            self.failure = std::current_exception();
+            PostMessageW(dialog, WM_CLOSE, 0, 0);
+        }
+        return 0;
+    }
+};
+
+// 模拟各类注册结果，覆盖首次手动启动、随后启动和单独的冲突提示。已看标记
+// 通过进程隔离的 HKCU 读取，不访问真实启动项。仅展示提示不能吞掉首次引导。
+void TestCaptureGuide(HWND owner) {
+    auto keys = DefaultShortcuts();
+    const auto open = [&](ShortcutError error, bool first, int button, GuideAction expected, const wchar_t* file) {
+        GuideProbe probe;
+        probe.button = button;
+        Check(SetWindowSubclass(owner, GuideProbe::OwnerProc, 1, reinterpret_cast<DWORD_PTR>(&probe)) != FALSE,
+              "无法监测截图指南");
+        const auto timer = SetTimer(owner, GuideProbe::timer, 100, nullptr);
+        const auto action = timer ? ShowCaptureGuide(owner, keys, {error}, first) : GuideAction::Dismiss;
+        KillTimer(owner, GuideProbe::timer);
+        RemoveWindowSubclass(owner, GuideProbe::OwnerProc, 1);
+        if (probe.failure) std::rethrow_exception(probe.failure);
+        Check(probe.clicked && action == expected, "截图指南未显示或返回了错误的用户动作");
+        SaveEvidence(file, probe.picture);
+    };
+    Check(!ShouldShowGuide(true) && ShouldShowGuide(false), "登录自启动弹出或消耗了首次手动引导");
+    open(ShortcutError::Occupied, false, 1102, GuideAction::Settings, L"08-截图键占用-打开设置.png");
+    Check(ShouldShowGuide(false), "单独的热键冲突提示误写了已看标记");
+    open(ShortcutError::None, true, 1101, GuideAction::Capture, L"08-首次截图指南.png");
+    Check(!ShouldShowGuide(false) && !ShouldShowGuide(true), "已看过的首次引导仍会重复出现");
+    open(ShortcutError::Registration, false, IDCANCEL, GuideAction::Dismiss, L"08-截图键注册失败.png");
+    keys[ShortcutIndex(Shortcut::Capture)] = {};
+    keys[ShortcutIndex(Shortcut::Copy)] = {};
+    open(ShortcutError::None, false, IDCANCEL, GuideAction::Dismiss, L"08-截图与复制键已清空.png");
+    keys[ShortcutIndex(Shortcut::Capture)] = {0, 'A'};
+    open(ShortcutError::None, false, 1102, GuideAction::Settings, L"08-输入单键风险提醒.png");
+}
+
 void RunWindowTests(const fs::path& temporary) {
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
@@ -307,6 +372,7 @@ void RunWindowTests(const fs::path& temporary) {
     Check(bool(owner), "创建测试所有者窗口失败");
     TestGifPreview(instance, owner.get(), temporary);
     TestPinMenu(instance);
+    TestCaptureGuide(owner.get());
 }
 
 // 在新线程创建任何窗口或 COM 对象之前绑定桌面。所有窗口和 COM 资源均在本线程内销毁，
