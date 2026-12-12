@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cwchar>
 #include <vector>
 
 namespace picolet {
@@ -445,9 +446,17 @@ void SelectionOverlay::Command(Shortcut shortcut) noexcept {
     case Shortcut::Undo:
     case Shortcut::Redo: {
         const bool undo = shortcut == Shortcut::Undo;
-        const auto result = undo ? history_.Undo(*frame_) : history_.Redo(*frame_);
-        status_ = FAILED(result) ? (undo ? L"无法撤销，请重试。" : L"无法重做，请重试。") : nullptr;
-        RepaintSelection(selection_, result == S_OK);
+        const RECT previous = selection_;
+        std::swprintf(historyStatus_, std::size(historyStatus_), L"%ls%ls",
+                      undo ? L"已撤销" : L"已重做", undo ? history_.UndoLabel() : history_.RedoLabel());
+        const auto result = undo ? history_.Undo(*frame_, &selection_) : history_.Redo(*frame_, &selection_);
+        status_ = FAILED(result) ? (undo ? L"无法撤销，请重试。" : L"无法重做，请重试。")
+                                 : result == S_OK ? historyStatus_ : nullptr;
+        if (editorMode_ && !EqualRect(&previous, &selection_)) {
+            RefreshCropMode();
+            break;
+        }
+        RepaintSelection(previous, result == S_OK);
         LayoutPanel();
         break;
     }
@@ -929,7 +938,8 @@ void SelectionOverlay::LayoutPanel() noexcept {
     RECT work{};
     if (!GetMonitorInfoW(monitor, &info) || !IntersectRect(&work, &info.rcWork, &frame_->bounds)) work = frame_->bounds;
     dpi_ = ScreenDpi(monitor, window_);
-    const ToolbarView view{tool_, style_, !history_.empty(), history_.can_redo() && !textEdit_, paletteOpen_};
+    toolbar_.HistoryTips(history_.UndoLabel(), history_.RedoLabel());
+    const ToolbarView view{tool_, style_, history_.can_undo(), history_.can_redo() && !textEdit_, paletteOpen_};
     const ToolbarArea area{ToClient(work), dpi_};
     toolbar_.Layout(area, selected ? DimensionScreen() : area, ToClient(selection_), view, status_);
 }

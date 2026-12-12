@@ -150,7 +150,8 @@ void SelectionOverlay::LayoutEditor() noexcept {
             left += width + gap;
         }
     } else {
-        const ToolbarView view{tool_, style_, !history_.empty(), history_.can_redo() && !textEdit_, paletteOpen_, true,
+        toolbar_.HistoryTips(history_.UndoLabel(), history_.RedoLabel());
+        const ToolbarView view{tool_, style_, history_.can_undo(), history_.can_redo() && !textEdit_, paletteOpen_, true,
                                viewport_.image};
         toolbar_.Layout(area, area, {0, 0, 1, 1}, view, status_);
         headerBottom = toolbar_.Bottom();
@@ -196,7 +197,14 @@ void SelectionOverlay::BeginCrop() noexcept {
 void SelectionOverlay::EndCrop(bool apply) noexcept {
     if (!cropping_) return;
     if (drag_ != Drag::None) AbortDrag();
-    if (apply) selection_ = cropPreview_;
+    if (apply) {
+        const bool restore = EqualRect(&cropPreview_, &frame_->bounds);
+        if (FAILED(history_.CommitCrop(selection_, cropPreview_, restore))) {
+            SetWindowTextW(cropSizeLabel_, L"内存不足，请重试");
+            return;
+        }
+        selection_ = cropPreview_;
+    }
     cropping_ = false;
     cropPreview_ = {};
     RefreshCropMode();

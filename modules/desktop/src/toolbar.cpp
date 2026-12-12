@@ -322,6 +322,8 @@ bool CaptureToolbar::Create(HWND parent, HINSTANCE instance, const ShortcutBindi
         auto& label = tooltipText_[i];
         if (*key) std::swprintf(label.data(), label.size(), L"%ls（%ls）", spec.name, key);
         else lstrcpynW(label.data(), spec.name, static_cast<int>(label.size()));
+        if (i == Index(Button::Undo)) undoTip_ = label;
+        if (i == Index(Button::Redo)) redoTip_ = label;
         TOOLINFOW tip{};
         tip.cbSize = sizeof(tip);
         tip.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
@@ -340,6 +342,15 @@ bool CaptureToolbar::Create(HWND parent, HINSTANCE instance, const ShortcutBindi
     }
     // 开始提示与尺寸标签分别使用不同的文本，重选后仍能显示配置中的全屏键。
     return true;
+}
+
+void CaptureToolbar::HistoryTips(const wchar_t* undo, const wchar_t* redo) noexcept {
+    const auto update = [&](Button button, const auto& base, const wchar_t* action) {
+        auto& text = tooltipText_[Index(button)];
+        std::swprintf(text.data(), text.size(), L"%ls%ls%ls", base.data(), *action ? L" · " : L"", action);
+    };
+    update(Button::Undo, undoTip_, undo);
+    update(Button::Redo, redoTip_, redo);
 }
 
 void CaptureToolbar::Close() noexcept {

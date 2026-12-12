@@ -3,13 +3,16 @@
 #include <picolet/desktop/paint_buffer.h>
 #include <picolet/desktop/overlay.h>
 #include <picolet/desktop/long_capture.h>
+#include <picolet/capture/png_export.h>
 
 #include <objbase.h>
 #include <gdiplus.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 using namespace picolet;
 namespace {
@@ -47,6 +50,27 @@ public:
         GdiFlush();
     }
     std::uint32_t Pixel(int x, int y) const { return pixels_[static_cast<std::size_t>(y) * width_ + x] & 0xffffff; }
+    // 仅在显式指定验收目录时导出模拟画面。调用方先通过生产绘制入口画好客户区，
+    // 这里只补绘子控件，不从实际桌面取像素。GDI 不保证 Alpha 的值，输出统一补为不透明。
+    void SaveEvidence(HWND window, const wchar_t* name) const {
+        const DWORD length = GetEnvironmentVariableW(L"PICOLET_QA_DIR", nullptr, 0);
+        if (!length) return;
+        std::wstring directory(length, L'\0');
+        const DWORD read = GetEnvironmentVariableW(L"PICOLET_QA_DIR", directory.data(), length);
+        Check(read && read < length, "读取绘制验收目录失败");
+        directory.resize(read);
+        std::filesystem::create_directories(directory);
+        const auto path = std::filesystem::path(directory) / name;
+        SendMessageW(window, WM_PRINT, reinterpret_cast<WPARAM>(dc()), PRF_CHILDREN);
+        Image image;
+        Check(GdiFlush() && image.Resize(width_, height_) == S_OK, "无法生成长图编辑验收画面");
+        std::transform(pixels_, pixels_ + image.pixels().size(), image.pixels().begin(),
+                       [](std::uint32_t pixel) { return pixel | 0xff000000u; });
+        Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "无法初始化验收图片编码环境");
+        const auto result = SavePngFile(path.c_str(), image, true);
+        CoUninitialize();
+        Check(result == S_OK, "写入长图编辑验收图片失败");
+    }
     void Equals(const Surface& other, const char* message) const {
         GdiFlush();
         Check(width_ == other.width_ && height_ == other.height_, "测试尺寸不一致");
@@ -305,6 +329,9 @@ struct PaintTestAccess {
             SendMessageW(editor.window_, WM_COMMAND, MAKEWPARAM(0, BN_CLICKED), reinterpret_cast<LPARAM>(button));
         };
         const auto checkRender = [&](const RECT& bounds) {
+            const auto source = editor.viewport_.SourceBounds();
+            Check(EqualRect(&editor.selection_, &bounds) && EqualRect(&source, &bounds),
+                  "输出范围与长图画布显示范围不一致");
             Image output;
             Check(editor.Render(output) == S_OK && output.width() == width && output.height() == bounds.bottom - bounds.top,
                   "裁后输出尺寸错误");
@@ -368,12 +395,57 @@ struct PaintTestAccess {
               "裁后画布的标注或末行偏移错误");
         Check(editor.overviewImage_.pixels().front() == frame.image.pixels()[static_cast<std::size_t>(top) * width],
               "裁后缩略图没有从保留区首行采样");
+        screen.SaveEvidence(editor.window_, L"02-应用裁剪.png");
+
+        // 首次撤销只能还原范围。跨裁剪线的实心遮挡必须完整保留，连同裁掉的部分一起恢复。
+        Check(!lstrcmpW(editor.history_.UndoLabel(), L"裁剪"), "撤销提示未指向最后一次裁剪");
         editor.Command(Shortcut::Undo);
-        Image undone;
-        Check(editor.Render(undone) == S_OK && undone.height() == bottom - top &&
-              undone.pixels()[30] == frame.image.pixels()[static_cast<std::size_t>(top) * width + 30],
-              "撤销标注时改写了裁剪范围或未恢复原像素");
+        checkRender(frame.bounds);
+        Check(!lstrcmpW(editor.history_.RedoLabel(), L"裁剪"), "重做提示未指向上次撤去的裁剪");
+        editor.CenterDocumentRow(top);
+        editor.PaintEditor(screen.dc());
+        const auto restored = editor.viewport_.ToClient({30, top - 5, 31, top - 4});
+        Check(GdiFlush() && screen.Pixel(restored.left, restored.top) == 0xf0f0f0u, "撤销裁剪后露出了原先遮挡的内容");
+        screen.SaveEvidence(editor.window_, L"02-撤销裁剪保留遮挡.png");
+        // 再撤销一次才应撤去第一笔标注。重做两次时，先恢复遮挡，再缩短输出范围。
+        editor.Command(Shortcut::Undo);
+        Check(editor.history_.empty() && !editor.history_.can_undo() && EqualRect(&editor.selection_, &frame.bounds),
+              "第二次撤销未回到未标注的原图");
         editor.Command(Shortcut::Redo);
+        checkRender(frame.bounds);
+        editor.Command(Shortcut::Redo);
+        checkRender(range);
+        editor.PaintEditor(screen.dc());
+        screen.SaveEvidence(editor.window_, L"02-重做裁剪.png");
+
+        // 在裁后画布上实际提交第二笔，按“标注、裁剪、标注”顺序往返，验证时间线不会
+        // 跳过中间的范围改变。取消预览或应用相同范围均不能吞掉尚可重做的第二笔。
+        editor.tool_ = EditTool::Rectangle;
+        editor.BeginDrag({100, top + 60});
+        editor.draft_.filled = true;
+        editor.draft_.color = RGB(235, 235, 235);
+        editor.EndDrag({140, top + 80});
+        const auto checkSecondMark = [&] {
+            Image output;
+            Check(editor.Render(output) == S_OK && output.width() == width && output.height() == bottom - top &&
+                  output.pixels()[30] == 0xfff0f0f0u && output.pixels()[70 * width + 120] == 0xffebebebu,
+                  "第二笔标注、第一笔遮挡或裁后位置发生变化");
+        };
+        checkSecondMark();
+        editor.Command(Shortcut::Undo);
+        checkRender(range);
+        editor.Command(Shortcut::Undo);
+        checkRender(frame.bounds);
+        editor.Command(Shortcut::Redo);
+        checkRender(range);
+        press(editor.cropButton_);
+        editor.SetCropPreview(adjusted);
+        editor.Command(Shortcut::Cancel);
+        press(editor.cropButton_);
+        press(editor.applyCropButton_);
+        editor.Command(Shortcut::Redo);
+        checkSecondMark();
+        editor.Command(Shortcut::Undo);
         checkRender(range);
 
         editor.viewport_.ZoomAt(1.25, {display.left, display.top});
@@ -402,6 +474,7 @@ struct PaintTestAccess {
         editor.FinishCropDrag(true);
         press(editor.applyCropButton_);
         checkRender({0, top, width, top + 1});
+        Check(!editor.history_.can_redo(), "新的裁剪没有截断旧的标注重做分支");
         press(editor.cropButton_);
         const LONG resizeY = grab(true, true);
         editor.UpdateCropDrag(resizeY - 5);
@@ -412,6 +485,17 @@ struct PaintTestAccess {
         press(editor.resetCropButton_);
         press(editor.applyCropButton_);
         checkRender(frame.bounds);
+        // “恢复整图”是一次独立的范围操作，撤销后精确回到单行，继续撤销才回到前次裁剪。
+        Check(!lstrcmpW(editor.history_.UndoLabel(), L"恢复整图"), "恢复整图未生成独立的撤销动作");
+        editor.Command(Shortcut::Undo);
+        checkRender({0, top, width, top + 1});
+        editor.Command(Shortcut::Undo);
+        checkRender(range);
+        editor.Command(Shortcut::Redo);
+        checkRender({0, top, width, top + 1});
+        editor.Command(Shortcut::Redo);
+        checkRender(frame.bounds);
+        Check(!editor.history_.can_redo(), "恢复整图后仍残留额外重做步骤");
         editor.Close();
     }
 

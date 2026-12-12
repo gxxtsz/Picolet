@@ -51,21 +51,34 @@ struct Annotation {
 // 马赛克通常使用像素预览，无法生成预览时可用本函数画出虚线边界。
 void DrawAnnotationDraft(HDC dc, const Annotation& mark, POINT origin) noexcept;
 
-// 保存当前会话的标注顺序和合成像素。冻结帧始终由调用方持有；所有方法在同一 UI 线程调用。
+// 按实际操作顺序保存当前会话的标注和已应用的裁剪。冻结帧由调用方持有，所有方法在同一 UI 线程调用。
 class AnnotationHistory {
 public:
     // 提交一笔并重建合成图。成功后才丢弃可重做的标注，失败时保留原游标和图像。
     HRESULT Commit(const DesktopFrame& frame, Annotation&& mark) noexcept;
 
-    // 沿标注顺序后退或前进一笔。没有可操作的标注时返回 S_FALSE，合成失败时保留当前画面。
-    HRESULT Undo(const DesktopFrame& frame) noexcept;
-    HRESULT Redo(const DesktopFrame& frame) noexcept;
+    // 仅在应用裁剪时记录原图坐标中的前后范围，不记录预览拖动，也不复制截图。
+    // 调用方保证两个范围均在原图内。restore 表示应用“恢复整图”。空范围返回 E_INVALIDARG，
+    // 范围不变返回 S_FALSE，均保留重做分支。返回 S_OK 后调用方再更新界面选区。
+    HRESULT CommitCrop(RECT before, RECT after, bool restore = false) noexcept;
 
-    // 清除已应用和已撤销的标注，释放合成图。用于重新框选和结束会话。
+    // 每次只撤销或重做一个动作。标注操作不改选区；裁剪操作只写回范围，不重新合成标注。
+    // 含裁剪的编辑器须传入当前选区，遇到裁剪而未传指针时返回 E_POINTER，不跳过该步。
+    // 已到历史边界时返回 S_FALSE，合成失败时保留当前历史、选区和图像。
+    HRESULT Undo(const DesktopFrame& frame, RECT* selection = nullptr) noexcept;
+    HRESULT Redo(const DesktopFrame& frame, RECT* selection = nullptr) noexcept;
+
+    // 清除全部操作（含重做分支），释放合成图。用于重新框选和结束会话。
     void Clear() noexcept;
 
+    // empty 只判断当前是否没有已应用的标注。即使底图没有标注，仍可能有可撤销的裁剪。
     bool empty() const noexcept { return applied_ == 0; }
-    bool can_redo() const noexcept { return applied_ < marks_.size(); }
+    bool can_undo() const noexcept { return cursor_ != 0; }
+    bool can_redo() const noexcept { return cursor_ < steps_.size(); }
+
+    // 返回下一步对应的中文动作名称，不带“撤销”或“重做”前缀。无对应动作时返回空字符串。
+    const wchar_t* UndoLabel() const noexcept;
+    const wchar_t* RedoLabel() const noexcept;
 
     // 已合成的局部画面；遮罩可按桌面坐标叠绘到原图上，缩放或移动选区时不重新合成。
     const DesktopFrame& patch() const noexcept { return patch_; }
@@ -84,13 +97,23 @@ public:
     // 只有返回 S_OK 时才替换 result。无交集时返回 S_FALSE，调用不会修改标注历史。
     HRESULT RenderMosaicDraft(const DesktopFrame& frame, const RECT& area, Image& result) const noexcept;
 
-    // 将完整历史（含重做分支）映射到长图。sourceRect 是首帧的桌面物理矩形，placement 描述
+    // 将普通截图的标注历史（含重做分支及原动作名称）映射到长图。长图有独立的裁剪范围。
+    // sourceRect 是首帧的桌面物理矩形，placement 描述
     // 固定头、正文和固定尾的位置。逐笔保存像素差异，保证跨段文字和马赛克的原始效果。
     // target 使用图片局部坐标，必须从 (0,0) 开始；所有转换成功后才替换 result，源历史不变。
     HRESULT MapToLongImage(const DesktopFrame& source, const RECT& sourceRect, const SeedPlacement& placement,
                            const DesktopFrame& target, AnnotationHistory& result) const noexcept;
 
 private:
+    // 标注仍按绘制顺序只保存一份。cursor_ 统计已应用的全部动作，applied_ 只统计其中的标注。
+    struct Step {
+        const wchar_t* label;
+        bool crop = false;
+        RECT before{}, after{};
+    };
+    std::vector<Step> steps_;
+    std::size_t cursor_ = 0;
+
     // 按前 count 笔合成。追加新标注时，把候选笔画叠在此前缀上，重做分支留待提交后清理。
     HRESULT Rebuild(const DesktopFrame& frame, std::size_t count, const Annotation* pending = nullptr) noexcept;
 

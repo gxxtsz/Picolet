@@ -187,6 +187,7 @@ private:
     EditTool shape_ = EditTool::Rectangle;
     Drag drag_ = Drag::None;
     ToolbarStyle style_;
+    wchar_t historyStatus_[80]{};  // 供状态标签持有，直到下一次编辑或布局。
     const wchar_t* status_ = nullptr;
     bool activated_ = false;
     bool invalidated_ = false;

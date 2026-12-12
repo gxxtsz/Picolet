@@ -215,13 +215,41 @@ void TestAnnotations() {
     Check(SUCCEEDED(history.Render(frame, {-4, -2, 2, 2}, composed)) && composed.pixels()[0] == average,
           "改变选区后重算了马赛克块或移动了标注");
 
+    // 先打码后裁剪。第一次撤销只能恢复范围，不能让原来的敏感像素重新出现。
+    const RECT cropped{-4, -2, 2, 2};
+    RECT selection = cropped;
+    const auto* patch = history.patch().image.pixels().data();
+    Check(history.CommitCrop(frame.bounds, cropped) == S_OK && lstrcmpW(history.UndoLabel(), L"裁剪") == 0 &&
+          history.Undo(frame) == E_POINTER && history.Undo(frame, &selection) == S_OK &&
+          EqualRect(&selection, &frame.bounds) && lstrcmpW(history.UndoLabel(), L"马赛克") == 0 &&
+          lstrcmpW(history.RedoLabel(), L"裁剪") == 0 && history.patch().image.pixels().data() == patch &&
+          history.Render(frame, selection, composed) == S_OK && composed.pixels()[0] == average,
+          "撤销裁剪未恢复完整范围或误撤了马赛克");
+    Check(history.CommitCrop(selection, selection) == S_FALSE && history.CommitCrop(selection, {}) == E_INVALIDARG &&
+          history.Redo(frame) == E_POINTER && history.Redo(frame, &selection) == S_OK &&
+          EqualRect(&selection, &cropped) && history.Render(frame, selection, composed) == S_OK &&
+          composed.width() == 6 && composed.height() == 4 && composed.pixels()[0] == average,
+          "无变化或非法裁剪破坏了重做，或重做裁剪改变了遮挡");
+    Check(history.Undo(frame, &selection) == S_OK && EqualRect(&selection, &frame.bounds),
+          "无法再次撤销裁剪");
+
     Check(history.Undo(frame) == S_OK && SUCCEEDED(history.Render(frame, frame.bounds, composed)) &&
           std::ranges::equal(composed.pixels(), annotated.pixels()), "撤销马赛克没有恢复上一笔");
     Check(history.Redo(frame) == S_OK && SUCCEEDED(history.Render(frame, frame.bounds, composed)) &&
-          composed.pixels()[6 * 24 + 4] == average && !history.can_redo(), "重做马赛克没有按原顺序合成");
+          composed.pixels()[6 * 24 + 4] == average && lstrcmpW(history.RedoLabel(), L"裁剪") == 0,
+          "重做马赛克没有按原顺序合成或丢失了后续裁剪");
     Check(history.Undo(frame) == S_OK, "重做后无法再次撤销");
     Check(history.Undo(frame) == S_OK && history.empty() && SUCCEEDED(history.Render(frame, frame.bounds, composed)) &&
           std::ranges::equal(composed.pixels(), frame.image.pixels()), "撤销所有标注没有恢复原图");
+    Check(!history.can_undo() && !*history.UndoLabel() && history.can_redo() &&
+          history.CommitCrop(frame.bounds, cropped) == S_OK && history.empty() && history.can_undo() &&
+          !history.can_redo() && !*history.RedoLabel(), "仅裁剪时错误判断标注状态或未清除原重做分支");
+    Check(history.CommitCrop(cropped, frame.bounds, true) == S_OK && lstrcmpW(history.UndoLabel(), L"恢复整图") == 0 &&
+          history.Undo(frame, &selection) == S_OK && EqualRect(&selection, &cropped) &&
+          history.Undo(frame, &selection) == S_OK && EqualRect(&selection, &frame.bounds) && !history.can_undo(),
+          "恢复整图未作为独立步骤撤销");
+    history.Clear();
+    Check(!history.can_undo() && !history.can_redo(), "清空后仍保留裁剪记录");
 }
 
 void TestMosaicDraft() {

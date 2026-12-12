@@ -60,6 +60,9 @@ public:
     // 创建隐藏控件和提示窗。快捷键显示文本会复制到本对象，不依赖调用方的存储期。
     bool Create(HWND parent, HINSTANCE instance, const ShortcutBindings& shortcuts) noexcept;
     void Close() noexcept;
+    // 在布局前更新两枚历史按钮的操作说明，保留用户配置的快捷键。
+    // 传入空串表示没有可用动作。函数立即复制文字，不保留传入指针。
+    void HistoryTips(const wchar_t* undo, const wchar_t* redo) noexcept;
 
     // work 是主栏所在显示器的工作区，labelScreen 是选区左上角所在显示器的范围。
     // 空选区时显示全屏、取消和开始提示。status 是可选的即时提示，本方法会复制文本。
@@ -101,6 +104,7 @@ private:
     bool OverlapsBars(const RECT& rect) const noexcept;
 
     HWND parent_ = nullptr;
+    std::array<wchar_t, 128> undoTip_{}, redoTip_{};
     HWND tooltip_ = nullptr;
     HWND hovered_ = nullptr;
     std::array<HWND, kCount> controls_{};

@@ -30,6 +30,32 @@ bool SolidShape(const Annotation& mark) noexcept {
     return mark.filled && (mark.tool == EditTool::Rectangle || mark.tool == EditTool::Ellipse);
 }
 
+const wchar_t* MarkLabel(EditTool tool) noexcept {
+    switch (tool) {
+    case EditTool::Rectangle: return L"矩形";
+    case EditTool::Ellipse: return L"椭圆";
+    case EditTool::Line: return L"直线";
+    case EditTool::Arrow: return L"箭头";
+    case EditTool::Pen: return L"画笔";
+    case EditTool::Text: return L"文字";
+    case EditTool::Mosaic: return L"马赛克";
+    default: return L"标注";
+    }
+}
+
+// 修改合成图或截断重做分支前，为即将写入的位置预留容量。已有重做记录时直接复用其容量。
+template<class T>
+bool ReserveEntry(std::vector<T>& entries, std::size_t index) noexcept {
+    if (index < entries.capacity()) return true;
+    if (index == entries.max_size()) return false;
+    try {
+        entries.reserve(index + std::min(entries.max_size() - index, std::max<std::size_t>(1, index)));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 RECT InkBounds(const Annotation& mark) noexcept {
     if (mark.tool == EditTool::Pixels) {
         RECT bounds{};
@@ -228,19 +254,13 @@ HRESULT AnnotationHistory::Commit(const DesktopFrame& frame, Annotation&& mark) 
     const RECT ink = InkBounds(mark);
     RECT visible{};
     if (!IntersectRect(&visible, &ink, &frame.bounds)) return S_FALSE;
-    if (applied_ == marks_.max_size()) return E_OUTOFMEMORY;
-    try {
-        // 在修改合成图之前准备空间。撤销过时，原有尾部已经为新的一笔预留了容量。
-        if (applied_ == marks_.capacity()) {
-            const auto remaining = marks_.max_size() - applied_;
-            marks_.reserve(applied_ + std::min(remaining, std::max<std::size_t>(1, applied_)));
-        }
-    } catch (...) {
-        return E_OUTOFMEMORY;
-    }
+    if (!ReserveEntry(steps_, cursor_) || !ReserveEntry(marks_, applied_)) return E_OUTOFMEMORY;
     const auto status = Rebuild(frame, applied_, &mark);
     if (SUCCEEDED(status)) {
         static_assert(std::is_nothrow_move_constructible_v<Annotation>);
+        steps_.resize(cursor_);
+        steps_.push_back({MarkLabel(mark.tool)});
+        ++cursor_;
         marks_.resize(applied_);
         marks_.push_back(std::move(mark));
         ++applied_;
@@ -248,21 +268,58 @@ HRESULT AnnotationHistory::Commit(const DesktopFrame& frame, Annotation&& mark) 
     return status;
 }
 
-HRESULT AnnotationHistory::Undo(const DesktopFrame& frame) noexcept {
-    if (empty()) return S_FALSE;
-    const auto status = Rebuild(frame, applied_ - 1);
-    if (SUCCEEDED(status)) --applied_;
-    return status;
+HRESULT AnnotationHistory::CommitCrop(RECT before, RECT after, bool restore) noexcept {
+    if (IsRectEmpty(&before) || IsRectEmpty(&after)) return E_INVALIDARG;
+    if (EqualRect(&before, &after)) return S_FALSE;
+    if (!ReserveEntry(steps_, cursor_)) return E_OUTOFMEMORY;
+    steps_.resize(cursor_);
+    marks_.resize(applied_);
+    steps_.push_back({restore ? L"恢复整图" : L"裁剪", true, before, after});
+    ++cursor_;
+    return S_OK;
 }
 
-HRESULT AnnotationHistory::Redo(const DesktopFrame& frame) noexcept {
+const wchar_t* AnnotationHistory::UndoLabel() const noexcept {
+    return can_undo() ? steps_[cursor_ - 1].label : L"";
+}
+
+const wchar_t* AnnotationHistory::RedoLabel() const noexcept {
+    return can_redo() ? steps_[cursor_].label : L"";
+}
+
+HRESULT AnnotationHistory::Undo(const DesktopFrame& frame, RECT* selection) noexcept {
+    if (!can_undo()) return S_FALSE;
+    const auto& step = steps_[cursor_ - 1];
+    if (step.crop) {
+        if (!selection) return E_POINTER;
+        *selection = step.before;
+    } else {
+        const auto status = Rebuild(frame, applied_ - 1);
+        if (FAILED(status)) return status;
+        --applied_;
+    }
+    --cursor_;
+    return S_OK;
+}
+
+HRESULT AnnotationHistory::Redo(const DesktopFrame& frame, RECT* selection) noexcept {
     if (!can_redo()) return S_FALSE;
-    const auto status = Rebuild(frame, applied_ + 1);
-    if (SUCCEEDED(status)) ++applied_;
-    return status;
+    const auto& step = steps_[cursor_];
+    if (step.crop) {
+        if (!selection) return E_POINTER;
+        *selection = step.after;
+    } else {
+        const auto status = Rebuild(frame, applied_ + 1);
+        if (FAILED(status)) return status;
+        ++applied_;
+    }
+    ++cursor_;
+    return S_OK;
 }
 
 void AnnotationHistory::Clear() noexcept {
+    steps_.clear();
+    cursor_ = 0;
     marks_.clear();
     applied_ = 0;
     patch_ = {};
@@ -409,6 +466,10 @@ HRESULT AnnotationHistory::MapToLongImage(const DesktopFrame& source, const RECT
     if (FAILED(hr) || before.width() != width || before.height() != height) return FAILED(hr) ? hr : E_INVALIDARG;
     AnnotationHistory mapped, prefix;
     try {
+        // 标注映射后成为像素片段，仍沿用原操作名称；长图的裁剪不会继承旧画布的坐标。
+        mapped.steps_.reserve(marks_.size());
+        for (const auto& step : steps_) if (!step.crop) mapped.steps_.push_back(step);
+        mapped.cursor_ = applied_;
         mapped.marks_.reserve(marks_.size());
         const std::array<int, 4> edges{0, placement.fixedTop, height - placement.fixedBottom, height};
         const std::array<int, 3> destinations{0, placement.seedBodyTop, placement.resultHeight - placement.fixedBottom};
