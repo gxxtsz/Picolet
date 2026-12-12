@@ -4,11 +4,13 @@
 #include <picolet/desktop/overlay.h>
 #include <picolet/desktop/long_capture.h>
 #include <picolet/capture/png_export.h>
+#include <picolet/resources/resources.h>
 
 #include <objbase.h>
 #include <gdiplus.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <cwchar>
 #include <exception>
 #include <filesystem>
 #include <iostream>
@@ -1276,12 +1278,203 @@ struct PaintTestAccess {
         }
     }
 
+    // 在尺寸对话框自己的模态消息循环中填写真实编辑框。只操作本测试线程上由遮罩打开的
+    // 窗口，验证错误时保留现场、取消时不改选区。异常回到调用方后再抛出，避免穿过窗口过程。
+    struct SizeProbe {
+        static constexpr UINT_PTR timer = 0x5053;
+        UINT initialWidth{}, initialHeight{}, width{}, height{};
+        bool cancel = false, checked = false;
+        std::exception_ptr failure;
+
+        static LRESULT CALLBACK Proc(HWND owner, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) noexcept {
+            if (msg != WM_TIMER || wp != timer) return DefSubclassProc(owner, msg, wp, lp);
+            auto& self = *reinterpret_cast<SizeProbe*>(data);
+            const HWND dialog = FindWindowW(L"#32770", nullptr);
+            if (!dialog || GetWindow(dialog, GW_OWNER) != owner || !IsWindowVisible(dialog) ||
+                GetWindowThreadProcessId(dialog, nullptr) != GetCurrentThreadId()) return 0;
+            KillTimer(owner, timer);
+            try {
+                Check(GetDlgItemInt(dialog, IDC_SELECTION_WIDTH, nullptr, FALSE) == self.initialWidth &&
+                      GetDlgItemInt(dialog, IDC_SELECTION_HEIGHT, nullptr, FALSE) == self.initialHeight,
+                      "尺寸对话框没有带入当前物理像素宽高");
+                const auto type = [&](UINT width, UINT height) {
+                    Check(SetDlgItemInt(dialog, IDC_SELECTION_WIDTH, width, FALSE) &&
+                          SetDlgItemInt(dialog, IDC_SELECTION_HEIGHT, height, FALSE), "无法输入选区宽高");
+                };
+                if (self.cancel) {
+                    // 宽度为零和高度超出整张截图应分别提示，不许悄悄裁小、套用或关窗。
+                    for (const bool badWidth : {true, false}) {
+                        type(badWidth ? 0u : self.width, badWidth ? self.height : 851u);
+                        SendDlgItemMessageW(dialog, IDOK, BM_CLICK, 0, 0);
+                        wchar_t hint[256]{};
+                        Check(IsWindowVisible(dialog) && GetDlgItemTextW(dialog, IDC_SELECTION_HINT, hint, 256) &&
+                              std::wcsstr(hint, badWidth ? L"宽度" : L"高度") &&
+                              GetFocus() == GetDlgItem(dialog, badWidth ? IDC_SELECTION_WIDTH : IDC_SELECTION_HEIGHT),
+                              "非法宽高未提示对应字段并移入输入焦点");
+                    }
+                }
+                type(self.width, self.height);
+                if (!self.cancel) {
+                    RECT client{};
+                    Check(GetClientRect(dialog, &client) != FALSE, "读取选区宽高窗口失败");
+                    Surface screen(client.right, client.bottom);
+                    SendMessageW(dialog, WM_PRINT, reinterpret_cast<WPARAM>(screen.dc()), PRF_CLIENT | PRF_ERASEBKGND);
+                    screen.SaveEvidence(dialog, L"16-输入物理像素宽高.png");
+                }
+                Check(GetDlgItem(dialog, IDOK) && GetDlgItem(dialog, IDCANCEL), "尺寸输入框缺少应用或取消按钮");
+                SendDlgItemMessageW(dialog, self.cancel ? IDCANCEL : IDOK, BM_CLICK, 0, 0);
+                self.checked = true;
+            } catch (...) {
+                self.failure = std::current_exception();
+            }
+            // 正常时 EndDialog 已结束模态循环。若验证失败或按钮没有响应，则退出，避免测试挂起。
+            if (IsWindowVisible(dialog)) PostMessageW(dialog, WM_CLOSE, 0, 0);
+            return 0;
+        }
+    };
+
+    // 在遮罩背后放置真实的无边框顶层窗口，窗口识别经由正式的 Z 序查询。
+    // 冻结画面按同一矩形合成，不读屏、不移动系统鼠标，也不修改自动识别偏好。
+    static void TestWindowSelection(HINSTANCE instance) {
+        using Button = ToolbarButton;
+        const UniqueHandle<HWND, DestroyWindow> owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"选区测试",
+            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
+        const UniqueHandle<HWND, DestroyWindow> target(CreateWindowExW(0, L"STATIC", L"模拟窗口",
+            WS_POPUP, 140, 126, 860, 430, nullptr, nullptr, instance, nullptr));
+        RECT bounds{};
+        DesktopFrame frame;
+        frame.bounds = {0, 0, 1200, 850};
+        Check(owner && target && GetWindowRect(target.get(), &bounds) &&
+              bounds.left == 140 && bounds.top == 126 && bounds.right == 1000 && bounds.bottom == 556 &&
+              frame.image.Resize(1200, 850) == S_OK, "无法创建自动识别窗口的模拟场景");
+        ShowWindow(target.get(), SW_SHOWNOACTIVATE);
+        std::ranges::fill(frame.image.pixels(), 0xffdce8f2u);
+        for (LONG y = bounds.top; y < bounds.bottom; ++y) {
+            const auto color = y < 188 ? 0xff255572u : y % 54 < 2 ? 0xffdce6efu : 0xfffcfdffu;
+            auto* row = frame.image.pixels().data() + y * 1200;
+            std::fill(row + bounds.left, row + bounds.right, color);
+            if (y > 216 && y % 54 >= 21 && y % 54 < 32)
+                std::fill_n(row + 192, 260 + (y / 54) % 3 * 116, 0xffacc6dau);
+        }
+        SelectionOverlay editor;
+        struct CloseEditor {
+            SelectionOverlay& overlay;
+            ~CloseEditor() { overlay.Close(); }
+        } cleanup{editor};
+        const POINT start{260, 240};
+        Check(editor.Open(instance, owner.get(), frame, start, DefaultShortcuts()) == S_OK, "无法打开精确选区遮罩");
+        const auto evidence = [&](const wchar_t* file) {
+            Surface screen(1200, 850);
+            editor.PaintSelection(screen.dc());
+            screen.SaveEvidence(editor.window_, file);
+        };
+        const auto expect = [&](RECT rect, const char* reason) {
+            Check(EqualRect(&editor.selection_, &rect) && !editor.pending_ && !editor.invalidated(), reason);
+        };
+        const auto key = [&](UINT code, bool ctrl = false, bool shift = false) {
+            // 只修改隔离线程消息队列的键盘状态，让生产匹配逻辑处理 Ctrl、Shift 组合。
+            BYTE state[256]{};
+            if (ctrl) state[VK_CONTROL] = 0x80;
+            if (shift) state[VK_SHIFT] = 0x80;
+            MSG msg{};
+            msg.hwnd = editor.window_;
+            msg.message = WM_KEYDOWN;
+            msg.wParam = code;
+            Check(SetKeyboardState(state) && editor.HandleKey(msg), "精确选区快捷键未被遮罩消费");
+            state[VK_CONTROL] = state[VK_SHIFT] = 0;
+            SetKeyboardState(state);
+        };
+
+        editor.HoverWindow(start);
+        Check(EqualRect(&editor.hoverWindow_, &bounds) && IsRectEmpty(&editor.selection_),
+              "悬停未识别遮罩背后的可见窗口，或提前提交了选区");
+        evidence(L"16-悬停预选窗口.png");
+        editor.HoverWindow({90, 340});
+        Check(IsRectEmpty(&editor.hoverWindow_), "移出窗口后仍保留悬停框");
+        editor.HoverWindow(start);
+        editor.BeginDrag(start);
+        editor.EndDrag(start);
+        expect(bounds, "原地单击未选中完整窗口");
+        evidence(L"16-单击选中窗口.png");
+
+        // 即使只移动一个物理像素，也应当按首尾像素框选，不得套用悬停窗口范围。
+        editor.PressButton(Button::Reselect);
+        editor.HoverWindow(start);
+        editor.BeginDrag(start);
+        editor.EndDrag({261, 241});
+        expect({260, 240, 262, 242}, "极短拖动被误判为窗口单击");
+        editor.PressButton(Button::Reselect);
+        editor.HoverWindow(start);
+        editor.BeginDrag(start);
+        editor.UpdateDrag({420, 350});
+        editor.EndDrag({799, 539});
+        expect({260, 240, 800, 540}, "窗口内部拖动不能按实际指针范围框选");
+        key(VK_LEFT);
+        expect({259, 240, 799, 540}, "方向键移动未保持原宽高");
+        key(VK_DOWN, false, true);
+        expect({259, 250, 799, 550}, "Shift 加方向键未移动十像素");
+        key(VK_RIGHT, true);
+        expect({259, 250, 800, 550}, "Ctrl 加方向键未固定左边并调整宽度");
+        key(VK_UP, true, true);
+        const RECT adjusted{259, 250, 800, 540};
+        expect(adjusted, "Ctrl、Shift 加方向键未按十像素调整高度");
+        evidence(L"16-自由框选后微调.png");
+
+        const auto inputSize = [&](bool cancel) {
+            SizeProbe probe{};
+            probe.initialWidth = 541;
+            probe.initialHeight = 290;
+            probe.width = 640;
+            probe.height = 360;
+            probe.cancel = cancel;
+            Check(SetWindowSubclass(editor.window_, SizeProbe::Proc, 1, reinterpret_cast<DWORD_PTR>(&probe)) &&
+                  SetTimer(editor.window_, SizeProbe::timer, 40, nullptr), "无法监视尺寸对话框");
+            if (cancel) key('D', true);
+            else editor.PressButton(Button::ExactSize);
+            KillTimer(editor.window_, SizeProbe::timer);
+            RemoveWindowSubclass(editor.window_, SizeProbe::Proc, 1);
+            if (probe.failure) std::rethrow_exception(probe.failure);
+            Check(probe.checked, "未打开精确尺寸对话框");
+        };
+        inputSize(true);
+        expect(adjusted, "取消输入尺寸改变了原选区");
+        inputSize(false);
+        expect({259, 250, 899, 610}, "应用宽高后未按左上角锚定物理像素");
+        Image output;
+        Check(editor.Render(output) == S_OK && output.width() == 640 && output.height() == 360,
+              "选区显示尺寸和实际输出尺寸不一致");
+        evidence(L"16-精确选区640×360.png");
+        editor.SetLastArea({780, 560, 1210, 850});
+        Check(IsRectEmpty(&editor.lastArea_), "屏幕布局变化后仍可复用不完整的选区");
+        const RECT last{780, 560, 1200, 850};
+        editor.SetLastArea(last);
+        editor.PressButton(Button::ReuseArea);
+        expect(last, "未复用上一次截图的原始物理范围");
+        key(VK_RIGHT, false, true);
+        key(VK_DOWN, true);
+        expect(last, "贴边选区越过冻结帧或改变了宽高");
+        editor.PressButton(Button::Reselect);
+        key('R', true);
+        expect(last, "等待框选时不能通过快捷键复用上次选区");
+        evidence(L"16-复用上次选区.png");
+
+        // 直接模拟关闭偏好的会话状态，避免调用会持久化用户选项的开关命令。
+        editor.PressButton(Button::Reselect);
+        editor.snapWindow_ = false;
+        editor.HoverWindow(start);
+        editor.BeginDrag(start);
+        editor.EndDrag(start);
+        Check(IsRectEmpty(&editor.hoverWindow_) && IsRectEmpty(&editor.selection_),
+              "关闭识别后单击仍自动选中了窗口");
+    }
+
     // Open 和 Resume 会尝试激活编辑窗口，在独立桌面运行这组用例，避免抢占用户焦点。
     // 创建失败时直接报错。测试线程退出后再关闭桌面，始终不切换用户的输入桌面。
     static void TestRecoveryOnPrivateDesktop(HINSTANCE instance) {
         const auto name = L"Picolet_Paint_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
         const UniqueHandle<HDESK, CloseDesktop> desktop(CreateDesktopW(name.c_str(), nullptr, nullptr, 0,
-            DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, nullptr));
+            DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU | DESKTOP_ENUMERATE | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS,
+            nullptr));
         Check(bool(desktop), "无法创建恢复测试桌面");
         std::exception_ptr failure;
         std::thread thread([&] {
@@ -1293,6 +1486,7 @@ struct PaintTestAccess {
                 TestSaveAndCopy(instance);
                 TestPartialEditor(instance);
                 TestObjectEditing(instance);
+                TestWindowSelection(instance);
             } catch (...) { failure = std::current_exception(); }
         });
         thread.join();

@@ -9,6 +9,7 @@
 #include <picolet/desktop/long_capture.h>
 #include <picolet/desktop/overlay.h>
 #include <picolet/desktop/pins.h>
+#include <picolet/desktop/preferences.h>
 #include <picolet/desktop/shortcut_dialog.h>
 #include <picolet/desktop/startup.h>
 #include <picolet/resources/resources.h>
@@ -175,6 +176,7 @@ private:
     GifRecordingSession gifRecording_;
     DesktopFrame longFrame_;
     RECT longAnchor_{};
+    RECT lastArea_{};  // 仅保存成功输出时的桌面区域。显示器变化、锁屏和进程退出即失效。
     bool longEditing_ = false;
     PinWindows pins_;
     HWND editingPin_ = nullptr;
@@ -281,6 +283,7 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
         HandleSessionChange(wparam);
         return 0;
     case WM_DISPLAYCHANGE:
+        lastArea_ = {};
         DiscardInterrupted();
         if (operation_ == Operation::Scrolling) scrolling_.StopForDisplayChange();
         else if (operation_ == Operation::RecordingGif) StopGifForDisplayChange();
@@ -530,9 +533,10 @@ void App::StartCapture() noexcept {
         return;
     }
     operation_ = Operation::Selecting;
-    if (FAILED(active_->overlay.Open(instance_, window_, active_->frame, origin, hotkeys_.bindings()))) {
+    if (FAILED(active_->overlay.Open(instance_, window_, active_->frame, origin, hotkeys_.bindings(),
+                                     ReadPreference(L"SnapWindow", 1) != 0))) {
         EndCapture(L"无法打开截图界面，请重试。");
-    }
+    } else active_->overlay.SetLastArea(lastArea_);
 }
 
 void App::InterruptCapture() noexcept {
@@ -600,6 +604,7 @@ void App::HandleSessionChange(WPARAM event) noexcept {
     default:
         return;
     }
+    lastArea_ = {};
     CancelPngExport();
     DiscardInterrupted();
     if (operation_ == Operation::Selecting || operation_ == Operation::EditingLong || operation_ == Operation::Output) {
@@ -685,6 +690,8 @@ void App::HandleOverlayAction(OverlayAction action) noexcept {
         break;
     }
     if (operation_ == Operation::Exiting) return;
+    if (status == S_OK && !editingPin_ && !sessionLocked_ && !editor.invalidated())
+        lastArea_ = longEditing_ ? longAnchor_ : editor.selection();
     if (status == S_OK || editor.invalidated()) {
         EndCapture();
     } else {
@@ -795,6 +802,7 @@ void App::UpdateGifRecording() noexcept {
         return;
     }
     if (result == GifRecordingResult::Copied || result == GifRecordingResult::Saved) {
+        lastArea_ = active_->overlay.selection();
         const bool copied = result == GifRecordingResult::Copied;
         wchar_t message[220]{};
         std::swprintf(message, std::size(message), L"%ls    %ls", copied ? L"GIF 已复制" : L"GIF 已保存",

@@ -1,4 +1,7 @@
 #include <picolet/desktop/overlay.h>
+#include <picolet/desktop/preferences.h>
+#include "precision.h"
+#include "size_dialog.h"
 
 #include <commctrl.h>
 #include <shellscalingapi.h>
@@ -84,7 +87,7 @@ bool SelectionOverlay::Register(HINSTANCE instance, HICON icon) noexcept {
 }
 
 HRESULT SelectionOverlay::Open(HINSTANCE instance, HWND owner, const DesktopFrame& frame, POINT anchor,
-                               const ShortcutBindings& shortcuts) noexcept {
+                               const ShortcutBindings& shortcuts, bool snapWindow) noexcept {
     const auto& image = frame.image;
     const HRESULT allocated = dark_.Resize(image.width(), image.height());
     if (FAILED(allocated)) return allocated;
@@ -97,6 +100,8 @@ HRESULT SelectionOverlay::Open(HINSTANCE instance, HWND owner, const DesktopFram
     owner_ = owner;
     shortcuts_ = shortcuts;
     anchor_ = anchor;
+    snapWindow_ = snapWindow;
+    hoverWindow_ = clickWindow_ = lastArea_ = {};
     selection_ = {};
     tool_ = EditTool::Select;
     drag_ = Drag::None;
@@ -120,6 +125,7 @@ HRESULT SelectionOverlay::Open(HINSTANCE instance, HWND owner, const DesktopFram
         return error;
     }
     SetForegroundWindow(window_);
+    HoverWindow(anchor);
     UpdateWindow(window_);
     RefreshCursor();
     return S_OK;
@@ -145,6 +151,7 @@ void SelectionOverlay::CancelCurrent() noexcept {
         return;
     }
     if (!IsRectEmpty(&beforeReselect_)) {
+        RepaintSelection(std::exchange(hoverWindow_, RECT{}), false);
         selection_ = std::exchange(beforeReselect_, RECT{});
         Status(L"已恢复原选区");
         RepaintSelection(selection_);
@@ -272,6 +279,18 @@ bool SelectionOverlay::HandleKey(const MSG& message) noexcept {
         if (const auto shortcut = MatchLocalShortcut(shortcuts_, {mods, static_cast<UINT>(message.wParam)})) {
             if (!repeat && (drag_ == Drag::None || *shortcut == Shortcut::Cancel)) Command(*shortcut);
             return true;
+        }
+        if (down && !editorMode_ && drag_ == Drag::None) {
+            const Hotkey key{mods, static_cast<UINT>(message.wParam)};
+            if ((key == kExactSizeHotkey || key == kReuseAreaHotkey) && CanUseToolbarHotkey(shortcuts_, key)) {
+                if (!repeat) PressButton(key == kExactSizeHotkey ? ToolbarButton::ExactSize : ToolbarButton::ReuseArea);
+                return true;
+            }
+            if (message.hwnd == window_ && !(mods & ~(MOD_CONTROL | MOD_SHIFT)) &&
+                key.key >= VK_LEFT && key.key <= VK_DOWN && !IsRectEmpty(&selection_)) {
+                NudgeSelection(key.key, (mods & MOD_CONTROL) != 0, (mods & MOD_SHIFT) != 0);
+                return true;
+            }
         }
         if (down && selectedId_ && !mods && !cropping_ && drag_ == Drag::None && message.hwnd == window_) {
             switch (message.wParam) {
@@ -492,6 +511,7 @@ LRESULT SelectionOverlay::Handle(UINT message, WPARAM wparam, LPARAM lparam) noe
         return 0;
     case WM_MOUSEMOVE:
         if (drag_ != Drag::None) UpdateDrag(MessagePoint());
+        else if (!editorMode_ && !busy_ && !pending_) HoverWindow(MessagePoint());
         return 0;
     case WM_LBUTTONUP:
         if (drag_ != Drag::None) EndDrag(MessagePoint());
@@ -623,6 +643,33 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
         RepaintSelection(previous);
         break;
     }
+    case Button::SnapWindow:
+        if (editorMode_) return;
+        if (FAILED(WritePreference(L"SnapWindow", !snapWindow_))) {
+            Status(L"无法保存窗口识别偏好，原设置未变。");
+            return;
+        }
+        snapWindow_ = !snapWindow_;
+        HoverWindow(MessagePoint());
+        Status(snapWindow_ ? L"单击选窗口，拖动自由框选" : L"已关闭窗口识别");
+        return;
+    case Button::ReuseArea:
+        if (editorMode_) return;
+        if (IsRectEmpty(&lastArea_)) Status(L"本次运行还没有可复用的截图范围。");
+        else ChooseArea(lastArea_);
+        return;
+    case Button::ExactSize: {
+        if (editorMode_) return;
+        // 对话框激活期间不挂起编辑。锁屏或显示器发生变化时，拒绝应用旧坐标。
+        busy_ = true;
+        const auto area = AskSelectionSize(reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(window_, GWLP_HINSTANCE)),
+                                           window_, selection_, frame_->bounds);
+        busy_ = false;
+        if (invalidated_) { Cancel(); return; }
+        if (!IsRectEmpty(&area)) ChooseArea(area);
+        else { SetFocus(window_); LayoutPanel(); }
+        return;
+    }
     case Button::Fullscreen: Command(Shortcut::Fullscreen); return;
     case Button::LongCapture: Command(Shortcut::LongCapture); return;
     case Button::RecordGif:
@@ -665,6 +712,31 @@ void SelectionOverlay::PostAction(OverlayAction action) noexcept {
     }
 }
 
+void SelectionOverlay::SetLastArea(RECT area) noexcept {
+    RECT clipped{};
+    lastArea_ = frame_ && IntersectRect(&clipped, &area, &frame_->bounds) && EqualRect(&clipped, &area) ? area : RECT{};
+    LayoutPanel();
+}
+
+void SelectionOverlay::HoverWindow(POINT point) noexcept {
+    if (editorMode_ || !window_ || !IsRectEmpty(&selection_) || drag_ != Drag::None) return;
+    const RECT next = snapWindow_ ? WindowSelection(window_, point, frame_->bounds) : RECT{};
+    if (EqualRect(&next, &hoverWindow_)) return;
+    const auto previous = std::exchange(hoverWindow_, next);
+    RepaintSelection(previous, false);
+    RepaintSelection(next, false);
+}
+
+void SelectionOverlay::NudgeSelection(UINT key, bool resize, bool fast) noexcept {
+    if (editorMode_ || IsRectEmpty(&selection_) || drag_ != Drag::None) return;
+    const LONG step = fast ? 10 : 1;
+    const POINT offset{key == VK_LEFT ? -step : key == VK_RIGHT ? step : 0,
+                       key == VK_UP ? -step : key == VK_DOWN ? step : 0};
+    const RECT next = resize ? ResizeSelection(selection_, EdgeRight | EdgeBottom, offset, frame_->bounds)
+                             : MoveSelection(selection_, offset, frame_->bounds);
+    if (!EqualRect(&next, &selection_)) ChooseArea(next);
+}
+
 void SelectionOverlay::SelectFullscreen() noexcept {
     POINT cursor = anchor_;
     GetCursorPos(&cursor);
@@ -673,8 +745,14 @@ void SelectionOverlay::SelectFullscreen() noexcept {
         Status(L"无法确定当前显示器。");
         return;
     }
+    ChooseArea(selected);
+}
+
+void SelectionOverlay::ChooseArea(RECT selected) noexcept {
+    RepaintSelection(std::exchange(hoverWindow_, RECT{}), false);
     const auto previous = selection_;
     selection_ = selected;
+    SetFocus(window_);
     selectedId_ = 0;
     tool_ = EditTool::Select;
     paletteOpen_ = false;
@@ -820,6 +898,9 @@ void SelectionOverlay::BeginDrag(POINT point) noexcept {
         panX_ = viewport_.scrollX;
         panY_ = viewport_.scrollY;
     } else if (IsRectEmpty(&selection_)) {
+        HoverWindow(point);
+        clickWindow_ = std::exchange(hoverWindow_, RECT{});
+        RepaintSelection(clickWindow_, false);
         drag_ = Drag::Create;
     } else if (tool_ == EditTool::Select) {
         edges_ = HitEdges(point);
@@ -879,6 +960,7 @@ void SelectionOverlay::UpdateDrag(POINT point) noexcept {
     case Drag::Create:
         // 捕获鼠标期间没有 WM_SETCURSOR，用拖动位置同步跨屏后的光标尺寸。
         SetSelectionCursor(point);
+        if (!SamePoint(start_, point)) clickWindow_ = {};
         selection_ = SelectionRect(start_, point, frame_->bounds);
         break;
     case Drag::Move: selection_ = MoveSelection(original_, delta, frame_->bounds); break;
@@ -921,7 +1003,10 @@ void SelectionOverlay::EndDrag(POINT point) noexcept {
     const auto finished = std::exchange(drag_, Drag::None);
     if (GetCapture() == window_) ReleaseCapture();
     if (finished == Drag::Pan || finished == Drag::Toolbar) { LayoutPanel(); RefreshCursor(); return; }
-    if (finished == Drag::Create) CommitReselection();
+    if (finished == Drag::Create) {
+        if (!IsRectEmpty(&clickWindow_)) selection_ = std::exchange(clickWindow_, RECT{});
+        CommitReselection();
+    }
     bool contentChanged = false;
     if (finished == Drag::Mark && (draft_.tool == EditTool::Pen || !SamePoint(draft_.first, draft_.last))) {
         const auto result = history_.Commit(*frame_, std::move(draft_));
@@ -1161,7 +1246,9 @@ void SelectionOverlay::LayoutPanel() noexcept {
     if (!GetMonitorInfoW(monitor, &info) || !IntersectRect(&work, &info.rcWork, &frame_->bounds)) work = frame_->bounds;
     dpi_ = ScreenDpi(monitor, window_);
     toolbar_.HistoryTips(history_.UndoLabel(), history_.RedoLabel());
-    const ToolbarView view{VisibleTool(), style_, history_.can_undo(), history_.can_redo() && !textEdit_, paletteOpen_};
+    ToolbarView view{VisibleTool(), style_, history_.can_undo(), history_.can_redo() && !textEdit_, paletteOpen_};
+    view.snapWindow = snapWindow_;
+    view.reuseArea = !IsRectEmpty(&lastArea_);
     const ToolbarArea area{ToClient(work), dpi_};
     toolbar_.Layout(area, selected ? DimensionScreen() : area, ToClient(selection_), view, status_);
     LayoutText();
@@ -1241,7 +1328,8 @@ void SelectionOverlay::Paint() noexcept {
 
 void SelectionOverlay::PaintSelection(HDC dc) const noexcept {
     const RECT canvas{0, 0, dark_.width(), dark_.height()};
-    const RECT selected = ToClient(selection_);
+    const bool hovering = IsRectEmpty(&selection_) && !IsRectEmpty(&hoverWindow_) && drag_ == Drag::None;
+    const RECT selected = ToClient(hovering ? hoverWindow_ : selection_);
     const bool hasSelection = !IsRectEmpty(&selected);
     if (const int saved = SaveDC(dc)) {
         if (hasSelection) ExcludeClipRect(dc, selected.left, selected.top, selected.right, selected.bottom);
@@ -1263,7 +1351,7 @@ void SelectionOverlay::PaintSelection(HDC dc) const noexcept {
             RestoreDC(dc, saved);
         }
         Border(dc, selected, kAccent);
-        if (tool_ == EditTool::Select && drag_ == Drag::None && !busy_) {
+        if (!hovering && tool_ == EditTool::Select && drag_ == Drag::None && !busy_) {
             const int radius = Dip(3, dpi_);
             const LONG midX = selected.left + (selected.right - selected.left) / 2;
             const LONG midY = selected.top + (selected.bottom - selected.top) / 2;

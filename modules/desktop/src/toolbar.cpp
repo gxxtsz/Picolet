@@ -42,6 +42,7 @@ constexpr std::array<ControlSpec, Index(Button::Count)> kControls{{
     {L"完成并复制", Shortcut::Copy}, {L"更多操作"}, {L"保存并复制"},
     {L"矩形"}, {L"椭圆"}, {L"直线"}, {L"描边"}, {L"实心"},
     {L"粗细或字号"}, {L"标注颜色"}, {L"红色"}, {L"黄色"}, {L"绿色"}, {L"蓝色"}, {L"白色"}, {L"黑色"},
+    {L"输入选区宽高…"}, {L"复用上次选区"}, {L"自动识别窗口"},
 }};
 
 constexpr COLORREF kWhite = RGB(255, 255, 255);
@@ -223,6 +224,7 @@ bool Active(Button button, const ToolbarView& view) noexcept {
     case Button::Outline: return !view.style.filled;
     case Button::Solid: return view.style.filled;
     case Button::Color: return view.paletteOpen;
+    case Button::SnapWindow: return view.snapWindow;
     default: return IsSwatch(button) && Index(button) - Index(Button::Red) == view.style.color;
     }
 }
@@ -365,15 +367,16 @@ bool CaptureToolbar::Create(HWND parent, HINSTANCE instance, const ShortcutBindi
         // 两类控件都完整自绘，统一抑制提前擦背景；滑块仍保留系统键盘及拖动行为。
         if (!SetWindowSubclass(controls_[i], ButtonProc, 1, reinterpret_cast<DWORD_PTR>(this))) return false;
         wchar_t key[96]{};
-        if (button == Button::SaveAndCopy && CanUseSaveAndCopyHotkey(shortcuts)) {
-            lstrcpynW(key, L"Ctrl+Shift+S", static_cast<int>(std::size(key)));
+        if (button == Button::SaveAndCopy || button == Button::ExactSize || button == Button::ReuseArea) {
+            const auto hotkey = button == Button::SaveAndCopy ? kSaveAndCopyHotkey :
+                                button == Button::ExactSize ? kExactSizeHotkey : kReuseAreaHotkey;
+            if (CanUseToolbarHotkey(shortcuts, hotkey)) FormatHotkey(hotkey, key);
         } else if (spec.shortcut != Shortcut::Count) {
             const auto binding = shortcuts[ShortcutIndex(spec.shortcut)];
             if (binding.key) FormatHotkey(binding, key);
         }
         auto& label = tooltipText_[i];
         if (*key) std::swprintf(label.data(), label.size(), L"%ls（%ls）", spec.name, key);
-        else if (button == Button::More) lstrcpynW(label.data(), L"更多操作 · 保存并复制", static_cast<int>(label.size()));
         else lstrcpynW(label.data(), spec.name, static_cast<int>(label.size()));
         if (i == Index(Button::Undo)) undoTip_ = label;
         if (i == Index(Button::Redo)) redoTip_ = label;
@@ -496,7 +499,8 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
         return a.tool == b.tool && a.style.width == b.style.width && a.style.textSize == b.style.textSize &&
             a.style.color == b.style.color && a.style.filled == b.style.filled && a.canUndo == b.canUndo &&
             a.canRedo == b.canRedo && a.paletteOpen == b.paletteOpen && a.document == b.document &&
-            a.imageSize.cx == b.imageSize.cx && a.imageSize.cy == b.imageSize.cy;
+            a.imageSize.cx == b.imageSize.cx && a.imageSize.cy == b.imageSize.cy &&
+            a.snapWindow == b.snapWindow && a.reuseArea == b.reuseArea;
     };
     wchar_t nextStatus[128]{};
     lstrcpynW(nextStatus, status ? status : L"", static_cast<int>(std::size(nextStatus)));
@@ -542,6 +546,12 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     overflow_.fill(false);
     // 有选区的截图和长图编辑都保留“更多”，组合输出始终在其中，不改变原有保存图标的行为。
     overflow_[Index(Button::SaveAndCopy)] = selected;
+    for (const auto command : {Button::ExactSize, Button::ReuseArea, Button::SnapWindow})
+        overflow_[Index(command)] = !view.document;
+    auto& more = tooltipText_[Index(Button::More)];
+    lstrcpynW(more.data(), view.document ? L"更多操作 · 保存并复制" :
+        selected ? L"更多操作 · 保存并复制、选区设置" : L"更多操作 · 输入宽高、复用选区、识别窗口",
+        static_cast<int>(more.size()));
     const auto layoutMain = [&] {
         main = Rows{inner, mainButton, spacing};
         boxes.fill({});
@@ -563,6 +573,7 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
         } else {
             main.Add(boxes[Index(Button::Fullscreen)], mainButton);
             main.Add(boxes[Index(Button::Cancel)], mainButton);
+            if (!view.document) main.Add(boxes[Index(Button::More)], mainButton);
         }
     };
     layoutMain();
@@ -661,7 +672,9 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     } else {
         dimensionFont_.reset();
         dimensionDpi_ = dpi;
-        lstrcpynW(dimensionText_, hintText_, static_cast<int>(std::size(dimensionText_)));
+        if (view.snapWindow && available >= Dip(340, dpi))
+            std::swprintf(dimensionText_, std::size(dimensionText_), L"单击选窗口　·　%ls", hintText_);
+        else lstrcpynW(dimensionText_, hintText_, static_cast<int>(std::size(dimensionText_)));
         const LONG width = TextWidth(parent_, font_.get(), dimensionText_) + Dip(16, dpi);
         dimension_ = PlaceFree(work, (work.left + work.right - width) / 2, main_.top - gap - tagHeight,
                                width, tagHeight, gap, {main_});
@@ -678,6 +691,8 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     if (documentChanged) SetWindowTextW(controls_[Index(Button::Select)], view.document ? L"移动视图" : L"调整选区");
     lstrcpynW(tooltipText_[Index(Button::Select)].data(), view.document ? L"移动视图" : L"调整选区", 128);
     if (bool(IsWindowEnabled(controls_[Index(Button::Redo)])) != view.canRedo) EnableWindow(controls_[Index(Button::Redo)], view.canRedo);
+    const auto reuse = controls_[Index(Button::ReuseArea)];
+    if (bool(IsWindowEnabled(reuse)) != view.reuseArea) EnableWindow(reuse, view.reuseArea);
     if (hasSize) {
         const bool text = view.tool == EditTool::Text;
         const HWND slider = controls_[Index(Button::Size)];
@@ -738,32 +753,41 @@ std::optional<ToolbarButton> CaptureToolbar::Clicked(WPARAM command, LPARAM send
     const auto index = id - kControlBase;
     const auto button = static_cast<Button>(index);
     if (button == Button::Size || !sender || controls_[index] != reinterpret_cast<HWND>(sender)) return std::nullopt;
+    if (button >= Button::ExactSize && (!overflow_[index] || !IsWindowEnabled(controls_[index]))) return std::nullopt;
     if (button != Button::More) return button;
 
     // 复用正式按钮的名称、快捷键、当前状态和禁用条件。对同一命令只走一次遮罩分发。
     const MenuHandle menu(CreatePopupMenu());
     RECT rect{};
     if (!menu || !GetWindowRect(controls_[index], &rect)) return std::nullopt;
-    constexpr auto combined = Index(Button::SaveAndCopy);
-    if (!overflow_[combined]) return std::nullopt;
-    AppendMenuW(menu.get(), MF_STRING, kControlBase + combined, tooltipText_[combined].data());
-    bool separated = false;
-    for (std::size_t i = 0; i < overflow_.size(); ++i) {
-        if (!overflow_[i] || i == combined) continue;
-        if (!separated) {
-            AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-            separated = true;
-        }
+    const auto append = [&](std::size_t i) {
         UINT flags = MF_STRING;
         if (!IsWindowEnabled(controls_[i])) flags |= MF_GRAYED;
         if (Active(static_cast<Button>(i), view_)) flags |= MF_CHECKED;
         AppendMenuW(menu.get(), flags, kControlBase + i, tooltipText_[i].data());
+    };
+    // 有选区时把组合输出固定在首项，空选区直接提供精确框选。窄屏折叠项单独分组。
+    if (overflow_[Index(Button::SaveAndCopy)]) append(Index(Button::SaveAndCopy));
+    if (overflow_[Index(Button::ExactSize)]) {
+        if (GetMenuItemCount(menu.get()) > 0) AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+        for (const auto item : {Button::ExactSize, Button::ReuseArea, Button::SnapWindow}) append(Index(item));
     }
+    bool separated = false;
+    for (std::size_t i = 0; i < Index(Button::More); ++i) {
+        if (!overflow_[i]) continue;
+        if (!separated) {
+            AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+            separated = true;
+        }
+        append(i);
+    }
+    if (GetMenuItemCount(menu.get()) <= 0) return std::nullopt;
     SendMessageW(tooltip_, TTM_POP, 0, 0);
     TPMPARAMS params{sizeof(TPMPARAMS), rect};
     const UINT choice = TrackPopupMenuEx(menu.get(), TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_RIGHTALIGN,
                                          rect.right, rect.bottom, parent_, &params);
-    if (choice < kControlBase || choice >= kControlBase + kCount || !overflow_[choice - kControlBase])
+    if (choice < kControlBase || choice >= kControlBase + kCount || !overflow_[choice - kControlBase] ||
+        !IsWindowEnabled(controls_[choice - kControlBase]))
         return std::nullopt;
     return static_cast<Button>(choice - kControlBase);
 }

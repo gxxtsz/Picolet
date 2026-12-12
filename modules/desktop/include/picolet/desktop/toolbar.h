@@ -12,20 +12,27 @@
 
 namespace picolet {
 
-// 控件顺序即 Tab 顺序。SaveAndCopy 仅在“更多”菜单里提供，沿用主栏的按钮命令分发。
+// 可见控件的顺序即 Tab 顺序。SaveAndCopy、ExactSize、ReuseArea 和 SnapWindow
+// 仅在“更多”菜单里提供，沿用主栏的按钮命令分发。后三项只用于普通截图。
 // 主栏、参数栏和色板中的按钮都由同一个遮罩窗口接收命令。
 enum class ToolbarButton : std::size_t {
     Select, Reselect, Fullscreen, LongCapture, RecordGif, Shapes, Arrow, Pen, Text, Mosaic, Undo, Redo, Pin, Save, Cancel, Copy, More,
-    SaveAndCopy, Rectangle, Ellipse, Line, Outline, Solid, Size, Color, Red, Yellow, Green, Blue, White, Black, Count
+    SaveAndCopy, Rectangle, Ellipse, Line, Outline, Solid, Size, Color, Red, Yellow, Green, Blue, White, Black,
+    ExactSize, ReuseArea, SnapWindow, Count
 };
 
-// 组合输出的便捷按键仅在没有占用时使用。工具栏提示与遮罩的按键分发共用同一判断，
-// 保留所有已配置命令的优先级。发生冲突时用户仍可通过“更多”选择保存并复制。
+// 便捷按键仅在没有占用时使用。工具栏提示与遮罩的按键分发共用同一判断，
+// 保留所有已配置命令的优先级。发生冲突时用户仍可通过“更多”执行对应操作。
 inline constexpr Hotkey kSaveAndCopyHotkey{MOD_CONTROL | MOD_SHIFT, 'S'};
-inline bool CanUseSaveAndCopyHotkey(const ShortcutBindings& shortcuts) noexcept {
+inline constexpr Hotkey kExactSizeHotkey{MOD_CONTROL, 'D'};
+inline constexpr Hotkey kReuseAreaHotkey{MOD_CONTROL, 'R'};
+inline bool CanUseToolbarHotkey(const ShortcutBindings& shortcuts, Hotkey key) noexcept {
     for (const auto& binding : shortcuts)
-        if (binding == kSaveAndCopyHotkey) return false;
+        if (binding == key) return false;
     return true;
+}
+inline bool CanUseSaveAndCopyHotkey(const ShortcutBindings& shortcuts) noexcept {
+    return CanUseToolbarHotkey(shortcuts, kSaveAndCopyHotkey);
 }
 
 inline constexpr std::array<COLORREF, 6> kToolbarColors{
@@ -55,6 +62,8 @@ struct ToolbarView {
     bool paletteOpen = false;
     bool document = false;  // 长图编辑时固定主栏，Select 用作移动视图，隐藏重选、全屏、长截图和 GIF 录制。
     SIZE imageSize{};       // 文档模式尺寸标签使用原图像素，不随预览缩放。
+    bool snapWindow = true; // 普通截图中“自动识别窗口”的勾选状态，切换由遮罩处理。
+    bool reuseArea = false; // 存在可复用的历史范围时启用相应菜单命令，工具栏不保存任何截图坐标。
 };
 
 // 显示区域使用遮罩客户区的物理坐标，dpi 只决定此处的界面尺寸和字体。
@@ -75,7 +84,7 @@ public:
     void HistoryTips(const wchar_t* undo, const wchar_t* redo) noexcept;
 
     // work 是主栏所在显示器的工作区，labelScreen 是选区左上角所在显示器的范围。
-    // 空选区时显示全屏、取消和开始提示。status 是可选的即时提示，本方法会复制文本。
+    // 空选区时显示全屏、取消、更多和开始提示。status 是可选的即时提示，本方法会复制文本。
     void Layout(const ToolbarArea& work, const ToolbarArea& labelScreen, const RECT& selection,
                 const ToolbarView& view, const wchar_t* status) noexcept;
 
@@ -102,7 +111,8 @@ public:
 
     // 判断消息是否由本工具栏的控件发出。滑块值由原生控件处理，SetValue 仅同步数值标签，
     // 使拖动期间不会重排参数栏。
-    // 点击“更多”时列出常驻的“保存并复制”和当前折叠的操作。选中返回原命令编号，关闭菜单返回空值。
+    // 点击“更多”时按当前会话列出组合输出、选区设置和窄屏折叠项。选中返回原命令编号，
+    // 取消菜单、没有可用历史时请求复用、或收到过期的选区设置命令均返回空值。
     std::optional<ToolbarButton> Clicked(WPARAM command, LPARAM sender) const noexcept;
     bool IsButton(HWND window) const noexcept;
     bool IsSlider(HWND window) const noexcept;

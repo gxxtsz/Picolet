@@ -2,6 +2,7 @@
 
 #define IDI_PICOLET             101
 #define IDD_HOTKEYS             102
+#define IDD_SELECTION_SIZE      103
 
 // 连续编号与 Shortcut 枚举顺序对应。重做和长截图分别追加在原有命令末尾，旧编号保持不变。
 #define IDC_SHORTCUT_FIRST     1001
@@ -12,3 +13,8 @@
 #define IDC_STARTUP_STATUS     1024
 #define IDC_APP_VERSION        1025
 #define IDC_PIN_RIGHT_CLOSE    1026
+
+// 选区尺寸对话框使用独立编号，宽高字段均表示冻结画面中的实际像素。
+#define IDC_SELECTION_WIDTH    1031
+#define IDC_SELECTION_HEIGHT   1032
+#define IDC_SELECTION_HINT     1033

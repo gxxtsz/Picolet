@@ -22,8 +22,13 @@ public:
     static bool Register(HINSTANCE instance, HICON icon) noexcept;
 
     // 在冻结帧上开始一次会话，并复制本次会话的局部快捷键。anchor 是初始鼠标位置。
+    // snapWindow 为本次窗口识别开关，关闭时即使单击也只进行自由框选。
     HRESULT Open(HINSTANCE instance, HWND owner, const DesktopFrame& frame, POINT anchor,
-                 const ShortcutBindings& shortcuts) noexcept;
+                 const ShortcutBindings& shortcuts, bool snapWindow = true) noexcept;
+
+    // 仅接收本进程上次成功输出时的屏幕坐标。若原选区不能完整落在当前画面中则禁用复用。
+    // 调用时必须已成功 Open，切换显示配置后不可再使用旧范围。
+    void SetLastArea(RECT area) noexcept;
 
     // 在普通可调整窗口中编辑完整长图。frame 由应用持有，history 成功打开后才转移到本对象。
     // anchor 为原桌面选区，仅用于选择窗口所在显示器和贴图位置；图片坐标从 (0,0) 开始。
@@ -93,6 +98,12 @@ private:
     void CommitReselection() noexcept;
     void PostAction(OverlayAction action) noexcept;
     void SelectFullscreen() noexcept;
+    // 悬停命中只绘制候选边框。坐标与冻结画面一样使用虚拟桌面像素，拖动后立即取消候选。
+    void HoverWindow(POINT point) noexcept;
+    // 按方向键移动整个选区，resize 时只移动右边或下边。fast 对应每次十个物理像素。
+    void NudgeSelection(UINT key, bool resize, bool fast) noexcept;
+    // 应用已经校验的选区，保留现有标注位置。主动重选时统一交给重选历史处理。
+    void ChooseArea(RECT selected) noexcept;
     void BeginDrag(POINT point) noexcept;
     void UpdateDrag(POINT point) noexcept;
     void EndDrag(POINT point) noexcept;
@@ -216,6 +227,8 @@ private:
     UINT selectionCursorDpi_ = 0;
     UINT dpi_ = USER_DEFAULT_SCREEN_DPI;
     RECT selection_{};
+    RECT hoverWindow_{}, clickWindow_{}, lastArea_{};
+    bool snapWindow_ = true;
     RECT original_{};
     RECT beforeReselect_{};  // 非空表示等待新选区，保留原标注直到提交成功。
     POINT anchor_{};

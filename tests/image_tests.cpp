@@ -6,12 +6,14 @@
 #include "hdr_color.h"
 #include "pin_shadow.h"
 #include "pin_reader.h"
+#include "precision.h"
 #include <picolet/win32.h>
 
 #include <wincodec.h>
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -113,6 +115,41 @@ void TestSelectionAdjustments() {
     const RECT reduced = ResizeSelection(selection, EdgeRight | EdgeBottom, {-4000, -4000}, desktop);
     const RECT expectedReduce{-180, -140, -179, -139};
     Check(EqualRect(&reduced, &expectedReduce), "缩放越过对边后没有保留最小的单像素选区");
+}
+
+void TestPrecisionSelection() {
+    // 仅以合成的物理坐标验证边界和命中判定，不查询用户所在桌面的任何窗口。
+    const auto equal = [](RECT actual, RECT expected) { return EqualRect(&actual, &expected) != FALSE; };
+    constexpr RECT bounds{-1920, -240, 2560, 1440};
+    constexpr RECT selected{-35, -14, 35, 10};
+    Check(equal(ExactSelection(selected, 640, 360, bounds), {-35, -14, 605, 346}) &&
+          equal(ExactSelection(selected, 1, 1, bounds), {-35, -14, -34, -13}),
+          "指定像素尺寸未保持负坐标左上角或丢失单像素边界");
+    Check(equal(ExactSelection({2559, -20, 2560, 80}, 640, 360, bounds), {1920, -20, 2560, 340}) &&
+          equal(ExactSelection({2500, 1430, 2560, 1440}, 1024, 768, bounds), {1536, 672, 2560, 1440}) &&
+          equal(ExactSelection({-2600, -480, 12, 34}, 800, 600, bounds), {-1920, -240, -1120, 360}) &&
+          equal(ExactSelection(selected, 4480, 1680, bounds), bounds),
+          "越界指定尺寸没有逐轴平移，或被错误裁小");
+    for (const auto size : {SIZE{0, 1}, SIZE{1, -1}, SIZE{4481, 1680}, SIZE{4480, 1681}, SIZE{LONG_MAX, LONG_MAX}})
+        Check(equal(ExactSelection(selected, size.cx, size.cy, bounds), {}), "接受了非法或超出全屏的指定尺寸");
+    Check(equal(ExactSelection(selected, 1, 1, {}), {}) &&
+          equal(ExactSelection({LONG_MAX, 0, 0, 0}, LONG_MAX, 1, {LONG_MIN, 0, LONG_MAX, 1}), {0, 0, LONG_MAX, 1}),
+          "空边界或超大坐标的尺寸验证发生溢出");
+
+    constexpr RECT window{-100, -70, 300, 200}, visible{-92, -62, 292, 192};
+    constexpr RECT frozen{-75, -200, 320, 100};
+    Check(equal(precision::VisibleBounds(window, visible, {-75, -62}, frozen), {-75, -62, 292, 100}) &&
+          equal(precision::VisibleBounds(window, {}, {0, 0}, frozen), {-75, -70, 300, 100}),
+          "窗口选区未使用可见外框、未裁至冻结帧或未回退到原窗口范围");
+    Check(equal(precision::VisibleBounds(window, visible, {292, 30}, frozen), {}) &&
+          equal(precision::VisibleBounds(window, visible, {0, -63}, frozen), {}) &&
+          equal(precision::VisibleBounds(window, visible, {-76, 30}, frozen), {}) &&
+          equal(precision::VisibleBounds(window, visible, {0, 100}, frozen), {}),
+          "鼠标落在阴影或冻结帧以外仍命中了窗口");
+    Check(precision::IsShellClass(L"Progman") && precision::IsShellClass(L"WorkerW") &&
+          precision::IsShellClass(L"Shell_TrayWnd") && precision::IsShellClass(L"Shell_SecondaryTrayWnd") &&
+          !precision::IsShellClass(L"CabinetWClass") && !precision::IsShellClass(L"STATIC"),
+          "未排除桌面外壳或错误过滤了资源管理器和模拟窗口");
 }
 
 // 桌面左侧的小屏和混合缩放不应改变原图坐标。滚动和缩放只读图，不改变窗口宽高。
@@ -1177,6 +1214,7 @@ int main() {
         TestHdrColor();
         TestCaptureDisplay();
         TestSelectionAdjustments();
+        TestPrecisionSelection();
         TestPinShadow();
         TestPinReader();
         TestAnnotations();
