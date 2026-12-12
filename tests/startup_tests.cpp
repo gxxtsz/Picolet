@@ -1,4 +1,4 @@
-// 测试进程将 HKCU 重定向到临时子键。真实 Run 项及用户快捷键配置始终不参与写入。
+// 测试进程将 HKCU 重定向到临时子键。真实 Run 项、用户快捷键和贴图偏好始终不参与写入。
 #include <picolet/resources/resources.h>
 #include <picolet/desktop/settings.h>
 #include <picolet/desktop/shortcut_dialog.h>
@@ -268,6 +268,41 @@ void TestPermissionFailures(HKEY root) {
     Check(denial.Restore() == S_OK && registration.Restore(original) == S_OK, "无法清理权限测试");
 }
 
+void TestPinPreference(HKEY root) {
+    constexpr wchar_t keyPath[] = L"Software\\Picolet\\Preferences\\v1";
+    constexpr wchar_t name[] = L"PinRightClickClose";
+    HKEY raw = nullptr;
+    Check(!ReadPinRightClickClose() &&
+          RegOpenKeyExW(root, keyPath, 0, KEY_QUERY_VALUE, &raw) == ERROR_FILE_NOT_FOUND,
+          "默认右键应打开菜单，读取不应创建偏好设置");
+    Check(WritePinRightClickClose(true) == S_OK && ReadPinRightClickClose(), "无法启用右键直接关闭");
+    Check(RegOpenKeyExW(root, keyPath, 0, KEY_ALL_ACCESS, &raw) == ERROR_SUCCESS, "无法打开隔离贴图偏好");
+    const UniqueHandle<HKEY, RegCloseKey> key(raw);
+    constexpr DWORD invalid = 2;
+    Check(RegSetValueExW(key.get(), name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&invalid), sizeof(invalid))
+          == ERROR_SUCCESS && !ReadPinRightClickClose(), "损坏的贴图偏好导致右键直接关闭");
+    Check(WritePinRightClickClose(false) == S_OK && !ReadPinRightClickClose(), "无法恢复贴图菜单");
+
+    const StartupRegistration registration;
+    const auto current = DefaultShortcuts();
+    auto requested = current;
+    requested[ShortcutIndex(Shortcut::Pin)] = {};
+    int calls = 0;
+    const auto fail = [&](const ShortcutBindings&) noexcept {
+        ++calls;
+        return ShortcutResult{ShortcutError::Storage};
+    };
+    const auto result = CommitSettings(registration, true, L"C:\\Picolet.exe", current, requested, fail, true);
+    Check(!result.succeeded() && calls == 1 && SUCCEEDED(result.pinRollback) &&
+          !ReadPinRightClickClose() && !ReadValue(registration).present, "快捷键失败后没有恢复贴图偏好和启动项");
+    WriteDenial denial(key.get());
+    Check(denial.Deny() == S_OK, "无法设置贴图偏好写入拒绝");
+    const auto denied = CommitSettings(registration, true, L"C:\\Picolet.exe", current, requested, fail, true);
+    Check(denied.pin == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) && !denied.succeeded() && calls == 1 &&
+          !ReadValue(registration).present, "贴图写入失败后仍保存快捷键或未恢复启动项");
+    Check(denial.Restore() == S_OK, "无法恢复贴图偏好测试权限");
+}
+
 HWND TestWindow() {
     return CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"Picolet 设置测试",
                            WS_POPUP, -20000, -20000, 40, 40, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -371,14 +406,19 @@ void TestDialogs(HKEY root) {
     const StartupRegistration registration;
     auto result = RunDialog(owner, hotkeys, [&](HWND dialog) {
         Check(IsDlgButtonChecked(dialog, IDC_STARTUP_ENABLE) == BST_UNCHECKED, "首次打开没有默认关闭");
+        Check(IsDlgButtonChecked(dialog, IDC_PIN_RIGHT_CLOSE) == BST_UNCHECKED, "贴图右键默认没有显示菜单");
+        Click(dialog, IDC_PIN_RIGHT_CLOSE);
         Click(dialog, IDC_STARTUP_ENABLE);
         Click(dialog, IDC_CLEAR_FIRST + static_cast<int>(ShortcutIndex(Shortcut::Copy)));
         Click(dialog, IDC_SHORTCUT_RESTORE);
         Check(IsDlgButtonChecked(dialog, IDC_STARTUP_ENABLE) == BST_CHECKED, "恢复快捷键默认影响了自启动草稿");
+        Check(IsDlgButtonChecked(dialog, IDC_PIN_RIGHT_CLOSE) == BST_CHECKED && !ReadPinRightClickClose(),
+              "修改贴图草稿提前写入注册表，或恢复快捷键默认改变了贴图草稿");
         Check(!ReadValue(registration).present, "点击复选框立即写入了启动项");
         Click(dialog, IDCANCEL);
     });
-    Check(result == IDCANCEL && hotkeys.bindings() == initial && !ReadValue(registration).present, "取消未丢弃全部草稿");
+    Check(result == IDCANCEL && hotkeys.bindings() == initial && !ReadValue(registration).present &&
+          !ReadPinRightClickClose(), "取消未丢弃全部草稿");
     result = RunDialog(owner, hotkeys, [&](HWND dialog) {
         Click(dialog, IDC_STARTUP_ENABLE);
         SendMessageW(dialog, WM_CLOSE, 0, 0);
@@ -386,11 +426,12 @@ void TestDialogs(HKEY root) {
     Check(result == IDCANCEL && !ReadValue(registration).present, "关闭窗口保存了自启动草稿");
     result = RunDialog(owner, hotkeys, [&](HWND dialog) {
         Click(dialog, IDC_STARTUP_ENABLE);
+        Click(dialog, IDC_PIN_RIGHT_CLOSE);
         Click(dialog, IDC_CLEAR_FIRST + static_cast<int>(ShortcutIndex(Shortcut::Copy)));
         Click(dialog, IDOK);
     });
-    Check(result == IDOK && ReadValue(registration).present && !hotkeys.bindings()[ShortcutIndex(Shortcut::Copy)].key,
-          "设置窗口未一起保存两类设置");
+    Check(result == IDOK && ReadValue(registration).present && !hotkeys.bindings()[ShortcutIndex(Shortcut::Copy)].key &&
+          ReadPinRightClickClose(), "设置窗口未一起保存启动项、快捷键和贴图偏好");
     auto saved = hotkeys.bindings();
     Hotkeys reloaded;
     reloaded.Start(owner);
@@ -399,8 +440,11 @@ void TestDialogs(HKEY root) {
     Check(registration.SetEnabled(true, L"C:\\旧位置\\Picolet.exe") == S_OK, "无法准备程序移动测试");
     result = RunDialog(owner, hotkeys, [&](HWND dialog) {
         Check(IsDlgButtonChecked(dialog, IDC_STARTUP_ENABLE) == BST_CHECKED, "移动前的登记未显示勾选");
+        Check(IsDlgButtonChecked(dialog, IDC_PIN_RIGHT_CLOSE) == BST_CHECKED, "贴图右键行为没有从注册表恢复");
+        Click(dialog, IDC_PIN_RIGHT_CLOSE);
         Click(dialog, IDOK);
     });
+    Check(result == IDOK && !ReadPinRightClickClose() && hotkeys.bindings() == saved, "恢复右键菜单影响了快捷键");
     std::wstring expected;
     Check(CurrentExecutablePath(expected) == S_OK, "无法取得移动后测试路径");
     std::wstring expectedCommand;
@@ -526,6 +570,7 @@ int RunStartupVerification(int argc, wchar_t** argv) {
             TestRegistration(sandbox.root());
             TestCommit(sandbox.root());
             TestPermissionFailures(sandbox.root());
+            TestPinPreference(sandbox.root());
             TestTrayRetry();
             TestDialogs(sandbox.root());
             TestInstanceHandoff();

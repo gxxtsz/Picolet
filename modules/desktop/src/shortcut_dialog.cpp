@@ -12,6 +12,9 @@
 namespace picolet {
 namespace {
 
+constexpr wchar_t kPreferencesKey[] = L"Software\\Picolet\\Preferences\\v1";
+constexpr wchar_t kPinCloseValue[] = L"PinRightClickClose";
+
 constexpr wchar_t kHint[] = L"点击按键开始录制。清除后该操作仍可用鼠标执行。";
 constexpr wchar_t kStartupHint[] = L"登录当前用户后驻留托盘。若 Windows 已禁用此项，需在“启动应用”中重新启用。";
 constexpr UINT kModifierKeys[]{VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU,
@@ -38,6 +41,7 @@ public:
             }
             self->Refresh();
             self->LoadStartup();
+            self->LoadPinPreference();
             return TRUE;
         }
         auto* self = reinterpret_cast<SettingsDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
@@ -70,6 +74,11 @@ private:
     HWND Button(std::size_t index) const noexcept { return GetDlgItem(dialog_, IDC_SHORTCUT_FIRST + static_cast<int>(index)); }
 
     void Status(const wchar_t* text) const noexcept { SetDlgItemTextW(dialog_, IDC_SHORTCUT_STATUS, text); }
+
+    void LoadPinPreference() noexcept {
+        pinCloseInitially_ = ReadPinRightClickClose();
+        CheckDlgButton(dialog_, IDC_PIN_RIGHT_CLOSE, pinCloseInitially_ ? BST_CHECKED : BST_UNCHECKED);
+    }
 
     void StartupError(const wchar_t* text, HRESULT error) const noexcept {
         wchar_t message[240]{};
@@ -216,8 +225,10 @@ private:
         // 保持勾选但路径变化仍视为待保存，支持用户移动程序后显式更新登记位置。
         const auto enabled = startupAvailable_ && (selected != startupInitiallyEnabled_ || (selected && startupPathChanged_))
             ? std::optional<bool>(selected) : std::nullopt;
+        const bool pinClose = IsDlgButtonChecked(dialog_, IDC_PIN_RIGHT_CLOSE) == BST_CHECKED;
         const auto committed = CommitSettings(registration_, enabled, executable_, hotkeys_.bindings(), draft_,
-            [this](const ShortcutBindings& bindings) noexcept { return hotkeys_.Apply(bindings); });
+            [this](const ShortcutBindings& bindings) noexcept { return hotkeys_.Apply(bindings); },
+            pinClose != pinCloseInitially_ ? std::optional<bool>(pinClose) : std::nullopt);
         if (committed.succeeded()) {
             EndDialog(dialog_, IDOK);
             return;
@@ -230,6 +241,17 @@ private:
             LoadStartup();
             StartupError(startupAvailable_ ? L"恢复启动项失败，已读取实际状态，请检查后重试。"
                                           : L"恢复启动项失败，且无法读取实际状态。请重新打开设置。", committed.rollback);
+        }
+        if (FAILED(committed.pinRollback)) {
+            LoadPinPreference();
+            Status(L"恢复贴图右键设置失败，请检查上方选项后重试。");
+            return;
+        }
+        if (FAILED(committed.pin)) {
+            Status(L"无法保存贴图右键设置，快捷键未更改。请重试。");
+            return;
+        }
+        if (FAILED(committed.rollback)) {
             Status(L"快捷键未保存，请检查上方自启动状态后重试。");
             return;
         }
@@ -281,6 +303,10 @@ private:
             } else if (id == IDC_STARTUP_ENABLE) {
                 StopRecording(false);
                 Status(L"已修改自启动选项。点击保存后生效。");
+            } else if (id == IDC_PIN_RIGHT_CLOSE) {
+                StopRecording(false);
+                Status(IsDlgButtonChecked(dialog_, id) == BST_CHECKED
+                    ? L"保存后右键将直接关闭贴图，不再显示菜单。" : L"保存后右键将打开贴图菜单。");
             } else if (id == IDOK) {
                 Save();
             } else if (id == IDCANCEL) {
@@ -303,6 +329,7 @@ private:
     bool startupAvailable_ = false;
     bool startupInitiallyEnabled_ = false;
     bool startupPathChanged_ = false;
+    bool pinCloseInitially_ = false;
     HWND dialog_ = nullptr;
     std::size_t recording_ = kShortcutCount;
     std::array<bool, std::size(kModifierKeys)> modifiers_{};
@@ -311,6 +338,24 @@ private:
 };
 
 }  // namespace
+
+bool ReadPinRightClickClose() noexcept {
+    DWORD value = 0, size = sizeof(value);
+    return RegGetValueW(HKEY_CURRENT_USER, kPreferencesKey, kPinCloseValue, RRF_RT_REG_DWORD,
+                        nullptr, &value, &size) == ERROR_SUCCESS && size == sizeof(value) && value == 1;
+}
+
+HRESULT WritePinRightClickClose(bool enabled) noexcept {
+    if (!enabled) {
+        const auto removed = RegDeleteKeyValueW(HKEY_CURRENT_USER, kPreferencesKey, kPinCloseValue);
+        if (removed == ERROR_FILE_NOT_FOUND || removed == ERROR_PATH_NOT_FOUND) return S_OK;
+        return HRESULT_FROM_WIN32(removed);
+    }
+    constexpr DWORD enabledValue = 1;
+    const auto written = RegSetKeyValueW(HKEY_CURRENT_USER, kPreferencesKey, kPinCloseValue, REG_DWORD,
+                                         &enabledValue, sizeof(enabledValue));
+    return HRESULT_FROM_WIN32(written);
+}
 
 INT_PTR ShowSettingsDialog(HINSTANCE instance, HWND owner, Hotkeys& hotkeys, const StartupRegistration& registration) noexcept {
     SettingsDialog settings(hotkeys, registration);

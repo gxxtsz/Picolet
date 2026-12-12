@@ -4,6 +4,8 @@
 #include <picolet/capture/gif.h>
 #include <picolet/capture/png_export.h>
 #include <picolet/desktop/gif_recording.h>
+#include <picolet/desktop/pins.h>
+#include <picolet/desktop/settings.h>
 #include <picolet/win32.h>
 
 #include <commctrl.h>
@@ -179,15 +181,132 @@ void TestGifPreview(HINSTANCE instance, HWND owner, const fs::path& temporary) {
     Check(!IsWindow(panel) && !fs::exists(temporary / L"Picolet-GifClipboard"), "放弃后遗留预览或文件");
 }
 
+// 在当前线程内观察真实贴图菜单和重新编辑请求。复制与另存只检查菜单项，
+// 不选择它们，避免访问系统剪贴板或显示保存对话框。所有回调均在测试对象存活期内执行。
+struct PinProbe {
+    PinWindows pins;
+    HWND pin = nullptr;
+    Image source;
+    bool menuValid = false, escapeSent = false;
+    Image menuImage;
+    std::exception_ptr failure;
+    static constexpr UINT_PTR timer = 0x5049;
+
+    static LRESULT CALLBACK OwnerProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) noexcept {
+        auto& self = *reinterpret_cast<PinProbe*>(data);
+        if (msg == kEditPin) {
+            const auto* image = reinterpret_cast<const Image*>(wp);
+            const auto sender = reinterpret_cast<HWND>(lp);
+            if (sender != self.pin || !self.pins.Owns(image, sender)) return FALSE;
+            // 原图仅在本次同步消息中借用，与正式控制窗口一样在返回前复制。
+            return CopyImageRect(*image, {0, 0, image->width(), image->height()}, self.source) == S_OK;
+        }
+        if (msg == WM_NCDESTROY) RemoveWindowSubclass(window, OwnerProc, id);
+        return DefSubclassProc(window, msg, wp, lp);
+    }
+
+    static LRESULT CALLBACK PinProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) noexcept {
+        auto& self = *reinterpret_cast<PinProbe*>(data);
+        if (msg == WM_INITMENUPOPUP) {
+            const auto menu = reinterpret_cast<HMENU>(wp);
+            const auto has = [&](PinCommand command, const wchar_t* caption) {
+                wchar_t text[64]{};
+                const UINT item = static_cast<UINT>(command);
+                return GetMenuStringW(menu, item, text, 64, MF_BYCOMMAND) && !lstrcmpW(text, caption) &&
+                       !(GetMenuState(menu, item, MF_BYCOMMAND) & (MF_DISABLED | MF_GRAYED));
+            };
+            self.menuValid = GetMenuItemID(menu, 0) == static_cast<UINT>(PinCommand::Copy) &&
+                has(PinCommand::Copy, L"复制原图") && has(PinCommand::Save, L"另存为 PNG…") &&
+                has(PinCommand::Edit, L"重新编辑") && has(PinCommand::ActualSize, L"恢复 100%") &&
+                has(PinCommand::Close, L"关闭");
+        }
+        if (msg == WM_ENTERIDLE && wp == MSGF_MENU && !self.escapeSent) {
+            // 此时系统已完成菜单布局。只打印本测试线程自己的弹出菜单，然后在同一消息队列按 Esc。
+            const HWND popup = reinterpret_cast<HWND>(lp);
+            try {
+                Check(GetWindowThreadProcessId(popup, nullptr) == GetCurrentThreadId(), "未找到当前线程的贴图菜单");
+                self.menuImage = PrintClient(popup);
+                self.escapeSent = PostMessageW(window, WM_KEYDOWN, VK_ESCAPE, 1) != FALSE;
+                Check(self.escapeSent, "无法向贴图菜单发送 Esc");
+            } catch (...) {
+                self.failure = std::current_exception();
+                EndMenu();
+            }
+            return 0;
+        }
+        if (msg == WM_TIMER && wp == timer) {
+            // 失败路径也必须退出系统模态菜单，不能令自动测试一直等待输入。
+            self.escapeSent = false;
+            EndMenu();
+            return 0;
+        }
+        if (msg == WM_NCDESTROY) RemoveWindowSubclass(window, PinProc, id);
+        return DefSubclassProc(window, msg, wp, lp);
+    }
+};
+
+void TestPinMenu(HINSTANCE instance) {
+    PinProbe probe;
+    const Window owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"贴图测试", WS_POPUP,
+                                      0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
+    Check(owner && SetWindowSubclass(owner.get(), PinProbe::OwnerProc, 1, reinterpret_cast<DWORD_PTR>(&probe)),
+          "无法创建模拟贴图接收窗口");
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    Check(GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor) != FALSE, "读取贴图工作区失败");
+    // 宽度为工作区扣除阴影后的两倍。由正式适配逻辑缩到 50%，不需要挪动鼠标或改系统分辨率。
+    const LONG width = 2 * (monitor.rcWork.right - monitor.rcWork.left - 24);
+    const RECT anchor{120, 100, 920, 356};
+    auto frame = MakeFrame({0, 0, width, 256}, 0xff145e59u);
+    frame.image.pixels().front() = 0xff2d4f6au;
+    frame.image.pixels().back() = 0xfffbac35u;
+    Check(!ReadPinRightClickClose() && probe.pins.Open(instance, owner.get(), std::move(frame.image), anchor) == S_OK,
+          "打开半尺寸贴图失败或默认右键行为错误");
+    probe.pin = FindWindowW(L"Picolet.Pin", nullptr);
+    RECT rect{};
+    Check(probe.pin && GetWindow(probe.pin, GW_OWNER) == owner.get() && GetWindowRect(probe.pin, &rect) &&
+          rect.right - rect.left == width / 2 + 24 && rect.bottom - rect.top == 128 + 24, "初始贴图未适配为半尺寸");
+    const auto openAndDismiss = [&](HWND pin, WPARAM modifiers) {
+        probe.menuValid = probe.escapeSent = false;
+        Check(SetWindowSubclass(pin, PinProbe::PinProc, 1, reinterpret_cast<DWORD_PTR>(&probe)) &&
+              SetTimer(pin, PinProbe::timer, 1500, nullptr), "无法监测贴图菜单");
+        SendMessageW(pin, WM_RBUTTONUP, modifiers, MAKELPARAM(60, 60));
+        KillTimer(pin, PinProbe::timer);
+        if (probe.failure) std::rethrow_exception(probe.failure);
+        Check(probe.menuValid, "贴图菜单未创建或缺少操作");
+        Check(probe.escapeSent && IsWindowVisible(pin), "Esc 未正常退出菜单并保留贴图");
+    };
+    openAndDismiss(probe.pin, 0);
+    SaveEvidence(L"04-贴图右键菜单.png", probe.menuImage);
+    SendMessageW(probe.pin, WM_COMMAND, static_cast<WPARAM>(PinCommand::Edit), 0);
+    Check(probe.source.width() == width && probe.source.height() == 256 &&
+          probe.source.pixels().front() == 0xff2d4f6au && probe.source.pixels().back() == 0xfffbac35u,
+          "编辑没有取得原分辨率贴图及其首尾像素");
+    SendMessageW(probe.pin, WM_COMMAND, static_cast<WPARAM>(PinCommand::ActualSize), 0);
+    Check(GetWindowRect(probe.pin, &rect) && rect.right - rect.left == width + 24 &&
+          rect.bottom - rect.top == 256 + 24, "恢复 100% 没有还原贴图物理尺寸");
+    auto other = MakeFrame({0, 0, 180, 80}, 0xff244f73u);
+    Check(probe.pins.Open(instance, owner.get(), std::move(other.image), anchor) == S_OK, "第二张贴图创建失败");
+    SendMessageW(probe.pin, WM_COMMAND, static_cast<WPARAM>(PinCommand::Close), 0);
+    const HWND remaining = FindWindowW(L"Picolet.Pin", nullptr);
+    Check(!IsWindow(probe.pin) && remaining && GetWindow(remaining, GW_OWNER) == owner.get(), "关闭未仅作用于当前贴图");
+    Check(SUCCEEDED(WritePinRightClickClose(true)), "无法设置右键直接关闭");
+    openAndDismiss(remaining, MK_SHIFT);
+    SendMessageW(remaining, WM_RBUTTONUP, 0, MAKELPARAM(30, 30));
+    Check(!IsWindow(remaining) && SUCCEEDED(WritePinRightClickClose(false)), "兼容模式没有直接关闭贴图");
+}
+
 void RunWindowTests(const fs::path& temporary) {
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
-    Check(InitCommonControlsEx(&controls) && GifRecordingSession::Register(instance, nullptr),
+    Check(InitCommonControlsEx(&controls) && GifRecordingSession::Register(instance, nullptr) &&
+          PinWindows::Register(instance, nullptr),
           "注册原生窗口失败");
     const Window owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"界面验证", WS_POPUP,
                                       0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
     Check(bool(owner), "创建测试所有者窗口失败");
     TestGifPreview(instance, owner.get(), temporary);
+    TestPinMenu(instance);
 }
 
 // 在新线程创建任何窗口或 COM 对象之前绑定桌面。所有窗口和 COM 资源均在本线程内销毁，
@@ -214,8 +333,9 @@ int main() {
     try {
         const auto name = L"Picolet_UX_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
         const IsolatedSettings settings(name);
+        // 原生弹出菜单还需要 DESKTOP_CREATEMENU；不要申请切换输入桌面的权限。
         const UniqueHandle<HDESK, CloseDesktop> desktop(CreateDesktopW(name.c_str(), nullptr, nullptr, 0,
-            DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, nullptr));
+            DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, nullptr));
         Check(bool(desktop), "无法创建独立测试桌面");
         // TEMP/TMP 仅改变本测试进程。退出前只删除专属的空目录，发现额外输出时留下证据。
         const auto temporary = fs::temp_directory_path() / name;

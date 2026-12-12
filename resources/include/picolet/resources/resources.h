@@ -11,3 +11,4 @@
 #define IDC_STARTUP_ENABLE     1023
 #define IDC_STARTUP_STATUS     1024
 #define IDC_APP_VERSION        1025
+#define IDC_PIN_RIGHT_CLOSE    1026

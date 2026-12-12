@@ -1,6 +1,8 @@
 #include <picolet/desktop/pins.h>
 
 #include "pin_shadow.h"
+#include <picolet/desktop/export.h>
+#include <picolet/desktop/settings.h>
 #include <picolet/win32.h>
 
 #include <windowsx.h>
@@ -42,7 +44,8 @@ RECT KeepReachable(RECT imageBounds, const RECT& work, HWND window) noexcept {
 
 struct PinWindows::Pin {
     HWND window = nullptr;
-    Image image;
+    // 保存对话框会处理嵌套窗口消息。输出期间只增加只读引用，贴图关闭时也能安全完成本次输出。
+    std::shared_ptr<const Image> image;
     RECT dragRect{};
     POINT dragStart{};
     double scale = 1.0;
@@ -96,7 +99,7 @@ struct PinWindows::Pin {
         const RECT destination{kPinShadowInset, kPinShadowInset, kPinShadowInset + width, kPinShadowInset + height};
         HRESULT result = E_FAIL;
         if (SetStretchBltMode(dc.get(), HALFTONE) && SetBrushOrgEx(dc.get(), 0, 0, nullptr) &&
-            DrawImage(dc.get(), image, destination) && GdiFlush()) {
+            DrawImage(dc.get(), *image, destination) && GdiFlush()) {
             ApplyPinShadow({static_cast<std::uint32_t*>(bits), static_cast<std::size_t>(count)}, size);
             POINT position{imageBounds.left - kPinShadowInset, imageBounds.top - kPinShadowInset};
             POINT source{};
@@ -127,29 +130,88 @@ struct PinWindows::Pin {
         const HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
         const RECT work = WorkArea(monitor);
         // 限制离屏位图尺寸，保留小图的最小显示倍率。
-        const double ceiling = std::max(minScale, std::min({4.0,
-            static_cast<double>(work.right - work.left) * 4.0 / image.width(),
-            static_cast<double>(work.bottom - work.top) * 4.0 / image.height()}));
+        const double ceiling = std::max(scale, std::min({4.0,
+            static_cast<double>(work.right - work.left) * 4.0 / image->width(),
+            static_cast<double>(work.bottom - work.top) * 4.0 / image->height()}));
         const double next = std::clamp(scale * std::pow(1.2, static_cast<double>(wheel) / WHEEL_DELTA), minScale, ceiling);
-        if (scale == next) return;
-        const LONG width = std::max(1L, std::lround(image.width() * next));
-        const LONG height = std::max(1L, std::lround(image.height() * next));
+        if (scale != next) ResizeAt(previous, cursor, work, next);
+    }
+
+    // 滚轮以指针为中心，恢复原始大小以当前窗口中心为基准。只在位图成功提交后更新倍率。
+    HRESULT ResizeAt(RECT previous, POINT cursor, const RECT& work, double next) noexcept {
+        const LONG width = std::max(1L, std::lround(image->width() * next));
+        const LONG height = std::max(1L, std::lround(image->height() * next));
         InflateRect(&previous, -kPinShadowInset, -kPinShadowInset);
         const LONG previousWidth = previous.right - previous.left;
         const LONG previousHeight = previous.bottom - previous.top;
         if (width == previousWidth && height == previousHeight) {
             scale = next;
-            return;
+            return S_OK;
         }
         const POINT anchor{std::clamp(cursor.x, previous.left, previous.right),
                            std::clamp(cursor.y, previous.top, previous.bottom)};
         const LONG x = anchor.x - std::lround(static_cast<double>(anchor.x - previous.left) * width / previousWidth);
         const LONG y = anchor.y - std::lround(static_cast<double>(anchor.y - previous.top) * height / previousHeight);
         const RECT target = KeepReachable({x, y, x + width, y + height}, work, window);
-        if (SUCCEEDED(Present(target))) {
+        const HRESULT status = Present(target);
+        if (SUCCEEDED(status)) {
             scale = next;
             SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+        return status;
+    }
+
+    // 菜单使用桌面物理坐标。让系统发送 WM_COMMAND，按 Esc 或单击菜单外只结束菜单循环。
+    void ShowMenu(POINT point) const noexcept {
+        const MenuHandle menu(CreatePopupMenu());
+        if (!menu) return;
+        const auto add = [&](PinCommand command, const wchar_t* text) {
+            AppendMenuW(menu.get(), MF_STRING, static_cast<UINT>(command), text);
+        };
+        add(PinCommand::Copy, L"复制原图");
+        add(PinCommand::Save, L"另存为 PNG…");
+        add(PinCommand::Edit, L"重新编辑");
+        AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+        add(PinCommand::ActualSize, L"恢复 100%");
+        AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+        add(PinCommand::Close, L"关闭");
+        SetForegroundWindow(window);
+        TrackPopupMenuEx(menu.get(), TPM_RIGHTBUTTON, point.x, point.y, window, nullptr);
+    }
+
+    // 菜单只作用于当前贴图。发送重新编辑请求时图像和窗口一并交给所属控制窗口核实。
+    // 复制失败、另存失败或用户关闭文件对话框时均保留贴图，允许在原位置重试。
+    void Command(PinCommand command) noexcept {
+        const HWND target = window;
+        const auto original = image;
+        if (!target || !original || dragging) return;
+        HRESULT status = S_OK;
+        const wchar_t* error = L"无法恢复原始大小，已保留当前倍率。";
+        switch (command) {
+        case PinCommand::Copy:
+            status = CopyImageToClipboard(target, *original);
+            error = L"无法复制贴图，请稍后重试。";
+            break;
+        case PinCommand::Save:
+            status = SavePngWithDialog(target, *original);
+            error = L"无法保存贴图，请检查保存位置后重试。";
+            break;
+        case PinCommand::Edit:
+            if (const HWND owner = GetWindow(target, GW_OWNER))
+                SendMessageW(owner, kEditPin, reinterpret_cast<WPARAM>(original.get()), reinterpret_cast<LPARAM>(target));
+            return;
+        case PinCommand::ActualSize: {
+            RECT rect{};
+            if (!GetWindowRect(target, &rect)) return;
+            const POINT center{rect.left + (rect.right - rect.left) / 2, rect.top + (rect.bottom - rect.top) / 2};
+            status = ResizeAt(rect, center, WorkArea(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST)), 1.0);
+            break;
+        }
+        case PinCommand::Close:
+            DestroyWindow(target);
+            return;
+        }
+        if (FAILED(status) && IsWindow(target)) MessageBoxW(target, error, L"Picolet · 贴图", MB_OK | MB_ICONWARNING);
     }
 
     LRESULT Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
@@ -189,7 +251,30 @@ struct PinWindows::Pin {
             if (GetWindowRect(window, &rect)) Move(rect, MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST));
             return 0;
         }
-        case WM_RBUTTONUP:
+        case WM_RBUTTONUP: {
+            if (dragging) return 0;
+            // 兼容旧习惯时保留 Shift + 右键入口，用户无需往返设置即可另存或重新编辑。
+            if (!(wparam & MK_SHIFT) && ReadPinRightClickClose()) {
+                Command(PinCommand::Close);
+                return 0;
+            }
+            POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            if (ClientToScreen(window, &point)) ShowMenu(point);
+            return 0;
+        }
+        case WM_CONTEXTMENU: {
+            POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            if (point.x == -1 && point.y == -1) {
+                RECT rect{};
+                if (!GetWindowRect(window, &rect)) return 0;
+                point = {rect.left + kPinShadowInset, rect.top + kPinShadowInset};
+            }
+            if (!dragging) ShowMenu(point);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (!lparam) Command(static_cast<PinCommand>(LOWORD(wparam)));
+            return 0;
         case WM_CLOSE:
             DestroyWindow(window);
             return 0;
@@ -233,7 +318,12 @@ HRESULT PinWindows::Open(HINSTANCE instance, HWND owner, Image&& image, const RE
     }
     pin.scale = std::min(static_cast<double>(width) / image.width(), static_cast<double>(height) / image.height());
     pin.minScale = std::min(0.1, pin.scale);
-    pin.image = std::move(image);
+    try {
+        pin.image = std::make_shared<Image>(std::move(image));
+    } catch (...) {
+        pins_.pop_back();
+        return E_OUTOFMEMORY;
+    }
     const LONG x = std::clamp(selection.left, available.left, available.right - width);
     const LONG y = std::clamp(selection.top, available.top, available.bottom - height);
     SetLastError(ERROR_SUCCESS);
@@ -253,6 +343,12 @@ HRESULT PinWindows::Open(HINSTANCE instance, HWND owner, Image&& image, const RE
         pins_.pop_back();
     }
     return result;
+}
+
+bool PinWindows::Owns(const Image* image, HWND pin) const noexcept {
+    return image && pin && std::ranges::any_of(pins_, [&](const auto& item) {
+        return item->window == pin && item->image.get() == image;
+    });
 }
 
 void PinWindows::CloseAll() noexcept {

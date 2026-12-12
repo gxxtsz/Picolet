@@ -123,6 +123,9 @@ private:
     void RequestCapture() noexcept;
     void StartCapture() noexcept;
     void HandleOverlayAction(OverlayAction action) noexcept;
+    // 从受管贴图复制原尺寸像素进入独立编辑器。pin 在编辑时暂时隐藏，结束编辑即恢复。
+    // image 仅供同步处理该消息时借用，先核对其与窗口的所属关系再读取。
+    void EditPin(const Image* image, HWND pin) noexcept;
     // 截图失焦时保存最近一次普通编辑，恢复全局热键。再次按截图键创建独立会话。
     void InterruptCapture() noexcept;
     // 只允许在空闲时从托盘恢复，通过单调时钟复核时限，防止菜单打开期间超时仍能恢复。
@@ -165,6 +168,7 @@ private:
     RECT longAnchor_{};
     bool longEditing_ = false;
     PinWindows pins_;
+    HWND editingPin_ = nullptr;
 };
 
 bool App::Initialize() noexcept {
@@ -249,6 +253,9 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
         return 0;
     case kCaptureRequest:
         if (operation_ == Operation::PendingCapture) StartCapture();
+        return 0;
+    case kEditPin:
+        EditPin(reinterpret_cast<const Image*>(wparam), reinterpret_cast<HWND>(lparam));
         return 0;
     case kOverlayAction:
         if ((operation_ == Operation::Selecting || operation_ == Operation::EditingLong) &&
@@ -541,6 +548,34 @@ void App::HandleSessionChange(WPARAM event) noexcept {
     }
 }
 
+void App::EditPin(const Image* image, HWND pin) noexcept {
+    if (!pins_.Owns(image, pin) || sessionLocked_ || operation_ == Operation::Exiting) return;
+    if (operation_ != Operation::Idle || menuOpen_) {
+        Notify(L"请先完成当前操作，再重新编辑贴图。");
+        return;
+    }
+    RECT location{};
+    if (!GetWindowRect(pin, &location)) return;
+    DesktopFrame copy;
+    copy.bounds = {0, 0, image->width(), image->height()};
+    if (CopyImageRect(*image, copy.bounds, copy.image) != S_OK) {
+        Notify(L"内存不足，原贴图已保留。");
+        return;
+    }
+    hotkeys_.Pause();
+    longFrame_ = std::move(copy);
+    longAnchor_ = location;
+    longEditing_ = true;
+    operation_ = Operation::EditingLong;
+    editingPin_ = pin;
+    ShowWindow(pin, SW_HIDE);
+    if (FAILED(longEditor_.OpenEditor(instance_, window_, longFrame_, location, hotkeys_.bindings(), {}))) {
+        EndCapture(L"无法打开编辑器，原贴图已保留。");
+        return;
+    }
+    SetWindowTextW(longEditor_.window(), L"Picolet · 编辑贴图副本");
+}
+
 void App::HandleOverlayAction(OverlayAction action) noexcept {
     auto& editor = ActiveEditor();
     if (action == OverlayAction::Cancel || editor.invalidated()) {
@@ -716,6 +751,11 @@ void App::EndCapture(const wchar_t* error) noexcept {
     scrolling_.Close();
     longFrame_ = {};
     longEditing_ = false;
+    if (editingPin_) {
+        if (GetWindowThreadProcessId(editingPin_, nullptr) == GetCurrentThreadId())
+            ShowWindow(editingPin_, SW_SHOWNOACTIVATE);
+        editingPin_ = nullptr;
+    }
     if (error) ShowError(window_, error);
     if (operation_ == Operation::Exiting) return;
     operation_ = Operation::Idle;
