@@ -1123,6 +1123,7 @@ struct PaintTestAccess {
         bool escapeSent = false;
         const wchar_t* evidence = nullptr;
         const wchar_t* groupedEvidence = nullptr;
+        const wchar_t* quickEvidence = nullptr;
         std::exception_ptr failure;
         static constexpr UINT_PTR timer = 0x504f;
 
@@ -1132,9 +1133,11 @@ struct PaintTestAccess {
             if (!toolbar) return false;
             constexpr UINT base = 4000;
             constexpr UINT command = base + static_cast<UINT>(ToolbarButton::SaveAndCopy);
+            constexpr UINT quick = base + static_cast<UINT>(ToolbarButton::QuickSave);
             const auto* expected = conflict ? L"保存并复制" : L"保存并复制（Ctrl+Shift+S）";
+            const auto* quickLabel = conflict ? L"快速保存" : L"快速保存（Ctrl+Alt+S）";
             const int count = GetMenuItemCount(menu);
-            if (count <= 0 || GetMenuItemID(menu, 0) != command) return false;
+            if (count < 2 || GetMenuItemID(menu, 0) != command || GetMenuItemID(menu, 1) != quick) return false;
             std::array<bool, CaptureToolbar::kCount> seen{};
             bool separated = true;
             for (int n = 0; n < count; ++n) {
@@ -1154,6 +1157,7 @@ struct PaintTestAccess {
                     ((state & (MF_DISABLED | MF_GRAYED)) != 0) != !IsWindowEnabled(toolbar->controls_[index]))
                     return false;
                 if (id == command && (lstrcmpW(caption, expected) || (state & (MF_DISABLED | MF_GRAYED)))) return false;
+                if (id == quick && (lstrcmpW(caption, quickLabel) || (state & (MF_DISABLED | MF_GRAYED)))) return false;
                 if (id == base + static_cast<UINT>(ToolbarButton::SnapWindow) &&
                     bool(state & MF_CHECKED) != toolbar->view_.snapWindow) return false;
                 if (id == base + static_cast<UINT>(ToolbarButton::Magnifier) &&
@@ -1172,11 +1176,12 @@ struct PaintTestAccess {
                     RECT client{};
                     Check(self.checked && GetWindowThreadProcessId(popup, nullptr) == GetCurrentThreadId() &&
                           GetClientRect(popup, &client), "更多菜单分组、命令范围、可用状态或快捷键说明不准确");
-                    if (self.evidence || self.groupedEvidence) {
+                    if (self.evidence || self.groupedEvidence || self.quickEvidence) {
                         Surface screen(client.right, client.bottom);
                         SendMessageW(popup, WM_PRINT, reinterpret_cast<WPARAM>(screen.dc()), PRF_CLIENT | PRF_ERASEBKGND);
                         if (self.evidence) screen.SaveEvidence(popup, self.evidence);
                         if (self.groupedEvidence) screen.SaveEvidence(popup, self.groupedEvidence);
+                        if (self.quickEvidence) screen.SaveEvidence(popup, self.quickEvidence);
                     }
                     // WM_ENTERIDLE 后系统会等待新消息。仅调用 EndMenu 可能要等到保护定时器到期才返回。
                     // 给本线程的菜单循环投递 Esc，立即唤醒并按真实键盘路径收起菜单，不向系统注入输入。
@@ -1209,8 +1214,13 @@ struct PaintTestAccess {
             OutputMenuProbe probe;
             probe.conflict = conflict;
             if (!document) probe.evidence = conflict ? L"07-自定义快捷键优先.png" : L"07-保存并复制.png";
+            if (!document) probe.quickEvidence = conflict ? L"25-改键后更多菜单.png" : L"25-快速保存菜单.png";
+            else if (!conflict) probe.quickEvidence = L"25-长图快速保存菜单.png";
             auto keys = DefaultShortcuts();
-            if (conflict) keys[ShortcutIndex(Shortcut::Save)] = {MOD_CONTROL | MOD_SHIFT, 'S'};
+            if (conflict) {
+                keys[ShortcutIndex(Shortcut::Save)] = {MOD_CONTROL | MOD_SHIFT, 'S'};
+                keys[ShortcutIndex(Shortcut::Pin)] = {MOD_CONTROL | MOD_ALT, 'S'};
+            }
             SelectionOverlay editor;
             struct CloseEditor {
                 SelectionOverlay& overlay;
@@ -1258,23 +1268,34 @@ struct PaintTestAccess {
             Check(probe.escapeSent && !editor.pending_ && !editor.invalidated(), "Esc 未正常收起更多菜单或退出了截图");
             editor.PressButton(ToolbarButton::SaveAndCopy);
             expect(OverlayAction::SaveAndCopy);
-            const auto shortcut = [&](UINT key, bool shift, OverlayAction expected) {
+            // 用户把 Ctrl+Alt+S 绑定给贴图后，菜单仍须保留快速保存入口，按键则只触发贴图。
+            editor.PressButton(ToolbarButton::QuickSave);
+            expect(OverlayAction::QuickSave);
+            const auto shortcut = [&](UINT key, UINT modifiers, OverlayAction expected) {
                 BYTE state[256]{};
                 state[VK_CONTROL] = 0x80;
-                if (shift) state[VK_SHIFT] = 0x80;
+                if (modifiers & MOD_SHIFT) state[VK_SHIFT] = 0x80;
+                if (modifiers & MOD_ALT) state[VK_MENU] = 0x80;
                 MSG msg{};
                 msg.hwnd = editor.window_;
-                msg.message = WM_KEYDOWN;
+                msg.message = modifiers & MOD_ALT ? WM_SYSKEYDOWN : WM_KEYDOWN;
                 msg.wParam = key;
                 Check(SetKeyboardState(state) && editor.HandleKey(msg), "未处理输出快捷键");
-                state[VK_CONTROL] = state[VK_SHIFT] = 0;
-                SetKeyboardState(state);
                 expect(expected);
+                if (modifiers & MOD_ALT) {
+                    msg.lParam = MAKELPARAM(1, KF_REPEAT);
+                    Check(editor.HandleKey(msg) && !editor.pending_, "按住快速保存快捷键触发了重复输出");
+                }
+                state[VK_CONTROL] = state[VK_SHIFT] = state[VK_MENU] = 0;
+                SetKeyboardState(state);
             };
-            shortcut('S', true, conflict ? OverlayAction::Save : OverlayAction::SaveAndCopy);
-            if (!conflict) shortcut('S', false, OverlayAction::Save);
-            shortcut('C', false, OverlayAction::Copy);
-            shortcut('T', false, OverlayAction::Pin);
+            shortcut('S', MOD_SHIFT, conflict ? OverlayAction::Save : OverlayAction::SaveAndCopy);
+            shortcut('S', MOD_ALT, conflict ? OverlayAction::Pin : OverlayAction::QuickSave);
+            shortcut('C', 0, OverlayAction::Copy);
+            if (!conflict) {
+                shortcut('S', 0, OverlayAction::Save);
+                shortcut('T', 0, OverlayAction::Pin);
+            }
         }
     }
 
@@ -1807,6 +1828,71 @@ struct PaintTestAccess {
               "关闭识别后单击仍自动选中了窗口");
     }
 
+    // 第一次手工框选后销毁窗口，第二次只传递物理范围。两张冻结帧使用不同的内容，
+    // 验证“再截上次区域”读取的是新屏幕，而且可以继续编辑，绝不自动保存或发布旧图。
+    static void TestRepeatSelection(HINSTANCE instance) {
+        const UniqueHandle<HWND, DestroyWindow> owner(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"重复截图测试",
+            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr));
+        Check(bool(owner), "无法创建重复截图测试窗口");
+        constexpr RECT area{155, 124, 1055, 574};
+        RECT previous{};
+        for (const bool repeat : {false, true}) {
+            DesktopFrame frame;
+            frame.bounds = {0, 0, 1200, 850};
+            Check(frame.image.Resize(1200, 850) == S_OK, "无法创建重复截图底图");
+            std::ranges::fill(frame.image.pixels(), 0xffe8eff5u);
+            for (LONG y = area.top; y < area.bottom; ++y) {
+                auto* row = frame.image.pixels().data() + y * frame.image.width();
+                const LONG offset = y - area.top;
+                std::fill(row + area.left, row + area.right, offset < 68 ?
+                          (repeat ? 0xff116556u : 0xff2d5989u) : 0xffffffffu);
+                if (offset >= 93 && offset % 56 < 22) {
+                    const LONG length = 160 + ((offset / 56) * (repeat ? 97 : 51)) % 540;
+                    std::fill_n(row + area.left + 45, length, repeat ? 0xff63bca2u : 0xff759fcbu);
+                }
+            }
+            SelectionOverlay editor;
+            struct CloseEditor {
+                SelectionOverlay& overlay;
+                ~CloseEditor() { overlay.Close(); }
+            } cleanup{editor};
+            Check(editor.Open(instance, owner.get(), frame, {area.left, area.top}, DefaultShortcuts(), false) == S_OK,
+                  "无法打开重复截图窗口");
+            if (!repeat) {
+                Check(!editor.ReuseLastArea() && IsRectEmpty(&editor.selection_), "首次截图凭空出现了历史范围");
+                editor.PressButton(ToolbarButton::QuickSave);
+                Check(!editor.pending_, "无选区时仍允许快速保存");
+                editor.BeginDrag({area.left, area.top});
+                editor.EndDrag({area.right - 1, area.bottom - 1});
+                previous = editor.selection_;
+            } else {
+                editor.SetLastArea({area.left, area.top, 1210, area.bottom});
+                Check(!editor.ReuseLastArea() && IsRectEmpty(&editor.selection_),
+                      "显示器变化后将超界的旧选区静默裁短");
+                editor.SetLastArea(previous);
+                Check(editor.ReuseLastArea(), "新截图未恢复上次区域");
+            }
+            Image output;
+            Check(EqualRect(&editor.selection_, &area) && !editor.pending_ && !editor.invalidated() &&
+                  !editor.HasAnnotations() && editor.Render(output) == S_OK &&
+                  output.width() == area.right - area.left && output.height() == area.bottom - area.top,
+                  "复用范围改变尺寸、携带旧标注或直接退出截图");
+            for (int y = 0; y < output.height(); ++y) {
+                const auto* row = output.pixels().data() + y * output.width();
+                const auto* source = frame.image.pixels().data() + (area.top + y) * frame.image.width() + area.left;
+                Check(std::equal(row, row + output.width(), source), "重复截图仍使用原画面或偏移了物理坐标");
+            }
+            Surface screen(1200, 850);
+            editor.PaintSelection(screen.dc());
+            screen.SaveEvidence(editor.window_, repeat ? L"25-原区域新画面.png" : L"25-首次框选.png");
+            if (repeat) {
+                editor.NudgeSelection(VK_RIGHT, false, false);
+                Check(editor.selection_.left == area.left + 1 && editor.selection_.right == area.right + 1,
+                      "复用区域后不能继续编辑");
+            }
+        }
+    }
+
     // 使用单像素色样与实际提交的实心标注区分原图、合成图和经过缩放的屏幕像素。
     // 复制入口只接收当前测试线程的内存记录器。失败重试、按键重复都不触碰系统剪贴板。
     static void TestMagnifier(HINSTANCE instance) {
@@ -2196,6 +2282,7 @@ struct PaintTestAccess {
                 TestSideCrop(instance);
                 TestObjectEditing(instance);
                 TestWindowSelection(instance);
+                TestRepeatSelection(instance);
                 TestMagnifier(instance);
                 TestNewAnnotations(instance);
             } catch (...) { failure = std::current_exception(); }

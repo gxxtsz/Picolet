@@ -2,6 +2,9 @@
 #include <picolet/capture/capture_edit.h>
 #include <picolet/capture/image.h>
 #include <picolet/capture/scroll_stitcher.h>
+#include <picolet/desktop/capture_menu.h>
+#include <picolet/desktop/capture_options.h>
+#include <picolet/desktop/quick_save.h>
 #include <picolet/desktop/export.h>
 #include <picolet/desktop/split_dialog.h>
 #include <picolet/desktop/gif_clipboard.h>
@@ -47,7 +50,7 @@ constexpr UINT_PTR kGifRecordingTimer = 0x5047;
 constexpr UINT_PTR kInterruptedTimer = 0x5048;
 constexpr UINT kInterruptedLifetime = 5 * 60 * 1000;
 enum TrayCommand : UINT { TrayCapture = 2001, TraySettings, TrayExit, TrayRestartElevated, TrayRestore, TrayDiscard, TrayGuide, TrayDirectory, TrayPrivacy };
-enum class Operation { Idle, PendingCapture, Selecting, Scrolling, RecordingGif, EditingLong, EditingSettings, Output, Restarting, Exiting };
+enum class Operation { Idle, Countdown, PendingCapture, Selecting, Scrolling, RecordingGif, EditingLong, EditingSettings, Output, Restarting, Exiting };
 
 // 遮罩保存指向冻结帧的指针，原生窗口又保存指向遮罩的指针。挂起和恢复仅转移所有权，
 // 不移动这两个对象，也不复制桌面像素。释放最后一个所有者时先销毁窗口，再释放冻结画面。
@@ -133,6 +136,7 @@ private:
     bool AddTrayIcon() noexcept;
     void Notify(const wchar_t* message) noexcept;
     void HandleTrayMessage(WPARAM wparam, LPARAM lparam) noexcept;
+    // 构建菜单时读取最近成功的桌面范围。命令返回后再检查锁屏状态，避免延用失效坐标。
     void ShowTrayMenu(POINT anchor) noexcept;
     void ShowSettings() noexcept;
     // 在托盘打开内存历史、临时文件统计与清理。历史输出只读所选成品，不产生重复记录。
@@ -144,17 +148,28 @@ private:
     // 每次从暂停恢复都检查系统是否接受了全局热键。相同错误只通知一次，恢复成功后重置。
     void ResumeHotkeys() noexcept;
     void AlertHotkey() noexcept;
+    // 启动时会话服务可能尚未就绪。依赖锁屏清理的操作再次尝试登记，已监听时不重复注册。
+    bool EnsureSessionNotifications() noexcept;
     // 由用户从托盘触发。系统确认并启动新进程后退出当前实例，取消或失败时恢复托盘操作和快捷键。
     void RestartElevated() noexcept;
 
     // excludePins 只对本次冻结帧及从该帧启动的滚动采集或 GIF 录制有效，不写入用户设置。
-    void RequestCapture(bool excludePins = false) noexcept;
+    // repeat 只复用已验证的坐标，仍须重新采集当前桌面。倒计时取消不进入采集流程。
+    void RequestCapture(bool excludePins = false, bool repeat = false) noexcept;
+    // 从托盘进入倒计时。退出浮窗后才发出普通截图请求，超时以外的任何返回均不采集。
+    void DelayedCapture(unsigned seconds) noexcept;
+    // 从托盘修改快速保存偏好，或者在首次快速保存时确认。取消保留原有目录和模板。
+    void ShowQuickOptions() noexcept;
+    // 仅处理当前可见的最终成图。成功时返回实际文件路径，取消时不结束编辑或改动剪贴板。
+    HRESULT SaveQuickImage(const Image& image, std::wstring& path) noexcept;
     // 托盘消息返回后再隐藏贴图并采集。隐藏或刷新失败时放弃本次截图，避免误带入贴图。
-    void StartCapture(bool excludePins) noexcept;
+    // repeat 为真时在新的冻结帧上自动框选上次范围。若显示配置变化则退回自由框选。
+    void StartCapture(bool excludePins, bool repeat) noexcept;
     // 在用户选择退出或重新启动时说明即将关闭的贴图数量，包括已隐藏的贴图。
     bool ConfirmClosingPins() noexcept;
     // 进入本次排除模式后等待桌面合成器刷新并复查可见性，任一环节失败立即还原原先的贴图。
     bool ExcludePins() noexcept;
+    // 统一提交当前编辑的输出动作。快速保存与常规保存共用合成、取消处理与可选成品历史。
     void HandleOverlayAction(OverlayAction action) noexcept;
     // 从受管贴图复制原尺寸像素进入独立编辑器。pin 在编辑时暂时隐藏，结束编辑即恢复。
     // image 仅供同步处理该消息时借用，先核对其与窗口的所属关系再读取。
@@ -201,6 +216,8 @@ private:
     GifRecordingSession gifRecording_;
     DesktopFrame longFrame_;
     RECT longAnchor_{};
+    // 长图可在屏幕重排后继续编辑，但此时原窗口坐标只作贴图定位参考，不能再成为重复截图范围。
+    bool longAreaValid_ = false;
     RECT lastArea_{};  // 仅保存成功输出时的桌面区域。显示器变化、锁屏和进程退出即失效。
     bool longEditing_ = false;
     PinWindows pins_;
@@ -225,7 +242,7 @@ bool App::Initialize() noexcept {
     // 使用隐藏的顶层窗口。消息专用窗口收不到 Explorer 的托盘重建广播。
     if (!CreateWindowExW(WS_EX_TOOLWINDOW, kControllerClass, kTitle, WS_POPUP,
                          0, 0, 0, 0, nullptr, nullptr, instance_, this)) return false;
-    sessionNotifications_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
+    EnsureSessionNotifications();
     // 没有可靠的会话变更通知就不能保证锁屏清空，因此本次启动暂不保留图片。
     history_.Enable(sessionNotifications_ && ReadHistoryEnabled());
     CleanupGifClipboardFiles();
@@ -294,7 +311,7 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
         Guide(wparam != 0);
         return 0;
     case kCaptureRequest:
-        if (operation_ == Operation::PendingCapture) StartCapture(wparam != 0);
+        if (operation_ == Operation::PendingCapture) StartCapture(wparam != 0, lparam != 0);
         return 0;
     case kPinPassThrough:
         Notify(L"贴图已开启鼠标穿透。右击托盘图标，选择“恢复贴图并取消穿透”即可重新操作。");
@@ -315,6 +332,8 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
         return 0;
     case WM_DISPLAYCHANGE:
         lastArea_ = {};
+        longAreaValid_ = false;
+        if (operation_ == Operation::Countdown) CancelCaptureOptions();
         DiscardInterrupted();
         if (operation_ == Operation::Scrolling) scrolling_.StopForDisplayChange();
         else if (operation_ == Operation::RecordingGif) StopGifForDisplayChange();
@@ -326,6 +345,7 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) noexcept {
         return 0;
     case WM_DESTROY:
         operation_ = Operation::Exiting;
+        CancelCaptureOptions();
         CancelSplitDialogs();
         ClosePrivacyDialog();
         history_.Clear();
@@ -435,6 +455,10 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
     std::swprintf(label, std::size(label), L"截图\t%ls%ls", escaped,
                   binding.key && !hotkeys_.enabled() ? L"（未启用）" : L"");
     AppendMenuW(menu.get(), MF_STRING, TrayCapture, label);
+    if (!AppendCaptureModes(menu.get(), lastArea_)) {
+        Notify(L"无法创建截图方式菜单，请重新打开托盘菜单。");
+        return;
+    }
     if (!AppendPinCommands(menu.get(), pins_.HasVisible(), pins_.CanRestore())) {
         Notify(L"创建贴图菜单失败，请重新打开托盘菜单。");
         return;
@@ -469,6 +493,10 @@ void App::ShowTrayMenu(POINT anchor) noexcept {
     }
     switch (command) {
     case TrayCapture: RequestCapture(); break;
+    case TrayDelayThree: DelayedCapture(3); break;
+    case TrayDelayFive: DelayedCapture(5); break;
+    case TrayRepeatArea: RequestCapture(false, true); break;
+    case TrayQuickOptions: ShowQuickOptions(); break;
     case TrayExcludePins: RequestCapture(true); break;
     case TrayHidePins: pins_.HideAll(); ResumeHotkeys(); break;
     case TrayRestorePins:
@@ -596,15 +624,69 @@ bool App::ExcludePins() noexcept {
     return false;
 }
 
-void App::RequestCapture(bool excludePins) noexcept {
-    if (operation_ != Operation::Idle || menuOpen_ || sessionLocked_) return;
-    hotkeys_.Pause();
-    operation_ = Operation::PendingCapture;
-    // 托盘菜单先退出自身消息循环，下一条消息再取帧，避免把菜单截进去。
-    if (!PostMessageW(window_, kCaptureRequest, excludePins, 0)) EndCapture(L"无法启动截图，请重试。");
+void App::ShowQuickOptions() noexcept {
+    operation_ = Operation::EditingSettings;
+    HRESULT status = E_OUTOFMEMORY;
+    try {
+        QuickSaveOptions options;
+        // 无配置或配置已损坏时仍允许用户重新选择文件夹，保存之前不改写原值。
+        ReadQuickSave(options);
+        status = EditQuickSave(instance_, window_, options);
+    } catch (...) {}
+    if (operation_ == Operation::Exiting) return;
+    if (FAILED(status) && !sessionLocked_) Notify(L"无法打开或保存快速保存设置，请稍后重试。");
+    operation_ = Operation::Idle;
+    ResumeHotkeys();
 }
 
-void App::StartCapture(bool excludePins) noexcept {
+HRESULT App::SaveQuickImage(const Image& image, std::wstring& path) noexcept {
+    try {
+        QuickSaveOptions options;
+        const auto loaded = ReadQuickSave(options);
+        const auto attributes = loaded == S_OK ? GetFileAttributesW(options.directory.c_str()) : INVALID_FILE_ATTRIBUTES;
+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            // 首次使用、配置无效或原目录已移动时先确认实际去向，不擅自写入其他目录。
+            const auto configured = EditQuickSave(instance_, ActiveEditor().window(), options);
+            if (configured != S_OK) return configured;
+        }
+        if (operation_ != Operation::Output || sessionLocked_ || ActiveEditor().invalidated()) return S_FALSE;
+        return QuickSavePng(ActiveEditor().window(), image, options, path);
+    } catch (...) { return E_OUTOFMEMORY; }
+}
+
+bool App::EnsureSessionNotifications() noexcept {
+    if (!sessionNotifications_)
+        sessionNotifications_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
+    return sessionNotifications_;
+}
+
+void App::DelayedCapture(unsigned seconds) noexcept {
+    if (!EnsureSessionNotifications()) {
+        Notify(L"暂时无法监听锁屏，已取消倒计时。仍可使用普通截图。");
+        ResumeHotkeys();
+        return;
+    }
+    operation_ = Operation::Countdown;
+    const auto result = ShowCaptureCountdown(instance_, window_, seconds);
+    if (operation_ == Operation::Exiting) return;
+    operation_ = Operation::Idle;
+    if (result == S_OK && !sessionLocked_) RequestCapture();
+    else {
+        if (FAILED(result) && !sessionLocked_) Notify(L"无法启动倒计时，本次没有截图。");
+        ResumeHotkeys();
+    }
+}
+
+void App::RequestCapture(bool excludePins, bool repeat) noexcept {
+    if (operation_ != Operation::Idle || menuOpen_ || sessionLocked_) return;
+    hotkeys_.Pause();
+    EnsureSessionNotifications();
+    operation_ = Operation::PendingCapture;
+    // 托盘菜单先退出自身消息循环，下一条消息再取帧，避免把菜单截进去。
+    if (!PostMessageW(window_, kCaptureRequest, excludePins, repeat)) EndCapture(L"无法启动截图，请重试。");
+}
+
+void App::StartCapture(bool excludePins, bool repeat) noexcept {
     if (!active_) active_.reset(new (std::nothrow) CaptureSession);
     if (!active_) { EndCapture(L"没有足够内存创建截图，请稍后重试。"); return; }
     POINT origin{};
@@ -628,14 +710,17 @@ void App::StartCapture(bool excludePins) noexcept {
     if (FAILED(active_->overlay.Open(instance_, window_, active_->frame, origin, hotkeys_.bindings(),
                                      ReadPreference(L"SnapWindow", 1) != 0))) {
         EndCapture(L"无法打开截图界面，请重试。");
-    } else active_->overlay.SetLastArea(lastArea_);
+    } else {
+        active_->overlay.SetLastArea(lastArea_);
+        if (repeat && !active_->overlay.ReuseLastArea())
+            active_->overlay.Retry(L"上次区域已失效，请重新框选。");
+    }
 }
 
 void App::InterruptCapture() noexcept {
     if (operation_ != Operation::Selecting || !active_) return;
     // 登录启动时远程桌面服务可能还没就绪。缺少锁屏通知或过期计时器时不保留后台截图。
-    if (!sessionNotifications_)
-        sessionNotifications_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
+    EnsureSessionNotifications();
     DiscardInterrupted();
     const auto expires = GetTickCount64() + kInterruptedLifetime;
     if (sessionLocked_ || !sessionNotifications_ || !SetTimer(window_, kInterruptedTimer, kInterruptedLifetime, nullptr)) {
@@ -709,6 +794,7 @@ void App::HandleSessionChange(WPARAM event) noexcept {
         return;
     }
     lastArea_ = {};
+    CancelCaptureOptions();
     CancelSplitDialogs();
     ClosePrivacyDialog();
     history_.Clear();
@@ -733,9 +819,7 @@ void App::ManagePrivacy() noexcept {
         if (sessionLocked_ || operation_ == Operation::Exiting || choice.action == PrivacyAction::Close) break;
         if (choice.action == PrivacyAction::Toggle) {
             const bool enable = !history_.enabled();
-            if (enable && !sessionNotifications_)
-                sessionNotifications_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
-            if (enable && !sessionNotifications_)
+            if (enable && !EnsureSessionNotifications())
                 ShowError(window_, L"无法监听锁屏事件，本次无法开启历史。");
             else if (FAILED(WriteHistoryEnabled(enable)))
                 ShowError(window_, L"无法保存历史开关，已保留原设置。");
@@ -834,6 +918,7 @@ void App::HandleOverlayAction(OverlayAction action) noexcept {
     }
     HRESULT status = E_UNEXPECTED;
     Image pinHistory;
+    std::wstring savedPath;
     std::size_t segments = 0;
     HRESULT retained = S_OK;
     const wchar_t* error = L"无法输出截图，请重试。";
@@ -848,6 +933,10 @@ void App::HandleOverlayAction(OverlayAction action) noexcept {
         status = action == OverlayAction::SaveAndCopy ? SaveAndCopy(editor.window(), image)
                                                        : SavePngWithDialog(editor.window(), image);
         error = L"保存失败，请检查保存位置后重试。";
+        break;
+    case OverlayAction::QuickSave:
+        status = SaveQuickImage(image, savedPath);
+        error = L"快速保存失败，请检查目录权限和空间，或选“另存为 PNG”。";
         break;
     case OverlayAction::Split: {
         // 分割线、局部预览及编码统一复用已经裁剪和合成的图片。任何对话框返回后均再次检查会话。
@@ -879,8 +968,14 @@ void App::HandleOverlayAction(OverlayAction action) noexcept {
         Notify(text);
     }
     if (status == S_OK && !sessionLocked_ && !editor.invalidated()) {
+        if (action == OverlayAction::QuickSave) {
+            wchar_t text[256] = L"已快速保存到 ";
+            const auto offset = std::wcslen(text);
+            lstrcpynW(text + offset, savedPath.c_str(), static_cast<int>(std::size(text) - offset));
+            Notify(text);
+        }
         const auto area = longEditing_ ? longAnchor_ : editor.selection();
-        if (!editingPin_) lastArea_ = area;
+        if (sessionNotifications_ && !editingPin_ && (!longEditing_ || longAreaValid_)) lastArea_ = area;
         if (history_.enabled() && retained == S_OK)
             retained = history_.Remember(std::move(action == OverlayAction::Pin ? pinHistory : image), area);
         if (FAILED(retained))
@@ -902,6 +997,7 @@ void App::StartLongCapture() noexcept {
         return;
     }
     longAnchor_ = active_->overlay.selection();
+    longAreaValid_ = true;
     operation_ = Operation::Scrolling;
     active_->overlay.Suspend();
     DwmFlush();
@@ -998,7 +1094,7 @@ void App::UpdateGifRecording() noexcept {
         return;
     }
     if (result == GifRecordingResult::Copied || result == GifRecordingResult::Saved) {
-        lastArea_ = active_->overlay.selection();
+        if (sessionNotifications_) lastArea_ = active_->overlay.selection();
         const bool copied = result == GifRecordingResult::Copied;
         wchar_t message[220]{};
         std::swprintf(message, std::size(message), L"%ls    %ls", copied ? L"GIF 已复制" : L"GIF 已保存",

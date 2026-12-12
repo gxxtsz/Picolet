@@ -54,6 +54,7 @@ constexpr std::array<ControlSpec, Index(Button::Count)> kControls{{
     {L"撤销", Shortcut::Undo}, {L"重做", Shortcut::Redo},
     {L"贴图", Shortcut::Pin}, {L"另存为 PNG", Shortcut::Save}, {L"取消", Shortcut::Cancel},
     {L"完成并复制", Shortcut::Copy}, {L"更多操作"}, {L"保存并复制", Shortcut::Count, kSaveAndCopyHotkey},
+    {L"快速保存", Shortcut::Count, kQuickSaveHotkey},
     {L"矩形"}, {L"椭圆"}, {L"直线"}, {L"描边"}, {L"实心"},
     {L"粗细或字号"}, {L"标注颜色"}, {L"红色"}, {L"黄色"}, {L"绿色"}, {L"蓝色"}, {L"白色"}, {L"黑色"},
     {L"输入选区宽高…", Shortcut::Count, kExactSizeHotkey}, {L"复用上次选区", Shortcut::Count, kReuseAreaHotkey},
@@ -658,12 +659,13 @@ void CaptureToolbar::Layout(const ToolbarArea& workArea, const ToolbarArea& labe
     overflow_.fill(false);
     // 有选区的截图和长图编辑都保留“更多”，组合输出始终在其中，不改变原有保存图标的行为。
     overflow_[Index(Button::SaveAndCopy)] = selected;
+    overflow_[Index(Button::QuickSave)] = selected;
     overflow_[Index(Button::Magnifier)] = true;
     for (const auto command : {Button::ExactSize, Button::ReuseArea, Button::SnapWindow})
         overflow_[Index(command)] = !view.document;
     std::array<wchar_t, 128> more{};
-    const auto* summary = view.document ? L"保存并复制、像素放大镜" :
-        selected ? L"保存并复制、选区设置、像素放大镜" : L"输入宽高、复用选区、识别窗口、像素放大镜";
+    const auto* summary = view.document ? L"保存并复制、快速保存、像素放大镜" :
+        selected ? L"保存并复制、快速保存、选区设置、像素放大镜" : L"输入宽高、复用选区、识别窗口、像素放大镜";
     std::swprintf(more.data(), more.size(), L"更多操作%ls · %ls", moreHotkey_ ? L"（F10）" : L"", summary);
     UpdateTip(Button::More, more.data());
     const auto layoutMain = [&] {
@@ -911,7 +913,7 @@ std::optional<ToolbarButton> CaptureToolbar::Clicked(WPARAM command, LPARAM send
             first = false;
         }
     };
-    group({Button::SaveAndCopy, Button::Pin, Button::Save});
+    group({Button::SaveAndCopy, Button::QuickSave, Button::Pin, Button::Save});
     group({Button::ExactSize, Button::ReuseArea, Button::SnapWindow, Button::Magnifier});
     group({Button::Select, Button::Reselect, Button::Fullscreen, Button::LongCapture, Button::RecordGif});
     group({Button::Shapes, Button::Arrow, Button::Pen, Button::Text, Button::Mosaic,

@@ -12,19 +12,21 @@
 
 namespace picolet {
 
-// 可见控件的顺序即 Tab 顺序。SaveAndCopy 和 Magnifier 在两种模式下都由“更多”菜单提供。
+// 可见控件的顺序即 Tab 顺序。SaveAndCopy、QuickSave 和 Magnifier 在两种模式下都由“更多”菜单提供。
 // ExactSize、ReuseArea 和 SnapWindow 仅用于普通截图。菜单沿用主栏的按钮命令分发。
 // 主栏、参数栏和色板中的按钮都由同一个遮罩窗口接收命令。
 enum class ToolbarButton : std::size_t {
     Select, Reselect, Fullscreen, LongCapture, RecordGif, Shapes, Arrow, Pen, Text, Mosaic, Number, Highlighter, Redact,
     Undo, Redo, Pin, Save, Cancel, Copy, More,
-    SaveAndCopy, Rectangle, Ellipse, Line, Outline, Solid, Size, Color, Red, Yellow, Green, Blue, White, Black,
+    SaveAndCopy, QuickSave, Rectangle, Ellipse, Line, Outline, Solid, Size, Color, Red, Yellow, Green, Blue, White, Black,
     ExactSize, ReuseArea, SnapWindow, Magnifier, Count
 };
 
 // 便捷按键仅在没有占用时使用。工具栏提示与遮罩的按键分发共用同一判断，
 // 保留所有已配置命令的优先级。发生冲突时用户仍可通过“更多”执行对应操作。
 inline constexpr Hotkey kSaveAndCopyHotkey{MOD_CONTROL | MOD_SHIFT, 'S'};
+// 快速保存只作用于已框选的合成图，无需占用额外的系统全局快捷键。
+inline constexpr Hotkey kQuickSaveHotkey{MOD_CONTROL | MOD_ALT, 'S'};
 inline constexpr Hotkey kExactSizeHotkey{MOD_CONTROL, 'D'};
 inline constexpr Hotkey kReuseAreaHotkey{MOD_CONTROL, 'R'};
 inline constexpr Hotkey kMagnifierHotkey{0, 'M'};

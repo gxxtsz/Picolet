@@ -305,6 +305,10 @@ bool SelectionOverlay::HandleKey(const MSG& message) noexcept {
         }
         if (down && !cropping_ && drag_ == Drag::None &&
             CanUseToolbarHotkey(shortcuts_, {mods, static_cast<UINT>(message.wParam)})) {
+            if (Hotkey{mods, static_cast<UINT>(message.wParam)} == kQuickSaveHotkey) {
+                if (!repeat) PostAction(OverlayAction::QuickSave);
+                return true;
+            }
             if (Hotkey{mods, static_cast<UINT>(message.wParam)} == kMagnifierHotkey) {
                 if (!repeat) PressButton(ToolbarButton::Magnifier);
                 return true;
@@ -776,8 +780,7 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
         return;
     case Button::ReuseArea:
         if (editorMode_) return;
-        if (IsRectEmpty(&lastArea_)) Status(L"本次运行还没有可复用的截图范围。");
-        else ChooseArea(lastArea_);
+        if (!ReuseLastArea()) Status(L"本次运行还没有可复用的截图范围。");
         return;
     case Button::ExactSize: {
         if (editorMode_) return;
@@ -801,6 +804,7 @@ void SelectionOverlay::PressButton(ToolbarButton button) noexcept {
     case Button::Copy: Command(Shortcut::Copy); return;
     case Button::Save: Command(Shortcut::Save); return;
     case Button::SaveAndCopy: PostAction(OverlayAction::SaveAndCopy); return;
+    case Button::QuickSave: PostAction(OverlayAction::QuickSave); return;
     case Button::Pin: Command(Shortcut::Pin); return;
     default: return;
     }
@@ -838,6 +842,13 @@ void SelectionOverlay::SetLastArea(RECT area) noexcept {
     RECT clipped{};
     lastArea_ = frame_ && IntersectRect(&clipped, &area, &frame_->bounds) && EqualRect(&clipped, &area) ? area : RECT{};
     LayoutPanel();
+}
+
+bool SelectionOverlay::ReuseLastArea() noexcept {
+    if (!window_ || !frame_ || editorMode_ || suspended_ || busy_ || invalidated_ || pending_ ||
+        closing_ || textEdit_ || drag_ != Drag::None || IsRectEmpty(&lastArea_)) return false;
+    ChooseArea(lastArea_);
+    return EqualRect(&selection_, &lastArea_) != FALSE;
 }
 
 void SelectionOverlay::HideLens() noexcept {

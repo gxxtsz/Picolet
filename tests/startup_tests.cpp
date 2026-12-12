@@ -1,12 +1,15 @@
 // 测试进程将 HKCU 重定向到临时子键。真实 Run 项、用户快捷键和贴图偏好始终不参与写入。
 #include <picolet/resources/resources.h>
 #include <picolet/desktop/settings.h>
+#include <picolet/desktop/capture_menu.h>
 #include <picolet/desktop/gif_options.h>
 #include <picolet/desktop/pin_menu.h>
+#include <picolet/desktop/quick_save.h>
 #include <picolet/desktop/shortcut_dialog.h>
 #include "../app/history.h"
 
 #include <commctrl.h>
+#include <objbase.h>
 #include <shellapi.h>
 #include <sddl.h>
 
@@ -391,6 +394,22 @@ void TestPinTrayCommands() {
     }
 }
 
+void TestCaptureModes() {
+    for (const RECT last : {RECT{}, RECT{-80, -20, 300, 180}}) {
+        const MenuHandle tray(CreatePopupMenu());
+        Check(tray && AppendMenuW(tray.get(), MF_STRING, 1, L"截图") && AppendCaptureModes(tray.get(), last) &&
+              GetMenuItemCount(tray.get()) == 2 && GetMenuItemID(tray.get(), 0) == 1, "截图方式没有追加到托盘菜单末尾");
+        const auto modes = GetSubMenu(tray.get(), 1);
+        Check(modes && GetMenuItemCount(modes) == 5 && GetMenuItemID(modes, 0) == TrayDelayThree &&
+              GetMenuItemID(modes, 1) == TrayDelayFive && GetMenuItemID(modes, 2) == TrayRepeatArea &&
+              (GetMenuState(modes, 3, MF_BYPOSITION) & MF_SEPARATOR) && GetMenuItemID(modes, 4) == TrayQuickOptions,
+              "截图方式菜单的命令或顺序异常");
+        const auto state = GetMenuState(modes, 2, MF_BYPOSITION);
+        Check(state != UINT(-1) && bool(state & (MF_DISABLED | MF_GRAYED)) == bool(IsRectEmpty(&last)),
+              "重复截图入口未按上次选区状态启用");
+    }
+}
+
 void TestPinPreference(HKEY root) {
     constexpr wchar_t keyPath[] = L"Software\\Picolet\\Preferences\\v1";
     constexpr wchar_t name[] = L"PinRightClickClose";
@@ -523,6 +542,131 @@ void TestScreenshotHistory(HKEY root) {
     Check(denial.Deny() == S_OK && WriteHistoryEnabled(true) == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) &&
           !ReadHistoryEnabled() && denial.Restore() == S_OK && WriteHistoryEnabled(false) == S_OK,
           "写入受限时历史开关误报成功或无法恢复");
+}
+
+void TestQuickSave(HKEY root) {
+    Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "无法初始化快速保存测试环境");
+    struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
+    QuickSaveOptions options;
+    Check(ReadQuickSave(options) == S_FALSE && !options.directory.empty() &&
+          options.pattern == QuickSaveOptions{}.pattern, "首次使用没有填入图片目录和默认模板");
+    constexpr SYSTEMTIME time{2026, 4, 0, 3, 9, 5, 7, 0};
+    constexpr SIZE size{1280, 720};
+    std::wstring name;
+    Check(QuickSaveName(options, size, time, 1, name) == S_OK && name == L"Picolet_20260403_090507.png" &&
+          QuickSaveName(options, size, time, 2, name) == S_OK && name == L"Picolet_20260403_090507_002.png",
+          "年月日和时分秒顺序、补零或默认重名后缀错误");
+    options.pattern = L"图 {w}×{h}_{n}.PNG";
+    Check(QuickSaveName(options, size, time, 1, name) == S_OK && name == L"图 1280×720_001.png" &&
+          QuickSaveName(options, size, time, 1234, name) == S_OK && name == L"图 1280×720_1234.png",
+          "尺寸、序号或自带扩展名的模板生成错误");
+    const auto previous = name;
+    Check(QuickSaveName(options, size, time, 0, name) == E_INVALIDARG &&
+          QuickSaveName(options, {0, 720}, time, 1, name) == E_INVALIDARG &&
+          QuickSaveName(options, size, {}, 1, name) == E_INVALIDARG, "无效编号、尺寸或时间未拒绝");
+    for (const auto* invalid : {L"", L" ", L"..", L"..\\越界", L"../越界", L"C:越界", L"数据:流", L"图*",
+                                L"图?", L"图.", L"图 .png", L"NUL", L"CoN .txt", L"nul.png", L"PRN",
+                                L"aux.TXT", L"COM1", L"LPT²", L"CONOUT$", L"{未知}", L"未闭合{", L"多余}"}) {
+        options.pattern = invalid;
+        Check(QuickSaveName(options, size, time, 1, name) == E_INVALIDARG && name == previous,
+              "非法文件名或设备名未被拒绝，或失败改写了结果");
+    }
+    options.pattern = std::wstring(L"图\0片", 3);
+    Check(QuickSaveName(options, size, time, 1, name) == E_INVALIDARG, "未拒绝内嵌零的文件名");
+    options.pattern.assign(252, L'图');
+    Check(QuickSaveName(options, size, time, 1, name) == HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE) &&
+          name == previous, "过长文件名被截断");
+
+    // 只使用本次独占创建的临时目录。用 Win32 句柄读写哨兵，避免文件流改写中文路径。
+    wchar_t temp[MAX_PATH + 1]{};
+    const auto length = GetTempPathW(MAX_PATH + 1, temp);
+    Check(length && length <= MAX_PATH, "无法获取快速保存测试目录");
+    const auto directory = std::wstring(temp) + L"Picolet_快速保存_" + std::to_wstring(GetCurrentProcessId()) +
+                           L"_" + std::to_wstring(GetTickCount64());
+    const auto first = directory + L"\\样例_001.png", second = directory + L"\\样例_002.png";
+    const auto third = directory + L"\\样例_003.png";
+    Check(CreateDirectoryW(directory.c_str(), nullptr), "无法创建快速保存临时目录");
+    struct Cleanup {
+        const std::wstring &directory, &first, &second, &third;
+        ~Cleanup() {
+            DeleteFileW(first.c_str()); DeleteFileW(second.c_str()); DeleteFileW(third.c_str());
+            RemoveDirectoryW(directory.c_str());
+        }
+    } cleanup{directory, first, second, third};
+    options = {directory, L"样例_{n}"};
+    QuickSaveOptions restored;
+    Check(WriteQuickSave(options) == S_OK && ReadQuickSave(restored) == S_OK &&
+          restored.pattern == options.pattern && restored.directory == directory, "快速保存偏好未能完整往返");
+    Check(FAILED(WriteQuickSave({directory + L"\\不存在", L"图"})) &&
+          FAILED(WriteQuickSave({directory + L"\\..", L"图"})) &&
+          FAILED(WriteQuickSave({directory, L"../越界"})) && ReadQuickSave(restored) == S_OK &&
+          restored.directory == directory && restored.pattern == options.pattern,
+          "非法目录或文件名覆盖了有效配置");
+
+    // 在真实 WIC 编码提交前抢先创建目标文件，验证最终移动拒绝覆盖并改用下一编号。
+    // 只替换进度窗外壳，不打开系统窗口、剪贴板或用户图片目录。
+    struct Trace {
+        const wchar_t* path = nullptr;
+        int calls = 0;
+        bool cancel = false;
+    } trace;
+    const PngProgress observer{&trace, [](void* context, UINT rows, bool committing) noexcept {
+        auto& state = *static_cast<Trace*>(context);
+        if (state.cancel) return !rows;
+        if (!committing || state.calls != 1) return true;
+        const auto file = CreateFileW(state.path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        DWORD count = 0;
+        const bool done = WriteFile(file, "KEEP", 4, &count, nullptr) && count == 4;
+        CloseHandle(file);
+        return done;
+    }};
+    const auto writer = [](HWND, const wchar_t* path, const Image& image, bool replace, PngProgress progress) noexcept {
+        auto& state = *static_cast<Trace*>(progress.context);
+        ++state.calls;
+        state.path = path;
+        const auto result = replace ? E_UNEXPECTED : SavePngFile(path, image, false, progress);
+        state.path = nullptr;
+        return result;
+    };
+    Image image;
+    std::wstring saved;
+    Check(image.Resize(8, 300) == S_OK &&
+          detail::RunQuickSave(nullptr, image, options, saved, writer, observer) == S_OK &&
+          trace.calls == 2 && saved == second, "并发创建同名文件时快速保存没有换号");
+    const auto prefix = [](const std::wstring& path, const char* expected, DWORD signatureLength) {
+        const auto file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        char buffer[8]{};
+        DWORD count = 0;
+        const bool matches = ReadFile(file, buffer, sizeof(buffer), &count, nullptr) && count == signatureLength &&
+                             !std::memcmp(buffer, expected, signatureLength);
+        CloseHandle(file);
+        return matches;
+    };
+    Check(prefix(first, "KEEP", 4) && prefix(second, "\x89PNG\r\n\x1a\n", 8), "同名原文件被改写或新文件并非 PNG");
+    trace.cancel = true;
+    Check(detail::RunQuickSave(nullptr, image, options, saved, writer, observer) == S_FALSE &&
+          trace.calls == 3 && saved == second && GetFileAttributesW(third.c_str()) == INVALID_FILE_ATTRIBUTES &&
+          prefix(first, "KEEP", 4), "未跳过已有文件、取消后写入目标或破坏上次输出");
+    WIN32_FIND_DATAW found{};
+    const auto temporary = FindFirstFileW((directory + L"\\.picolet-*.tmp").c_str(), &found);
+    if (temporary != INVALID_HANDLE_VALUE) FindClose(temporary);
+    Check(temporary == INVALID_HANDLE_VALUE, "取消快速保存后仍留下临时文件");
+
+    HKEY raw = nullptr;
+    Check(RegOpenKeyExW(root, kUserPreferencePath, 0, KEY_ALL_ACCESS, &raw) == ERROR_SUCCESS, "无法打开快速保存偏好");
+    const UniqueHandle<HKEY, RegCloseKey> key(raw);
+    WriteDenial denial(raw);
+    Check(denial.Deny() == S_OK && WriteQuickSave({directory, L"其他"}) == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) &&
+          denial.Restore() == S_OK && ReadQuickSave(restored) == S_OK && restored.pattern == options.pattern,
+          "写入失败破坏了原快速保存配置");
+    const BYTE malformed[]{0, 0, 0, 0, 1};
+    Check(RegSetValueExW(raw, L"QuickSave", 0, REG_MULTI_SZ, malformed, sizeof(malformed)) == ERROR_SUCCESS &&
+          ReadQuickSave(restored) == HRESULT_FROM_WIN32(ERROR_INVALID_DATA) && restored.directory == directory &&
+          RegDeleteValueW(raw, L"QuickSave") == ERROR_SUCCESS && ReadQuickSave(restored) == S_FALSE,
+          "损坏的快速保存配置未拒绝，或重置后未返回默认值");
 }
 
 HWND TestWindow() {
@@ -902,8 +1046,10 @@ int RunStartupVerification(int argc, wchar_t** argv) {
             TestPermissionFailures(sandbox.root());
             TestPinPreference(sandbox.root());
             TestPinTrayCommands();
+            TestCaptureModes();
             TestGifPreference();
             TestScreenshotHistory(sandbox.root());
+            TestQuickSave(sandbox.root());
             TestTrayRetry();
             TestHotkeyRegistration();
             TestDialogs(sandbox.root());

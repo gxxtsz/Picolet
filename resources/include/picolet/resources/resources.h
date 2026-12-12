@@ -6,6 +6,17 @@
 #define IDD_STARTUP_PATHS       104
 #define IDD_PRIVACY             105
 #define IDD_SPLIT               106
+#define IDD_CAPTURE_COUNTDOWN   107
+#define IDD_QUICK_SAVE          108
+
+// 延时截图和快速保存分别拥有独立窗口。倒计时取消、快速保存的确认与取消使用标准命令。
+#define IDC_CAPTURE_REMAINING  1060
+#define IDC_QUICK_DIRECTORY    1061
+#define IDC_QUICK_BROWSE       1062
+#define IDC_QUICK_PATTERN      1063
+#define IDC_QUICK_PREVIEW      1064
+#define IDC_QUICK_STATUS       1065
+#define IDC_QUICK_RESET        1066
 
 // 长图分段导出对话框使用原始物理行号，参数只影响本次导出。
 #define IDC_SPLIT_HEIGHT       1050

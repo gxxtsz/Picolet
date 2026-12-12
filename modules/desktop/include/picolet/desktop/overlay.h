@@ -16,7 +16,8 @@ inline constexpr UINT kOverlayAction = WM_APP + 2;
 // Interrupt 只表示普通遮罩意外失焦。应用可暂存当前会话，主动放弃始终发送 Cancel。
 // SaveAndCopy 使用同一份合成结果先保存再复制，不允许因取消或保存失败而访问剪贴板。
 // Split 只从长图编辑器发出。文字已提交，控制窗口使用 Render 获取应用裁剪和标注后的原尺寸合成图。
-enum class OverlayAction : WPARAM { Cancel, Copy, Save, Pin, LongCapture, RecordGif, Interrupt, SaveAndCopy, Split };
+// QuickSave 将裁剪并合成后的可见图片输出到用户配置的目录，不访问剪贴板。
+enum class OverlayAction : WPARAM { Cancel, Copy, Save, Pin, LongCapture, RecordGif, Interrupt, SaveAndCopy, Split, QuickSave };
 
 // 置顶遮罩和选区工具栏。调用方保有冻结帧，在关闭遮罩之前不能修改或释放它。
 // 选区和标注使用桌面物理坐标，工具栏与尺寸标签各自按所在屏幕的 DPI 布局。
@@ -32,6 +33,9 @@ public:
     // 仅接收本进程上次成功输出时的屏幕坐标。若原选区不能完整落在当前画面中则禁用复用。
     // 调用时必须已成功 Open，切换显示配置后不可再使用旧范围。
     void SetLastArea(RECT area) noexcept;
+    // 在新冻结的桌面画面上选中上次范围，不复制旧像素或标注，不直接执行任何输出。
+    // 范围已失效、正在拖动或编辑文字等情况下返回 false，当前编辑保持不变。
+    bool ReuseLastArea() noexcept;
 
     // 在普通可调整窗口中编辑完整长图。frame 由应用持有，history 成功打开后才转移到本对象。
     // anchor 为原桌面选区，仅用于选择窗口所在显示器和贴图位置；图片坐标从 (0,0) 开始。

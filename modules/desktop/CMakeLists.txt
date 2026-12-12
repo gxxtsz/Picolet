@@ -15,6 +15,8 @@ add_library(picolet_desktop STATIC
     "src/gif_clipboard.cpp"
     "src/privacy.cpp"
     "src/split_dialog.cpp"
+    "src/capture_options.cpp"
+    "src/quick_save.cpp"
 )
 add_library(Picolet::desktop ALIAS picolet_desktop)
 picolet_configure_target(picolet_desktop)

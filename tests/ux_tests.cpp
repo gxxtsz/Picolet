@@ -3,10 +3,12 @@
 #include <picolet/capture/capture_edit.h>
 #include <picolet/capture/gif.h>
 #include <picolet/capture/png_export.h>
+#include <picolet/desktop/capture_options.h>
 #include <picolet/desktop/export.h>
 #include <picolet/desktop/gif_recording.h>
 #include <picolet/desktop/long_capture.h>
 #include <picolet/desktop/pins.h>
+#include <picolet/desktop/quick_save.h>
 #include <picolet/desktop/settings.h>
 #include <picolet/desktop/shortcut_dialog.h>
 #include <picolet/desktop/split_dialog.h>
@@ -1673,6 +1675,162 @@ void TestSplit(HINSTANCE instance, HWND owner, const fs::path& temporary) {
     TestPartFiles(owner, temporary, frame.image, cuts, overlap);
 }
 
+// 定时器只查找本进程隔离线程上的真实窗口。倒计时走系统时钟，既不加速计时也不执行取帧。
+// 快速保存设置仅操作已创建的临时目录，所有用户偏好均落入本进程重定向的 HKCU 子树。
+struct CaptureOptionsProbe {
+    enum class Scenario { Finish, Cancel, Escape, Interrupt, EditCancel, EditSave };
+    static constexpr UINT_PTR timer = 0x434f;
+    Scenario scenario = Scenario::Finish;
+    bool visited = false, lastSecond = false;
+    QuickSaveOptions original, changed;
+    std::exception_ptr failure;
+
+    bool Editing() const noexcept { return scenario == Scenario::EditCancel || scenario == Scenario::EditSave; }
+
+    static void Click(HWND dialog, int id) {
+        const HWND control = GetDlgItem(dialog, id);
+        Check(IsWindowVisible(control) && IsWindowEnabled(control), "倒计时或快速保存操作不可用");
+        SendMessageW(control, BM_CLICK, 0, 0);
+    }
+
+    void Countdown(HWND dialog) {
+        const auto remaining = WindowText(GetDlgItem(dialog, IDC_CAPTURE_REMAINING));
+        if (remaining.find(L"1 秒后截图") != std::wstring::npos) lastSecond = true;
+        if (visited) return;
+        visited = true;
+        const bool finish = scenario == Scenario::Finish;
+        Check((GetWindowLongPtrW(dialog, GWL_EXSTYLE) & WS_EX_NOACTIVATE) && GetActiveWindow() != dialog,
+              "截图倒计时夺取了目标窗口焦点");
+        Check(remaining.find(finish ? L"3 秒后截图" : L"5 秒后截图") != std::wstring::npos &&
+              WindowText(GetDlgItem(dialog, IDCANCEL)).find(L"取消") != std::wstring::npos,
+              "倒计时初始剩余时间或取消操作错误");
+        if (finish) SaveEvidence(L"25-截图倒计时.png", PrintClient(dialog, true));
+        else if (scenario == Scenario::Cancel) Click(dialog, IDCANCEL);
+        else if (scenario == Scenario::Escape) SendMessageW(dialog, WM_KEYDOWN, VK_ESCAPE, 0);
+        else CancelCaptureOptions();
+    }
+
+    // 先故意输入错误，再在同一对话框修正。保存前不应更改原配置或因为预览而创建文件。
+    void Edit(HWND dialog) {
+        const auto text = [&](int id) { return WindowText(GetDlgItem(dialog, id)); };
+        const auto edit = [&](int id, const wchar_t* value) {
+            Check(SetDlgItemTextW(dialog, id, value) != FALSE, "快速保存输入失败");
+        };
+        Check(text(IDC_QUICK_PATTERN) == original.pattern && text(IDC_QUICK_DIRECTORY) == original.directory &&
+              IsWindowVisible(GetDlgItem(dialog, IDC_QUICK_BROWSE)), "快速保存未载入原设置或缺少选择目录操作");
+        Click(dialog, IDC_QUICK_RESET);
+        Check(text(IDC_QUICK_PATTERN) == QuickSaveOptions{}.pattern, "快速保存没有恢复默认模板");
+        if (scenario == Scenario::EditCancel) {
+            edit(IDC_QUICK_DIRECTORY, changed.directory.c_str());
+            edit(IDC_QUICK_PATTERN, L"截图_{未知}");
+            Click(dialog, IDOK);
+            Check(IsWindowVisible(dialog) && text(IDC_QUICK_STATUS).find(L"模板") != std::wstring::npos,
+                  "非法模板被接受或未明确提示原因");
+            SaveEvidence(L"25-快速保存模板校验.png", PrintClient(dialog, true));
+            edit(IDC_QUICK_PATTERN, changed.pattern.c_str());
+            const auto missing = fs::path(changed.directory) / L"不存在的文件夹";
+            edit(IDC_QUICK_DIRECTORY, missing.c_str());
+            Click(dialog, IDOK);
+            Check(IsWindowVisible(dialog) && text(IDC_QUICK_STATUS).find(L"文件夹") != std::wstring::npos &&
+                  !fs::exists(missing), "无效目录未报错或被自动创建");
+            SaveEvidence(L"25-快速保存目录校验.png", PrintClient(dialog, true));
+        }
+        edit(IDC_QUICK_DIRECTORY, changed.directory.c_str());
+        edit(IDC_QUICK_PATTERN, changed.pattern.c_str());
+        QuickSaveOptions before;
+        Check(text(IDC_QUICK_PREVIEW).find(L"截图_1920x1080_001.png") != std::wstring::npos &&
+              ReadQuickSave(before) == S_OK && before.directory == original.directory &&
+              before.pattern == original.pattern && fs::is_empty(changed.directory),
+              "快速保存预览展开错误、提前写入文件或改动了原设置");
+        if (scenario == Scenario::EditSave) SaveEvidence(L"25-快速保存设置.png", PrintClient(dialog, true));
+        visited = true;
+        Click(dialog, scenario == Scenario::EditSave ? IDOK : IDCANCEL);
+        if (IsWindowVisible(dialog)) CancelCaptureOptions();
+    }
+
+    static LRESULT CALLBACK Proc(HWND owner, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) noexcept {
+        if (msg != WM_TIMER || wp != timer) return DefSubclassProc(owner, msg, wp, lp);
+        auto& self = *reinterpret_cast<CaptureOptionsProbe*>(data);
+        const HWND dialog = FindWindowW(L"#32770", self.Editing() ? L"快速保存设置" : L"截图倒计时");
+        if (!dialog || !IsWindowVisible(dialog) || GetWindowThreadProcessId(dialog, nullptr) != GetCurrentThreadId())
+            return 0;
+        if (self.scenario != Scenario::Finish) KillTimer(owner, timer);
+        try {
+            if (self.Editing()) self.Edit(dialog);
+            else self.Countdown(dialog);
+        } catch (...) {
+            self.failure = std::current_exception();
+            KillTimer(owner, timer);
+            CancelCaptureOptions();
+        }
+        return 0;
+    }
+
+    HRESULT Run(HINSTANCE instance, HWND owner, QuickSaveOptions& options) {
+        Check(SetWindowSubclass(owner, Proc, 1, reinterpret_cast<DWORD_PTR>(this)) &&
+              SetTimer(owner, timer, 40, nullptr), "无法监测截图倒计时或快速保存设置");
+        const auto started = GetTickCount64();
+        const auto result = Editing() ? EditQuickSave(instance, owner, options)
+            : ShowCaptureCountdown(instance, owner, scenario == Scenario::Finish ? 3u : 5u);
+        const auto duration = GetTickCount64() - started;
+        KillTimer(owner, timer);
+        RemoveWindowSubclass(owner, Proc, 1);
+        if (failure) std::rethrow_exception(failure);
+        Check(visited, "未显示截图倒计时或快速保存设置");
+        if (scenario == Scenario::Finish)
+            Check(lastSecond && duration >= 2950, "倒计时未显示最后一秒或提前结束");
+        return result;
+    }
+};
+
+void TestCaptureOptions(HINSTANCE instance, HWND owner, const fs::path& temporary) {
+    using Scenario = CaptureOptionsProbe::Scenario;
+    QuickSaveOptions options;
+    for (const auto scenario : {Scenario::Finish, Scenario::Cancel, Scenario::Escape, Scenario::Interrupt}) {
+        CaptureOptionsProbe probe;
+        probe.scenario = scenario;
+        Check(probe.Run(instance, owner, options) == (scenario == Scenario::Finish ? S_OK : S_FALSE) &&
+              !FindWindowW(L"#32770", L"截图倒计时"), "倒计时到期、主动取消或锁屏中断的结果错误");
+    }
+    const auto folder = temporary / L"快速保存";
+    const QuickSaveOptions original{temporary.wstring(), L"原设置"}, changed{folder.wstring(), L"截图_{w}x{h}_{n}"};
+    Check(fs::create_directory(folder) && WriteQuickSave(original) == S_OK && ReadQuickSave(options) == S_OK,
+          "无法创建快速保存隔离设置");
+    for (const auto scenario : {Scenario::EditCancel, Scenario::EditSave}) {
+        CaptureOptionsProbe probe;
+        probe.scenario = scenario;
+        probe.original = original;
+        probe.changed = changed;
+        const bool save = scenario == Scenario::EditSave;
+        const auto& expected = save ? changed : original;
+        QuickSaveOptions persisted;
+        Check(probe.Run(instance, owner, options) == (save ? S_OK : S_FALSE) &&
+              ReadQuickSave(persisted) == S_OK && persisted.directory == expected.directory &&
+              persisted.pattern == expected.pattern && options.directory == expected.directory &&
+              options.pattern == expected.pattern, "快速保存确认或取消后，界面参数和持久化设置不一致");
+    }
+
+    // 实际走带进度窗口的 PNG 编码。第二次更换图像内容并复用模板，重新读取第一张全部字节，
+    // 同时检查第二张文件的实际尺寸和像素，避免仅根据文件存在性判定防覆盖成功。
+    auto frame = MakeFrame({0, 0, 416, 238}, 0xff234d86u);
+    const auto first = folder / L"截图_416x238_001.png", second = folder / L"截图_416x238_002.png";
+    std::wstring saved;
+    Check(QuickSavePng(owner, frame.image, options, saved) == S_OK && fs::path(saved) == first,
+          "快速保存未按真实图片尺寸和序号生成文件名");
+    const auto bytes = sample::Read(first);
+    std::ranges::fill(frame.image.pixels(), 0xff1d815au);
+    Check(QuickSavePng(owner, frame.image, options, saved) == S_OK && fs::path(saved) == second &&
+          sample::Read(first) == bytes, "连续快速保存覆盖了前一张或未递增序号");
+    {
+        Gdiplus::Bitmap bitmap(second.c_str());
+        Gdiplus::Color pixel;
+        Check(bitmap.GetWidth() == 416 && bitmap.GetHeight() == 238 &&
+              bitmap.GetPixel(200, 120, &pixel) == Gdiplus::Ok && pixel.GetValue() == 0xff1d815au,
+              "第二张快速保存 PNG 尺寸错误或保留了上一张的像素");
+    }
+    Check(fs::remove(first) && fs::remove(second) && fs::remove(folder), "快速保存残留临时文件");
+}
+
 void RunWindowTests(const fs::path& temporary) {
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
@@ -1694,6 +1852,7 @@ void RunWindowTests(const fs::path& temporary) {
     LongCaptureTestAccess::Test(instance, owner.get());
     TestPngProgress(owner.get(), temporary);
     TestSplit(instance, owner.get(), temporary);
+    TestCaptureOptions(instance, owner.get(), temporary);
 }
 
 // 在新线程创建任何窗口或 COM 对象之前绑定桌面。所有窗口和 COM 资源均在本线程内销毁，
